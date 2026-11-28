@@ -57,7 +57,7 @@ final class ProfileScript {
             "literal", "stringLiteral", "hexLiteral",
             // catalog reads
             "routineRemarks", "routineText", "sequences", "triggers", "triggerRow",
-            "tableComments", "columnComments",
+            "tableComments", "columnComments", "indexConstraints",
             // backup plan
             "extensionMembers", "materializedViews", "tablesNotWritten", "indexViews", "packages",
             "backupPreamble", "ownedSequences",

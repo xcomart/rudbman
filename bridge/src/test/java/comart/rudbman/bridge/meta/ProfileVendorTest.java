@@ -419,6 +419,8 @@ class ProfileVendorTest {
                 return new Object[]{h2, Map.of("schema", "PUBLIC", "table_pattern", "T%")};
             case "columnComments":
                 return new Object[]{h2, Map.of("table", "T", "column", "NOTE")};
+            case "indexConstraints":
+                return new Object[]{h2, id, "db", "app", "t"};
             case "extensionMembers":
             case "materializedViews":
             case "tablesNotWritten":
@@ -466,6 +468,8 @@ class ProfileVendorTest {
                 return "[['from', 'the script']]";
             case "java.util.List<java.util.Map<java.lang.String, java.lang.String>>":
                 return "[[SEQUENCE_NAME: 'from the script']]";
+            case "java.util.Map<java.lang.String, java.lang.String>":
+                return "[(Vendor.indexKey('app', 'ix')): \"${'from'} the script\"]";
             case "comart.rudbman.bridge.meta.Vendor$RowFence":
                 return "[before: { ['from the script'] }] as RowFence";
             case "void":
@@ -508,6 +512,8 @@ class ProfileVendorTest {
                 return List.of(List.of("from", "the script"));
             case "java.util.List<java.util.Map<java.lang.String, java.lang.String>>":
                 return List.of(Map.of("SEQUENCE_NAME", "from the script"));
+            case "java.util.Map<java.lang.String, java.lang.String>":
+                return Map.of(Vendor.indexKey("app", "ix"), "from the script");
             default:
                 return "from the script";
         }

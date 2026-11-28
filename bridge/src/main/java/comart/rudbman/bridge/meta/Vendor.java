@@ -5,8 +5,10 @@ import com.google.gson.JsonObject;
 
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
+import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -463,28 +465,63 @@ public abstract class Vendor {
     }
 
     /**
-     * Which constraint each of a table's indexes enforces, for a product whose
-     * {@code getIndexInfo} names a constraint's index by something other than
-     * the constraint.
+     * Which constraint each of a table's indexes enforces, for the structure
+     * pane, which drops a unique constraint by the name its index is listed
+     * under.
      *
-     * <p>A unique or primary-key constraint is dropped by its own name, and on
-     * most products its index carries that name, so the index's name is the
-     * name to drop. Where it is not, the structure pane would offer a drop it
-     * cannot send, and this is how it learns the real one. A unique index that
-     * enforces no constraint is left out of the answer: it is an index, and
-     * {@code DROP CONSTRAINT} cannot drop it.
+     * <p>On most products a constraint's index carries the constraint's name,
+     * so that name is the one to drop. But a unique index made by
+     * {@code CREATE UNIQUE INDEX} enforces no constraint, and
+     * {@code DROP CONSTRAINT} cannot drop it; and H2 gives a constraint's
+     * index a name of its own. Where this answers, an index it leaves out
+     * enforces nothing, and the pane does not offer it as a constraint.
      *
-     * @return constraint names keyed by {@link #indexKey}, or {@code null} when
-     *         an index's name is its constraint's; {@code null} by default
+     * @return constraint names keyed by {@link #indexKey} of the table's
+     *         schema and the index, or {@code null} to take every unique
+     *         index's name as its constraint's; {@code null} by default, which
+     *         is right for a product that drops a unique constraint as the
+     *         index it is
      */
-    Map<String, String> indexConstraints(Connection conn, String catalog, String schema,
-                                         String table) {
+    public Map<String, String> indexConstraints(Connection conn, Ident id, String catalog,
+                                                String schema, String table) {
         return null;
     }
 
-    /** @return the key {@link #indexConstraints} files {@code index} under */
-    static String indexKey(String schema, String index) {
-        return (schema == null ? "" : schema) + '\0' + index;
+    /**
+     * @param schema the table's schema as {@code getIndexInfo} reports it, or
+     *               {@code null} on a product without schemas
+     * @return the key {@link #indexConstraints} files {@code index} under
+     */
+    public static String indexKey(String schema, String index) {
+        return (schema == null ? "" : schema.trim()) + '\0' + index.trim();
+    }
+
+    /**
+     * Runs a dictionary query whose rows are a table's schema, an index and
+     * the constraint it enforces, as {@link #indexConstraints} answers.
+     *
+     * @return the answer, or {@code null} if the query fails
+     */
+    static Map<String, String> askIndexConstraints(Connection conn, String what, String sql,
+                                                   List<String> args) {
+        return Attempt.on(conn, what, c -> {
+            try (PreparedStatement ps = c.prepareStatement(sql)) {
+                for (int i = 0; i < args.size(); i++) {
+                    ps.setString(i + 1, args.get(i));
+                }
+                Map<String, String> out = new HashMap<>();
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        String index = rs.getString(2);
+                        String constraint = rs.getString(3);
+                        if (index != null && constraint != null) {
+                            out.put(indexKey(rs.getString(1), index), constraint.trim());
+                        }
+                    }
+                }
+                return out;
+            }
+        }, null);
     }
 
     /**

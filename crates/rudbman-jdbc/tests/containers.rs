@@ -1440,6 +1440,92 @@ fn reference_without_columns(server: &Server) {
 
 // --- adding, dropping and renaming a column --------------------------------
 
+// --- Which constraint an index enforces ---------------------------------------
+
+on_every_product!(an_index_says_which_constraint_it_enforces => index_constraints);
+
+/// `getIndexInfo` lists a unique constraint's index and a unique index made by
+/// `CREATE UNIQUE INDEX` alike, and only the first is a constraint
+/// `DROP CONSTRAINT` can drop. Where the vendor reads its dictionary, each
+/// index row says which constraint it enforces — `null` for the plain index —
+/// and the constraint is dropped by that name. The MySQL family and
+/// CockroachDB drop a unique constraint as the index it is, plain or not, so
+/// their rows say nothing.
+fn index_constraints(server: &Server) {
+    let table = server.table("ixc");
+    let (pk, uq, ux) = (
+        server.constraint(&table, "_pk"),
+        server.constraint(&table, "_uq"),
+        server.constraint(&table, "_ux"),
+    );
+    let mut create = TableCreate::new([table.as_str()]);
+    create
+        .columns
+        .push(ColumnDef::new("id", "integer").with_not_null(true));
+    create
+        .columns
+        .push(ColumnDef::new("code", "varchar(10)").with_not_null(true));
+    create
+        .columns
+        .push(ColumnDef::new("email", "varchar(80)").with_not_null(true));
+    create
+        .constraints
+        .push(TableConstraint::primary_key(["id"]).with_name(pk.clone()));
+    create
+        .constraints
+        .push(TableConstraint::unique(["code"]).with_name(uq.clone()));
+    server.run(&plan_create(&create, server.dialect()).expect("the table plans"));
+    server.exec(&format!(
+        "create unique index {ux} on {table} ({})",
+        server.col("email")
+    ));
+
+    let rows = server.describe("indexes", &table);
+    let enforced = |index: &str| -> Option<Option<String>> {
+        rows.iter()
+            .find(|row| row.get("name").and_then(serde_json::Value::as_str) == Some(index))
+            .unwrap_or_else(|| panic!("{:?}: no index {index}: {rows:?}", server.product))
+            .get("constraint")
+            .map(|value| value.as_str().map(str::to_string))
+    };
+    match server.product {
+        Product::MySql | Product::MariaDb | Product::TiDb | Product::Cockroach => {
+            assert_eq!(enforced(&uq), None, "{:?}", server.product);
+            assert_eq!(enforced(&ux), None, "{:?}", server.product);
+        }
+        Product::Postgres | Product::MsSql | Product::Oracle | Product::Db2 | Product::Firebird => {
+            assert_eq!(
+                enforced(&uq),
+                Some(Some(uq.clone())),
+                "{:?}",
+                server.product
+            );
+            assert_eq!(enforced(&ux), Some(None), "{:?}: {rows:?}", server.product);
+            let key_index = rows
+                .iter()
+                .find(|row| row.get("constraint").and_then(serde_json::Value::as_str) == Some(&pk))
+                .unwrap_or_else(|| panic!("{:?}: the key's index: {rows:?}", server.product));
+            assert_eq!(
+                key_index.get("non_unique"),
+                Some(&serde_json::Value::Bool(false))
+            );
+        }
+    }
+
+    // The constraint goes by the name the row gave it.
+    let mut alter = TableAlter::new([table.as_str()]);
+    alter.drop_constraints.push(ConstraintDrop {
+        kind: ConstraintKind::Unique,
+        name: uq.clone(),
+    });
+    server.run(&plan_alter(&alter, server.dialect()).expect("the drop plans"));
+    assert!(
+        !server.has_unique_index(&table, &uq),
+        "{:?}: the unique constraint is still there",
+        server.product
+    );
+}
+
 // --- ALTER TABLE ... ADD CONSTRAINT ------------------------------------------
 
 on_every_product!(adds_a_key_and_a_reference_to_a_table_that_exists => add_constraints);

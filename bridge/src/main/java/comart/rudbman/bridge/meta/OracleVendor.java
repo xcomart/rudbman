@@ -27,6 +27,25 @@ import java.util.regex.Pattern;
 final class OracleVendor extends Vendor {
 
     /**
+     * The constraint behind each index, from {@code all_constraints}: a unique
+     * index made by {@code CREATE UNIQUE INDEX} has none.
+     */
+    @Override
+    public Map<String, String> indexConstraints(Connection conn, Ident id, String catalog,
+                                                String schema, String table) {
+        StringBuilder sql = new StringBuilder("SELECT owner, index_name, constraint_name"
+                + " FROM all_constraints"
+                + " WHERE constraint_type IN ('P', 'U') AND index_name IS NOT NULL"
+                + " AND table_name = ?");
+        List<String> args = new ArrayList<>(List.of(table));
+        if (schema != null) {
+            sql.append(" AND owner = ?");
+            args.add(schema);
+        }
+        return askIndexConstraints(conn, "all_constraints indexes", sql.toString(), args);
+    }
+
+    /**
      * What Oracle's driver writes into {@code REMARKS} for every routine -
      * "Standalone procedure or function", "Packaged function" - which says
      * nothing about the routine and is not a comment anyone wrote.

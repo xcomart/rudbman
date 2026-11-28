@@ -18,6 +18,31 @@ import java.util.Map;
 /** Microsoft SQL Server. */
 final class SqlServerVendor extends Vendor {
 
+    /**
+     * The constraint behind each index, from {@code sys.key_constraints} in
+     * the table's own database: a unique index made by
+     * {@code CREATE UNIQUE INDEX} has none.
+     */
+    @Override
+    public Map<String, String> indexConstraints(Connection conn, Ident id, String catalog,
+                                                String schema, String table) {
+        StringBuilder sql = new StringBuilder("SELECT s.name, i.name, k.name"
+                + " FROM " + SqlServerSchema.sys(id, catalog, "key_constraints") + " k"
+                + " JOIN " + SqlServerSchema.sys(id, catalog, "indexes") + " i"
+                + " ON i.object_id = k.parent_object_id AND i.index_id = k.unique_index_id"
+                + " JOIN " + SqlServerSchema.sys(id, catalog, "tables") + " t"
+                + " ON t.object_id = k.parent_object_id"
+                + " JOIN " + SqlServerSchema.sys(id, catalog, "schemas") + " s"
+                + " ON s.schema_id = t.schema_id"
+                + " WHERE k.type IN ('PK', 'UQ') AND t.name = ?");
+        List<String> args = new ArrayList<>(List.of(table));
+        if (schema != null) {
+            sql.append(" AND s.name = ?");
+            args.add(schema);
+        }
+        return askIndexConstraints(conn, "sys.key_constraints indexes", sql.toString(), args);
+    }
+
     @Override
     boolean names(String productName) {
         return productName.contains("microsoft sql server") || productName.contains("sql server");

@@ -5,9 +5,31 @@ import java.util.ArrayList;
 import java.sql.ResultSet;
 import java.sql.Connection;
 import java.util.List;
+import java.util.Map;
 
 /** IBM Db2. */
 final class Db2Vendor extends Vendor {
+
+    /**
+     * The constraint behind each index, from {@code SYSCAT.CONSTDEP}, where a
+     * key or a unique constraint depends on its index: a unique index made by
+     * {@code CREATE UNIQUE INDEX} has none.
+     */
+    @Override
+    public Map<String, String> indexConstraints(Connection conn, Ident id, String catalog,
+                                                String schema, String table) {
+        StringBuilder sql = new StringBuilder("SELECT c.TABSCHEMA, d.BNAME, c.CONSTNAME"
+                + " FROM SYSCAT.TABCONST c"
+                + " JOIN SYSCAT.CONSTDEP d ON d.CONSTNAME = c.CONSTNAME"
+                + " AND d.TABSCHEMA = c.TABSCHEMA AND d.TABNAME = c.TABNAME AND d.BTYPE = 'I'"
+                + " WHERE c.TYPE IN ('P', 'U') AND c.TABNAME = ?");
+        List<String> args = new ArrayList<>(List.of(table));
+        if (schema != null) {
+            sql.append(" AND c.TABSCHEMA = ?");
+            args.add(schema);
+        }
+        return askIndexConstraints(conn, "SYSCAT.CONSTDEP indexes", sql.toString(), args);
+    }
 
     @Override
     boolean names(String productName) {

@@ -10,9 +10,31 @@ import com.google.gson.JsonObject;
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
 import java.util.List;
+import java.util.Map;
 
 /** PostgreSQL and wire-compatible forks that keep the product name. */
 final class PostgresVendor extends Vendor {
+
+    /**
+     * The constraint behind each index, from {@code pg_constraint}: a unique
+     * index made by {@code CREATE UNIQUE INDEX} has none.
+     */
+    @Override
+    public Map<String, String> indexConstraints(Connection conn, Ident id, String catalog,
+                                                String schema, String table) {
+        StringBuilder sql = new StringBuilder("SELECT n.nspname, i.relname, c.conname"
+                + " FROM pg_catalog.pg_constraint c"
+                + " JOIN pg_catalog.pg_class t ON t.oid = c.conrelid"
+                + " JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace"
+                + " JOIN pg_catalog.pg_class i ON i.oid = c.conindid"
+                + " WHERE c.contype IN ('p', 'u') AND t.relname = ?");
+        List<String> args = new ArrayList<>(List.of(table));
+        if (schema != null) {
+            sql.append(" AND n.nspname = ?");
+            args.add(schema);
+        }
+        return askIndexConstraints(conn, "pg_constraint indexes", sql.toString(), args);
+    }
 
     @Override
     boolean names(String productName) {

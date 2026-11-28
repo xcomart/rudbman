@@ -7,9 +7,7 @@ import java.sql.ResultSet;
 import java.math.BigDecimal;
 import java.util.Set;
 import java.sql.Connection;
-import java.sql.PreparedStatement;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -44,12 +42,11 @@ final class H2Vendor extends Vendor {
 
     /**
      * H2 calls a constraint's index {@code <constraint>_INDEX_<n>}, so the
-     * dictionary says which constraint each index enforces. A unique index
-     * made by {@code CREATE UNIQUE INDEX} enforces none and is not listed.
+     * dictionary says which constraint each index enforces.
      */
     @Override
-    Map<String, String> indexConstraints(Connection conn, String catalog, String schema,
-                                         String table) {
+    public Map<String, String> indexConstraints(Connection conn, Ident id, String catalog,
+                                                String schema, String table) {
         StringBuilder sql = new StringBuilder(
                 "SELECT TABLE_SCHEMA, INDEX_NAME, CONSTRAINT_NAME"
                         + " FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS"
@@ -64,23 +61,7 @@ final class H2Vendor extends Vendor {
             sql.append(" AND TABLE_CATALOG = ?");
             args.add(catalog);
         }
-        return Attempt.on(conn, "H2 index constraints", c -> {
-            try (PreparedStatement ps = c.prepareStatement(sql.toString())) {
-                for (int i = 0; i < args.size(); i++) {
-                    ps.setString(i + 1, args.get(i));
-                }
-                Map<String, String> out = new HashMap<>();
-                try (ResultSet rs = ps.executeQuery()) {
-                    while (rs.next()) {
-                        String index = rs.getString(2);
-                        if (index != null) {
-                            out.put(indexKey(rs.getString(1), index), rs.getString(3));
-                        }
-                    }
-                }
-                return out;
-            }
-        }, null);
+        return askIndexConstraints(conn, "H2 index constraints", sql.toString(), args);
     }
 
     @Override

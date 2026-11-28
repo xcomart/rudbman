@@ -350,14 +350,18 @@ public final class Describe {
             }
         }
         Map<String, String> constraints = Dialect.of(dbm).vendor().indexConstraints(conn,
-                Json.str(req, "catalog"), Json.str(req, "schema"), requireTable(req));
+                Ident.of(dbm), Json.str(req, "catalog"), Json.str(req, "schema"),
+                requireTable(req));
         if (constraints != null) {
             for (JsonElement e : arr) {
                 JsonObject o = e.getAsJsonObject();
                 String name = Json.str(o, "name");
+                // Filed under the table's schema, or under none by a product
+                // whose dictionary the vendor reads without one.
                 String constraint = name == null
                         ? null
-                        : constraints.get(Vendor.indexKey(Json.str(o, "schema"), name));
+                        : constraints.getOrDefault(Vendor.indexKey(Json.str(o, "schema"), name),
+                                constraints.get(Vendor.indexKey(null, name)));
                 if (constraint == null) {
                     o.add("constraint", JsonNull.INSTANCE);
                 } else {

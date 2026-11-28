@@ -2686,11 +2686,14 @@ fn columns_of(items: &[Item]) -> Vec<LoadedColumn> {
 ///   constraint. Matched by name and, for the drivers that name the index and
 ///   the key differently, by covering exactly the key's columns.
 /// * **A unique index goes by the constraint it enforces, where the bridge can
-///   say.** H2 names a unique constraint's index `<constraint>_INDEX_<n>`, so
-///   its rows carry `constraint`: the name a drop has to send, or `null` for a
-///   unique index made by `CREATE UNIQUE INDEX`, which enforces no constraint,
-///   cannot be dropped as one, and is not offered. A row without the field
-///   comes from a product whose index carries its constraint's name.
+///   say.** PostgreSQL, Oracle, SQL Server, Db2, Firebird and H2 rows carry
+///   `constraint`, read from the product's dictionary: the name a drop has to
+///   send — H2 names a constraint's index `<constraint>_INDEX_<n>` — or `null`
+///   for a unique index made by `CREATE UNIQUE INDEX`, which enforces no
+///   constraint, cannot be dropped as one, and is not offered. A row without
+///   the field comes from a product that drops a unique constraint as the
+///   index it is (the MySQL family, CockroachDB), where every unique index is
+///   droppable that way.
 fn constraints_of(primary: &[Item], imported: &[Item], indexes: &[Item]) -> Vec<LoadedConstraint> {
     let mut constraints = Vec::new();
 

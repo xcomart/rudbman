@@ -324,6 +324,22 @@ final class ProfileVendor extends Vendor {
 
     // --------------------------------------------------------------- comments
 
+    /**
+     * The script's answer, and never the base's: a profile's product may keep
+     * its indexes otherwise than its base does. CockroachDB, on PostgreSQL's
+     * base, drops a unique constraint as the index it is, plain unique index or
+     * not, and taking PostgreSQL's dictionary for it would hide the ones it can
+     * drop.
+     */
+    @Override
+    public Map<String, String> indexConstraints(Connection conn, Ident id, String catalog,
+                                                String schema, String table) {
+        if (hooks.defines("indexConstraints")) {
+            return hooks.call("indexConstraints", conn, id, catalog, schema, table);
+        }
+        return null;
+    }
+
     @Override
     boolean marksViewsInRemarks() {
         Boolean value = flag(comments, "marks_views_in_remarks");
