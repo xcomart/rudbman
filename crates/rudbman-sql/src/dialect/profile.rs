@@ -20,7 +20,10 @@ use std::sync::RwLock;
 
 use super::{Dialect, DialectId, Syntax, Vendor};
 use crate::block::{BeginRule, Family as Block, Routines};
-use crate::ddl::{AlterStyle, AttrStyle, ColumnRename, DropStyle, TableRename, Unsupported};
+use crate::ddl::{
+    AlterStyle, AttrStyle, ColumnRename, DropStyle, IndexCreate, IndexDrop, TableRename,
+    Unsupported,
+};
 use crate::explain::Explain;
 use crate::format::ddl::Family as Layout;
 use crate::ident::Folding;
@@ -248,6 +251,8 @@ pub struct AlterSpec {
     pub constraints: Option<ConstraintDrops>,
     pub check_drop: Option<String>,
     pub table_rename: Option<TableRenameSpec>,
+    pub index_create: Option<IndexCreateSpec>,
+    pub index_drop: Option<IndexDropSpec>,
     pub reorg: Option<bool>,
 }
 
@@ -280,6 +285,23 @@ pub enum ConstraintDrops {
     Named,
     PerKind,
     Rebuild,
+}
+
+/// How a `CREATE INDEX` names the index and its table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(missing_docs)]
+pub enum IndexCreateSpec {
+    Bare,
+    Qualified,
+    QualifiedOnBare,
+}
+
+/// How an index is dropped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(missing_docs)]
+pub enum IndexDropSpec {
+    Qualified,
+    OnTable,
 }
 
 /// How a table is renamed.
@@ -868,6 +890,19 @@ fn alter_over(id: &str, spec: &AlterSpec, base: &AlterStyle) -> Result<AlterStyl
             TableRenameSpec::None => TableRename::None,
         };
     }
+    if let Some(value) = spec.index_create {
+        out.index_create = match value {
+            IndexCreateSpec::Bare => IndexCreate::Bare,
+            IndexCreateSpec::Qualified => IndexCreate::Qualified,
+            IndexCreateSpec::QualifiedOnBare => IndexCreate::QualifiedOnBare,
+        };
+    }
+    if let Some(value) = spec.index_drop {
+        out.index_drop = match value {
+            IndexDropSpec::Qualified => IndexDrop::Qualified,
+            IndexDropSpec::OnTable => IndexDrop::OnTable,
+        };
+    }
     if let Some(value) = spec.reorg {
         out.reorg = value;
     }
@@ -1383,6 +1418,15 @@ impl ProfileSpec {
                         TableRename::RenameTable => TableRenameSpec::RenameTable,
                         TableRename::SpRename => TableRenameSpec::SpRename,
                         TableRename::None => TableRenameSpec::None,
+                    }),
+                    index_create: Some(match alter.index_create {
+                        IndexCreate::Bare => IndexCreateSpec::Bare,
+                        IndexCreate::Qualified => IndexCreateSpec::Qualified,
+                        IndexCreate::QualifiedOnBare => IndexCreateSpec::QualifiedOnBare,
+                    }),
+                    index_drop: Some(match alter.index_drop {
+                        IndexDrop::Qualified => IndexDropSpec::Qualified,
+                        IndexDrop::OnTable => IndexDropSpec::OnTable,
                     }),
                     reorg: Some(alter.reorg),
                 }

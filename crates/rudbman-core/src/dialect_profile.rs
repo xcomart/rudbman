@@ -15,8 +15,8 @@
 use rudbkit_core::dialects::{self as shared, null_or};
 use rudbman_sql::dialect::profile::{
     AlterSpec, AttrSpec, BlockBegin, BlockLanguage, BlockRoutines, BlocksSpec, ColumnRenameSpec,
-    ConstraintDrops, DropsSpec, ExplainSpec, NameFolding, ProfileSpec, RoutineLayout, ScriptClient,
-    SyntaxSpec, TableRenameSpec,
+    ConstraintDrops, DropsSpec, ExplainSpec, IndexCreateSpec, IndexDropSpec, NameFolding,
+    ProfileSpec, RoutineLayout, ScriptClient, SyntaxSpec, TableRenameSpec,
 };
 use rudbman_sql::{RoutineDrop, SchemaDrop, TableTruncate, TriggerDrop, Unsupported};
 use serde::{Deserialize, Serialize};
@@ -260,6 +260,10 @@ struct YamlAlter {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     table_rename: Option<YTableRename>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    index_create: Option<YIndexCreate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    index_drop: Option<YIndexDrop>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     reorg: Option<bool>,
 }
 
@@ -376,6 +380,15 @@ spelled!(YTableRename <=> TableRenameSpec {
     SpRename = "sp_rename",
     None = "none",
 });
+spelled!(YIndexCreate <=> IndexCreateSpec {
+    Bare = "bare",
+    Qualified = "qualified",
+    QualifiedOnBare = "qualified_on_bare",
+});
+spelled!(YIndexDrop <=> IndexDropSpec {
+    Qualified = "qualified",
+    OnTable = "on_table",
+});
 spelled!(YSchemaDrop <=> SchemaDrop {
     None = "none",
     Schema = "schema",
@@ -450,6 +463,8 @@ fn into_spec(file: YamlProfile) -> ProfileSpec {
             constraints: alter.constraints.map(Into::into),
             check_drop: alter.check_drop,
             table_rename: alter.table_rename.map(Into::into),
+            index_create: alter.index_create.map(Into::into),
+            index_drop: alter.index_drop.map(Into::into),
             reorg: alter.reorg,
         },
         unsupported_reasons: [
@@ -519,6 +534,8 @@ fn yaml_of(spec: &ProfileSpec) -> YamlProfile {
         constraints: a.constraints.map(Into::into),
         check_drop: a.check_drop.clone(),
         table_rename: a.table_rename.map(Into::into),
+        index_create: a.index_create.map(Into::into),
+        index_drop: a.index_drop.map(Into::into),
         reorg: a.reorg,
     };
     let d = &spec.drops;

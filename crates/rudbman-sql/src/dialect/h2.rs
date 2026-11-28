@@ -2,7 +2,7 @@
 
 use super::{DialectId, Syntax, Vendor};
 use crate::block::{BeginRule, Family as Block, Routines};
-use crate::ddl::{AlterStyle, ColumnRename};
+use crate::ddl::{AlterStyle, ColumnRename, IndexCreate};
 use crate::explain::Explain;
 use crate::format::ddl::Family as Layout;
 use crate::ident::Folding;
@@ -85,9 +85,11 @@ const FUNCTIONS: &[&str] = &[
     "SUBSTRING",
 ];
 
-/// H2: standard except that a rename is a clause of `ALTER COLUMN`.
+/// H2: standard except that a rename is a clause of `ALTER COLUMN`, and an
+/// index is named in its table's schema.
 const ALTER: AlterStyle = AlterStyle {
     column_rename: ColumnRename::AlterRenameTo,
+    index_create: IndexCreate::Qualified,
     ..AlterStyle::STANDARD
 };
 

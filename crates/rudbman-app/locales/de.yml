@@ -669,6 +669,9 @@ struct:
   references: Referenzierte Tabelle
   referenced_columns: Referenzierte Spalten (optional)
   add_constraint: Constraint hinzufügen
+  indexes: Indizes
+  new_index: Neuer Index
+  add_index: Index hinzufügen
   rename_table: Tabelle umbenennen
   new_name: Neuer Name
   new_table: Neue Tabelle

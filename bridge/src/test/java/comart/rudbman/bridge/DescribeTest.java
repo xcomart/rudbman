@@ -368,6 +368,25 @@ class DescribeTest {
         assertTrue(sawKey, byIndex.toString());
     }
 
+    /**
+     * H2 makes an index for every foreign key, and that index says it is the
+     * key's - so the pane does not offer a {@code DROP INDEX} H2 would refuse
+     * - while one the user made says it is nobody's.
+     */
+    @Test
+    void aForeignKeysIndexSaysItIsTheKeys() {
+        JsonArray items = describe("indexes", "schema", "APP", "table", "CHILD");
+        Map<String, JsonElement> byIndex = new HashMap<>();
+        for (JsonElement e : items) {
+            JsonObject o = e.getAsJsonObject();
+            byIndex.put(o.get("name").getAsString(), o.get("constraint"));
+        }
+        assertTrue(byIndex.get("IDX_CHILD_NOTE").isJsonNull(), byIndex.toString());
+        assertTrue(byIndex.values().stream().anyMatch(
+                c -> !c.isJsonNull() && "FK_CHILD_PARENT".equals(c.getAsString())),
+                byIndex.toString());
+    }
+
     @Test
     void typeInfo() {
         JsonArray items = describe("type_info");

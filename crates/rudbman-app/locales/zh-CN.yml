@@ -669,6 +669,9 @@ struct:
   references: 引用的表
   referenced_columns: 引用的列（可选）
   add_constraint: 添加约束
+  indexes: 索引
+  new_index: 添加索引
+  add_index: 添加索引
   rename_table: 重命名表
   new_name: 新名称
   new_table: 新建表

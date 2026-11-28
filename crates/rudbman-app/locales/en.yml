@@ -991,8 +991,8 @@ struct:
   # key is pressed.
   read_only: This connection is read-only, so this table's structure can be read but not changed.
   # What is staged but not yet sent, in the pane's header. One per column,
-  # constraint or rename the user touched — not one per statement, because a
-  # column with three attributes changed is one row they edited.
+  # constraint, index or rename the user touched — not one per statement,
+  # because a column with three attributes changed is one row they edited.
   pending: "%{count} pending changes"
 
   # The column table, and its headings.
@@ -1054,6 +1054,15 @@ struct:
   # product accepts as an omitted list.
   referenced_columns: Referenced columns (optional)
   add_constraint: Add constraint
+
+  # The index table and the form under it. Each index is a CREATE INDEX or a
+  # DROP INDEX of its own. INDEX, UNIQUE INDEX and the UNIQUE checkbox are SQL
+  # keywords and carry no keys, as NOT NULL does above; the name field reuses
+  # `name`, since an index's is required where a constraint's is optional.
+  # Indexes a constraint is built on are listed with the constraint.
+  indexes: Indexes
+  new_index: Add an index
+  add_index: Add index
 
   # A bare name: a rename moves a table within its schema, and no product takes
   # a qualified target.

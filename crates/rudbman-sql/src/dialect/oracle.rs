@@ -2,7 +2,7 @@
 
 use super::{DialectId, Syntax, Vendor};
 use crate::block::Family as Block;
-use crate::ddl::{AlterStyle, AttrStyle};
+use crate::ddl::{AlterStyle, AttrStyle, IndexCreate};
 use crate::explain::Explain;
 use crate::format::ddl::Family as Layout;
 use crate::ident::Folding;
@@ -117,6 +117,9 @@ const ALTER: AlterStyle = AlterStyle {
     add: "ADD",
     default_first: true,
     attrs: AttrStyle::ModifyChanged,
+    // A bare name puts the index in the session's own schema, which is the
+    // table's only when the table is the session user's.
+    index_create: IndexCreate::Qualified,
     ..AlterStyle::STANDARD
 };
 

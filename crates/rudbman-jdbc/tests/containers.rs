@@ -113,6 +113,7 @@
 //! reverse order of creation, so a child goes before the parent it references.
 
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -126,7 +127,8 @@ use rudbman_jdbc::{
 // string than the one the application sends.
 use rudbman_sql::{
     ColumnChange, ColumnDef, ConstraintDrop, ConstraintKind, Dialect, InsertCell, TableAlter,
-    TableConstraint, TableCreate, TableEdits, format_ddl, plan_alter, plan_create, plan_edits,
+    TableConstraint, TableCreate, TableEdits, TableIndex, format_ddl, plan_alter, plan_create,
+    plan_edits,
 };
 
 /// The process-wide JVM, started by whichever test needs it first.
@@ -804,6 +806,18 @@ impl Server {
     }
 
     /// Whether `table` carries a unique index called `name`.
+    /// `table`'s name parts as the structure pane writes them: the schema, or
+    /// the catalog where there is no schema, and then the table.
+    fn parts(&self, table: &str) -> Vec<String> {
+        self.schema
+            .iter()
+            .chain(self.catalog.iter())
+            .take(1)
+            .cloned()
+            .chain(std::iter::once(table.to_string()))
+            .collect()
+    }
+
     fn has_unique_index(&self, table: &str, name: &str) -> bool {
         self.describe("indexes", table).iter().any(|item| {
             item.get("name").and_then(serde_json::Value::as_str) == Some(name)
@@ -1522,6 +1536,193 @@ fn index_constraints(server: &Server) {
     assert!(
         !server.has_unique_index(&table, &uq),
         "{:?}: the unique constraint is still there",
+        server.product
+    );
+}
+
+// --- CREATE INDEX / DROP INDEX ---------------------------------------------
+
+on_every_product!(makes_and_drops_an_index => indexes);
+
+/// The indexes of one `DESCRIBE indexes` answer that the structure pane offers
+/// for a `DROP INDEX`, by its rule: not one whose row names a constraint, not a
+/// unique one on a product whose rows cannot say, and not one carrying a
+/// constraint's name. Each as `(unique, columns in key order)`.
+fn offered_indexes(
+    rows: &[serde_json::Map<String, serde_json::Value>],
+    constraints: &[&str],
+) -> BTreeMap<String, (bool, Vec<String>)> {
+    /// Whether an index is unique, and its columns beside their ordinals.
+    type Found = (bool, Vec<(i64, String)>);
+    let mut found: BTreeMap<String, Found> = BTreeMap::new();
+    for row in rows {
+        let (Some(name), Some(column)) = (
+            row.get("name").and_then(serde_json::Value::as_str),
+            row.get("column").and_then(serde_json::Value::as_str),
+        ) else {
+            continue;
+        };
+        let unique = row.get("non_unique").and_then(serde_json::Value::as_bool) == Some(false);
+        let owned = match row.get("constraint") {
+            Some(serde_json::Value::String(_)) => true,
+            Some(_) => false,
+            None => unique,
+        };
+        if owned || constraints.contains(&name) {
+            continue;
+        }
+        let ordinal = row
+            .get("ordinal")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0);
+        found
+            .entry(name.to_string())
+            .or_insert_with(|| (unique, Vec::new()))
+            .1
+            .push((ordinal, column.to_string()));
+    }
+    found
+        .into_iter()
+        .map(|(name, (unique, mut columns))| {
+            columns.sort();
+            (
+                name,
+                (unique, columns.into_iter().map(|(_, c)| c).collect()),
+            )
+        })
+        .collect()
+}
+
+/// `plan_create`'s and `plan_alter`'s index statements against the table's
+/// schema-qualified name — the name the structure pane writes — read back out
+/// of the catalog and dropped again.
+///
+/// The table has a key and a named foreign key beside the indexes, so the
+/// pane's rule is checked where it matters: the key's index and the one the
+/// MySQL family and Firebird make for the reference are the constraints', and
+/// only the three made here are offered. Where the rows can say whose an index
+/// is, an unnamed foreign key is added as well, whose index — Firebird makes
+/// one — carries no name to go by.
+fn indexes(server: &Server) {
+    let parent = server.table("ixp");
+    let table = server.table("ixt");
+    let (made, by_both, one_num, fk) = (
+        server.constraint(&table, "_m"),
+        server.constraint(&table, "_b"),
+        server.constraint(&table, "_n"),
+        server.constraint(&table, "_fk"),
+    );
+    let parts = server.parts(&table);
+
+    let mut create = TableCreate::new(server.parts(&parent));
+    create
+        .columns
+        .push(ColumnDef::new("id", "integer").with_not_null(true));
+    create
+        .constraints
+        .push(TableConstraint::primary_key(["id"]));
+    server.run(&plan_create(&create, server.dialect()).expect("the parent plans"));
+
+    // Born with one index, in the batch that makes it.
+    let mut create = TableCreate::new(parts.clone());
+    create
+        .columns
+        .push(ColumnDef::new("id", "integer").with_not_null(true));
+    for column in ["num", "code", "grp", "pid", "qid"] {
+        let type_sql = if column == "code" {
+            "varchar(10)"
+        } else {
+            "integer"
+        };
+        create.columns.push(ColumnDef::new(column, type_sql));
+    }
+    create
+        .constraints
+        .push(TableConstraint::primary_key(["id"]));
+    create.constraints.push(
+        TableConstraint::foreign_key_to(["pid"], server.parts(&parent), ["id"])
+            .with_name(fk.clone()),
+    );
+    create.indexes.push(TableIndex::new(made.clone(), ["code"]));
+    let batch = plan_create(&create, server.dialect()).expect("the table plans");
+    assert_eq!(batch.len(), 2, "{batch:?}");
+    server.run(&batch);
+
+    // And two more once it exists.
+    let mut alter = TableAlter::new(parts.clone());
+    alter
+        .add_indexes
+        .push(TableIndex::new(by_both.clone(), ["grp", "code"]));
+    alter
+        .add_indexes
+        .push(TableIndex::new(one_num.clone(), ["num"]).with_unique(true));
+    server.run(&plan_alter(&alter, server.dialect()).expect("the indexes plan"));
+
+    let says = server
+        .describe("indexes", &table)
+        .iter()
+        .any(|row| row.contains_key("constraint"));
+    if says {
+        let mut alter = TableAlter::new(parts.clone());
+        alter.add_constraints.push(TableConstraint::foreign_key_to(
+            ["qid"],
+            server.parts(&parent),
+            ["id"],
+        ));
+        server.run(&plan_alter(&alter, server.dialect()).expect("the second reference plans"));
+    }
+
+    let rows = server.describe("indexes", &table);
+    let key = server.primary_key_name(&table).unwrap_or_default();
+    let offered = offered_indexes(&rows, &[key.as_str(), fk.as_str()]);
+    let columns = |names: &[&str]| -> Vec<String> { names.iter().map(|n| n.to_string()).collect() };
+    let mut expected = BTreeMap::from([
+        (made.clone(), (false, columns(&["code"]))),
+        (by_both.clone(), (false, columns(&["grp", "code"]))),
+    ]);
+    // A product whose rows cannot say lists every unique index as a unique
+    // constraint, and drops it as one.
+    if says {
+        expected.insert(one_num.clone(), (true, columns(&["num"])));
+    }
+    assert_eq!(offered, expected, "{:?}: {rows:?}", server.product);
+    assert_eq!(
+        says,
+        !matches!(
+            server.product,
+            Product::MySql | Product::MariaDb | Product::TiDb | Product::Cockroach
+        )
+    );
+
+    // The unique one bites.
+    let (id, num) = (server.col("id"), server.col("num"));
+    server.exec(&format!("insert into {table} ({id}, {num}) values (1, 7)"));
+    server
+        .session
+        .execute(&StatementSpec::new(format!(
+            "insert into {table} ({id}, {num}) values (2, 7)"
+        )))
+        .expect_err("the unique index refuses a second 7");
+
+    // Everything offered drops by the name it was offered under, and the
+    // constraints stay.
+    let mut alter = TableAlter::new(parts.clone());
+    alter.drop_indexes = offered.keys().cloned().collect();
+    server.run(&plan_alter(&alter, server.dialect()).expect("the drops plan"));
+    let rows = server.describe("indexes", &table);
+    let left = offered_indexes(&rows, &[key.as_str(), fk.as_str()]);
+    assert!(
+        left.keys().all(|name| !expected.contains_key(name)),
+        "{:?}: {left:?}",
+        server.product
+    );
+    assert_eq!(server.primary_key(&table), ["id"]);
+    assert!(
+        server
+            .references(&table)
+            .iter()
+            .any(|(column, _, _)| column == "pid"),
+        "{:?}: the foreign key went with its index",
         server.product
     );
 }

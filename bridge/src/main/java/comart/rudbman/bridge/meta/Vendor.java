@@ -467,14 +467,19 @@ public abstract class Vendor {
     /**
      * Which constraint each of a table's indexes enforces, for the structure
      * pane, which drops a unique constraint by the name its index is listed
-     * under.
+     * under and drops by {@code DROP INDEX} only the indexes no constraint
+     * owns.
      *
      * <p>On most products a constraint's index carries the constraint's name,
      * so that name is the one to drop. But a unique index made by
      * {@code CREATE UNIQUE INDEX} enforces no constraint, and
      * {@code DROP CONSTRAINT} cannot drop it; and H2 gives a constraint's
      * index a name of its own. Where this answers, an index it leaves out
-     * enforces nothing, and the pane does not offer it as a constraint.
+     * enforces nothing, and the pane does not offer it as a constraint but
+     * offers it as an index. A product that makes an index for every foreign
+     * key (H2, Firebird) answers for those too, under the key's name, since
+     * the index cannot be dropped while the key stands; an index a key and a
+     * reference share goes by the key.
      *
      * @return constraint names keyed by {@link #indexKey} of the table's
      *         schema and the index, or {@code null} to take every unique

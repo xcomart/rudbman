@@ -669,6 +669,9 @@ struct:
   references: Table référencée
   referenced_columns: Colonnes référencées (facultatif)
   add_constraint: Ajouter la contrainte
+  indexes: Index
+  new_index: Nouvel index
+  add_index: "Ajouter l'index"
   rename_table: Renommer la table
   new_name: Nouveau nom
   new_table: Nouvelle table

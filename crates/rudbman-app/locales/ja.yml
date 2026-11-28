@@ -669,6 +669,9 @@ struct:
   references: 参照先テーブル
   referenced_columns: 参照先の列（任意）
   add_constraint: 制約を追加
+  indexes: インデックス
+  new_index: 新しいインデックス
+  add_index: インデックスを追加
   rename_table: テーブル名の変更
   new_name: 新しい名前
   new_table: 新規テーブル

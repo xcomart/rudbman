@@ -6,7 +6,7 @@
 
 use super::{DialectId, Syntax, Vendor};
 use crate::block::{BeginRule, Family as Block, Routines};
-use crate::ddl::{AlterStyle, TableRename};
+use crate::ddl::{AlterStyle, IndexCreate, TableRename};
 use crate::explain::Explain;
 use crate::format::ddl::Family as Layout;
 use crate::ident::Folding;
@@ -126,11 +126,13 @@ const FUNCTIONS: &[&str] = &[
     "VARCHAR_FORMAT",
 ];
 
-/// Db2: the standard clauses, `RENAME TABLE` for the table, and a
-/// `REORG` after the changes that need one.
+/// Db2: the standard clauses, `RENAME TABLE` for the table, a `REORG` after
+/// the changes that need one, and an index named in its table's schema.
 const ALTER: AlterStyle = AlterStyle {
     table_rename: TableRename::RenameTable,
     reorg: true,
+    // A bare name is qualified by `CURRENT SCHEMA`, not by the table's.
+    index_create: IndexCreate::Qualified,
     ..AlterStyle::STANDARD
 };
 

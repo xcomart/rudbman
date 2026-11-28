@@ -2,7 +2,7 @@
 
 use super::{DialectId, Syntax, Vendor};
 use crate::block::{BeginRule, Family as Block, Routines};
-use crate::ddl::{AlterStyle, AttrStyle, DropStyle, Unsupported};
+use crate::ddl::{AlterStyle, AttrStyle, DropStyle, IndexCreate, Unsupported};
 use crate::explain::Explain;
 use crate::format::ddl::Family as Layout;
 use crate::ident::Folding;
@@ -85,10 +85,14 @@ const FUNCTIONS: &[&str] = &[
     "TOTAL",
 ];
 
-/// SQLite: adds, drops and renames only.
+/// SQLite: adds, drops and renames only — and indexes, which are statements
+/// of their own rather than clauses of an `ALTER`.
 const ALTER: AlterStyle = AlterStyle {
     attrs: AttrStyle::Rebuild,
     constraints: DropStyle::Rebuild,
+    // `CREATE INDEX s.i ON t`: the schema goes on the index, and the table's
+    // name may not carry one.
+    index_create: IndexCreate::QualifiedOnBare,
     ..AlterStyle::STANDARD
 };
 

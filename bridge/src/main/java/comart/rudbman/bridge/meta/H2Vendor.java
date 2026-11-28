@@ -42,7 +42,9 @@ final class H2Vendor extends Vendor {
 
     /**
      * H2 calls a constraint's index {@code <constraint>_INDEX_<n>}, so the
-     * dictionary says which constraint each index enforces.
+     * dictionary says which constraint each index enforces - a foreign key's
+     * too, since H2 makes an index for every one. The foreign keys come first
+     * so that an index a key and a reference share goes by the key.
      */
     @Override
     public Map<String, String> indexConstraints(Connection conn, Ident id, String catalog,
@@ -50,7 +52,7 @@ final class H2Vendor extends Vendor {
         StringBuilder sql = new StringBuilder(
                 "SELECT TABLE_SCHEMA, INDEX_NAME, CONSTRAINT_NAME"
                         + " FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS"
-                        + " WHERE CONSTRAINT_TYPE IN ('UNIQUE', 'PRIMARY KEY')"
+                        + " WHERE CONSTRAINT_TYPE IN ('UNIQUE', 'PRIMARY KEY', 'FOREIGN KEY')"
                         + " AND TABLE_NAME = ?");
         List<String> args = new ArrayList<>(List.of(table));
         if (schema != null) {
@@ -61,6 +63,7 @@ final class H2Vendor extends Vendor {
             sql.append(" AND TABLE_CATALOG = ?");
             args.add(catalog);
         }
+        sql.append(" ORDER BY CASE CONSTRAINT_TYPE WHEN 'FOREIGN KEY' THEN 0 ELSE 1 END");
         return askIndexConstraints(conn, "H2 index constraints", sql.toString(), args);
     }
 

@@ -63,19 +63,28 @@
 //!
 //! # Statement order
 //!
-//! Constraint drops, then column adds, then column changes, then column drops,
-//! then constraint adds, then the table rename. Constraints are dropped first
-//! because one naming a column blocks that column's drop, and added once every
-//! column is in its final shape: a primary key wants its columns `NOT NULL`
-//! already, a key over an added column wants the column there, and a key over
-//! a renamed column names it by its new name. On Db2 the adds also come after
-//! the `REORG` a batch may end with (below), since a table in reorg pending
-//! refuses the index a key is built on. The table rename goes last, so that
-//! every statement before it names the table the way the catalog still holds
-//! it — the rule a column's own rename follows inside a single
-//! [`ColumnChange`] that renames *and* retypes, where the attribute statements
-//! come first, name the column by [`ColumnChange::from`], and the rename
-//! comes last.
+//! Constraint drops, then index drops, then column adds, then column changes,
+//! then column drops, then index creates, then constraint adds, then the table
+//! rename. Constraints are dropped first because one naming a column blocks
+//! that column's drop, and an index after them because the MySQL family will
+//! not drop the index a foreign key is still using; SQL Server will not drop a
+//! column an index covers, which is why both come before any column
+//! statement.
+//!
+//! Indexes and constraints are made once every column is in its final shape:
+//! a primary key wants its columns `NOT NULL` already, a key or an index over
+//! an added column wants the column there, and one over a renamed column names
+//! it by its new name. The indexes go first, so that a foreign key added on the
+//! MySQL family uses the index made for it instead of making a second one. On
+//! Db2 both also come after the `REORG` a batch may end with (below), since a
+//! table in reorg pending refuses an index, including the one a key is built
+//! on.
+//!
+//! The table rename goes last, so that every statement before it names the
+//! table the way the catalog still holds it — the rule a column's own rename
+//! follows inside a single [`ColumnChange`] that renames *and* retypes, where
+//! the attribute statements come first, name the column by
+//! [`ColumnChange::from`], and the rename comes last.
 //!
 //! Within one column's attribute statements the order is type, then default,
 //! then nullability. A default that is already in place when the column is made
@@ -162,14 +171,14 @@
 //! six of them. So the name is [`Option`], and `None` writes no `CONSTRAINT`
 //! prefix at all.
 //!
-//! The statement comes back as a one-element `Vec<String>`, not a `String`, so
-//! that it drops into the same batch, the same preview and the same runner as
-//! [`plan_alter`]'s — and so that a dialect which one day needs a follow-up
-//! statement does not change the signature. It is written across several lines,
-//! one column or constraint to a line and the closing parenthesis on its own,
-//! where an `ALTER` is written on one: this statement is read before it is run
-//! and *is* the confirmation, and a forty-column table on a single line is not
-//! something anybody checks.
+//! The statement comes back in a `Vec<String>`, not as a `String`, so that it
+//! drops into the same batch, the same preview and the same runner as
+//! [`plan_alter`]'s — and so that the indexes made with the table follow it in
+//! that batch, one `CREATE INDEX` each (see below). It is written across
+//! several lines, one column or constraint to a line and the closing
+//! parenthesis on its own, where an `ALTER` is written on one: this statement
+//! is read before it is run and *is* the confirmation, and a forty-column
+//! table on a single line is not something anybody checks.
 //!
 //! Two things are deliberately absent from it. **Auto-increment is not
 //! modeled**: it is spelled at least five ways — `SERIAL`, `AUTO_INCREMENT`
@@ -192,6 +201,29 @@
 //! names the column and is clear; and a check here would have to compare two
 //! names for equality, which is the catalog's case folding — the exact question
 //! [`Dialect::quote_ident`] exists so that this crate never has to answer.
+//!
+//! # Indexes
+//!
+//! A [`TableIndex`] is not a clause of the table: no product but MySQL takes
+//! one inside a `CREATE TABLE`, so each is a `CREATE [UNIQUE] INDEX` of its
+//! own — after the `CREATE TABLE` in [`plan_create`]'s batch, and in its place
+//! in [`plan_alter`]'s. Every product puts the index in the table's schema,
+//! and two rows of `AlterStyle` say how that is written. PostgreSQL, SQL
+//! Server and the MySQL family take the index's name bare and refuse a
+//! qualified one, while Oracle, Db2 and H2 read a bare name as one in the
+//! session's current schema, so there the name is qualified with the table's
+//! — and SQLite puts that qualifier on the index and refuses it on the table.
+//! A drop is `DROP INDEX s.i` where an index is a schema object of its own,
+//! and `DROP INDEX i ON t` on SQL Server and the MySQL family, where it is
+//! named within its table.
+//!
+//! An index has a name, its columns in key order and whether it is unique,
+//! and nothing else: no sort direction, expression, `WHERE`, method or
+//! included columns. Each is spelled differently on every product that has
+//! it, and some have none; an index that needs one is a statement for the SQL
+//! editor. And unlike a constraint's, its name is required, since every
+//! product but PostgreSQL refuses a `CREATE INDEX` without one and a drop has
+//! nothing else to go by.
 //!
 //! # What is deliberately not here
 //!
@@ -346,12 +378,25 @@ pub struct TableAlter {
     pub table: Vec<String>,
     /// The constraints to drop, first, before anything they name is touched.
     pub drop_constraints: Vec<ConstraintDrop>,
+    /// The **bare** names of the indexes to drop, once the constraints are
+    /// gone and before any column is touched.
+    ///
+    /// Bare because the index is dropped in the table's own schema, which is
+    /// where every product puts one this module makes.
+    pub drop_indexes: Vec<String>,
     /// The columns to add.
     pub adds: Vec<ColumnDef>,
     /// The columns to change, each carrying both sides.
     pub changes: Vec<ColumnChange>,
     /// Column names to drop.
     pub drops: Vec<String>,
+    /// The indexes to make, once every column above is in its final shape
+    /// and ahead of the constraints.
+    ///
+    /// Each is a `CREATE INDEX` of its own, the statement [`plan_create`]
+    /// writes after a `CREATE TABLE`. A column renamed in
+    /// [`TableAlter::changes`] is named by its new name.
+    pub add_indexes: Vec<TableIndex>,
     /// The constraints to add, once every column above is in its final shape.
     ///
     /// The clause is the one [`plan_create`] writes inside a `CREATE TABLE`,
@@ -385,9 +430,11 @@ impl TableAlter {
     /// Whether there is nothing to apply.
     pub fn is_empty(&self) -> bool {
         self.drop_constraints.is_empty()
+            && self.drop_indexes.is_empty()
             && self.adds.is_empty()
             && self.changes.is_empty()
             && self.drops.is_empty()
+            && self.add_indexes.is_empty()
             && self.add_constraints.is_empty()
             && self.rename_to.is_none()
     }
@@ -539,6 +586,64 @@ impl TableConstraint {
     }
 }
 
+/// One index, made by a `CREATE INDEX` of its own on a table that exists or
+/// on one being created.
+///
+/// Not a clause of the table the way a [`TableConstraint`] is: no product but
+/// MySQL takes an index inside a `CREATE TABLE`, so it is always a statement
+/// of its own, after the table's. Its columns are names, in key order, and
+/// nothing else — no sort direction, no expression, no `WHERE`, no method or
+/// included columns; see the [module documentation](self).
+///
+/// ```
+/// use rudbman_sql::{Dialect, TableAlter, TableIndex, plan_alter};
+///
+/// let mut alter = TableAlter::new(["app", "orders"]);
+/// alter
+///     .add_indexes
+///     .push(TableIndex::new("orders_by_customer", ["cust_id", "placed"]).with_unique(true));
+///
+/// assert_eq!(
+///     plan_alter(&alter, &Dialect::POSTGRES).unwrap(),
+///     ["CREATE UNIQUE INDEX orders_by_customer ON app.orders (cust_id, placed)"]
+/// );
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TableIndex {
+    /// Its **bare** name.
+    ///
+    /// Required, where a constraint's is optional: every product but
+    /// PostgreSQL refuses a `CREATE INDEX` without one, and it is the only
+    /// thing a later `DROP INDEX` has to go by. Empty is
+    /// [`DdlError::NoIndexName`].
+    pub name: String,
+    /// The columns it covers, in key order: an index on `(a, b)` answers a
+    /// search on `a` and one on `(b, a)` does not.
+    pub columns: Vec<String>,
+    /// Whether it refuses two rows with the same key: `CREATE UNIQUE INDEX`.
+    pub unique: bool,
+}
+
+impl TableIndex {
+    /// A plain index called `name` over `columns`, in key order.
+    pub fn new(
+        name: impl Into<String>,
+        columns: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        TableIndex {
+            name: name.into(),
+            columns: columns.into_iter().map(Into::into).collect(),
+            unique: false,
+        }
+    }
+
+    /// This index, `UNIQUE` or not.
+    pub fn with_unique(mut self, unique: bool) -> Self {
+        self.unique = unique;
+        self
+    }
+}
+
 /// One table to create, and the input to [`plan_create`].
 ///
 /// A table is its name, its columns in the order they are written, and the
@@ -575,6 +680,9 @@ pub struct TableCreate {
     pub columns: Vec<ColumnDef>,
     /// The table-level constraints, in the order they are written.
     pub constraints: Vec<TableConstraint>,
+    /// The indexes made on it, one `CREATE INDEX` each after the
+    /// `CREATE TABLE`, in this order.
+    pub indexes: Vec<TableIndex>,
 }
 
 impl TableCreate {
@@ -602,7 +710,7 @@ impl TableCreate {
     /// is — [`plan_create`] refuses it, because a `CREATE TABLE` with no
     /// columns is not a statement any server will take.
     pub fn is_empty(&self) -> bool {
-        self.columns.is_empty() && self.constraints.is_empty()
+        self.columns.is_empty() && self.constraints.is_empty() && self.indexes.is_empty()
     }
 }
 
@@ -678,6 +786,16 @@ pub enum DdlError {
     /// choose", and a caller sending `Some("")` has a blank field it has not
     /// decided about. Refused for the reason [`DdlError::NoNewName`] is.
     NoConstraintName,
+    /// A [`TableIndex`] with no name, or an index drop that names none.
+    ///
+    /// Not [`DdlError::NoConstraintName`]'s case: a constraint may be left for
+    /// the server to name, and an index may not — see [`TableIndex::name`].
+    NoIndexName,
+    /// A [`TableIndex`] that covers no columns.
+    NoIndexColumns {
+        /// The index, by its name.
+        index: String,
+    },
     /// A [`TableConstraint::ForeignKey`] that names no table to reference, or
     /// one of whose name parts is empty.
     NoReferencedTable {
@@ -743,6 +861,14 @@ impl fmt::Display for DdlError {
             DdlError::NoConstraintName => f.write_str(
                 "a constraint's name is empty: leave it unset to let the server name the \
                  constraint, which is not the same as naming it nothing",
+            ),
+            DdlError::NoIndexName => f.write_str(
+                "an index has no name, and it needs one: every product but PostgreSQL refuses a \
+                 CREATE INDEX without one, and a DROP INDEX has nothing else to go by",
+            ),
+            DdlError::NoIndexColumns { index } => write!(
+                f,
+                "index `{index}` names no columns, and an index over nothing is not an index"
             ),
             DdlError::NoReferencedTable { constraint } => write!(
                 f,
@@ -875,6 +1001,36 @@ pub(crate) enum TableRename {
     None,
 }
 
+/// How a `CREATE INDEX` names the index and the table it is on.
+///
+/// The index goes in the table's own schema on every product, and the products
+/// disagree about which of the two names says so.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IndexCreate {
+    /// `CREATE INDEX i ON s.t`: the index takes the table's schema by itself,
+    /// and a qualified name is a syntax error. PostgreSQL, SQL Server, the
+    /// MySQL family, generic.
+    Bare,
+    /// `CREATE INDEX s.i ON s.t`: Oracle, Db2 and H2, where a bare name puts
+    /// the index in the session's current schema — not the table's, and not
+    /// where the drop below looks for it.
+    Qualified,
+    /// `CREATE INDEX s.i ON t`: SQLite, whose grammar takes the schema on the
+    /// index and refuses it on the table.
+    QualifiedOnBare,
+}
+
+/// How an index is dropped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IndexDrop {
+    /// `DROP INDEX s.i`: an index is a schema object of its own. PostgreSQL,
+    /// Oracle, Db2, H2, SQLite, generic.
+    Qualified,
+    /// `DROP INDEX i ON s.t`: SQL Server and the MySQL family, where an index
+    /// is named within its table and two tables may each have an `ix`.
+    OnTable,
+}
+
 /// The per-dialect spellings of one `ALTER TABLE`, and the two disagreements a
 /// `CREATE TABLE` runs into.
 ///
@@ -927,6 +1083,10 @@ pub(crate) struct AlterStyle {
     pub(crate) constraints: DropStyle,
     /// How the table is renamed.
     pub(crate) table_rename: TableRename,
+    /// How a `CREATE INDEX` names the index and its table.
+    pub(crate) index_create: IndexCreate,
+    /// How an index is dropped.
+    pub(crate) index_drop: IndexDrop,
     /// A changed type, a changed nullability or a dropped column leaves the
     /// table in *reorg pending*, and the batch ends with the `REORG` that
     /// clears it.
@@ -956,6 +1116,8 @@ impl AlterStyle {
         attrs: AttrStyle::Clauses,
         constraints: DropStyle::Named,
         table_rename: TableRename::RenameTo,
+        index_create: IndexCreate::Bare,
+        index_drop: IndexDrop::Qualified,
         reorg: false,
     };
 }
@@ -963,8 +1125,8 @@ impl AlterStyle {
 /// Turns one table's staged structure edits into the statements that apply
 /// them.
 ///
-/// The batch is ordered constraint drops, column adds, column changes, column
-/// drops, constraint adds, table rename; see the [module documentation](self)
+/// The batch is ordered constraint drops, index drops, column adds, column
+/// changes, column drops, index creates, constraint adds, table rename; see the [module documentation](self)
 /// for why, and for why a statement is a string with nothing bound to it.
 ///
 /// A dialect that cannot express one of the changes is
@@ -1003,6 +1165,9 @@ pub fn plan_alter(alter: &TableAlter, dialect: &Dialect) -> Result<Vec<String>, 
     for constraint in &alter.drop_constraints {
         batch.push(drop_constraint(&table, constraint, style, dialect)?);
     }
+    for name in &alter.drop_indexes {
+        batch.push(drop_index(&alter.table, name, style, dialect)?);
+    }
     for column in &alter.adds {
         batch.push(format!(
             "ALTER TABLE {table} {} {}",
@@ -1030,6 +1195,9 @@ pub fn plan_alter(alter: &TableAlter, dialect: &Dialect) -> Result<Vec<String>, 
             quote_literal(&table)
         ));
     }
+    for index in &alter.add_indexes {
+        batch.push(create_index(&alter.table, index, style, dialect)?);
+    }
     for constraint in &alter.add_constraints {
         if style.constraints == DropStyle::Rebuild {
             return Err(DdlError::Unsupported {
@@ -1052,10 +1220,11 @@ pub fn plan_alter(alter: &TableAlter, dialect: &Dialect) -> Result<Vec<String>, 
     Ok(batch)
 }
 
-/// Turns one table's definition into the statement that creates it.
+/// Turns one table's definition into the statements that create it.
 ///
-/// One statement, in a `Vec` of one, written across several lines: it is the
-/// confirmation the user reads before it runs, and the [module
+/// The `CREATE TABLE`, and after it one `CREATE INDEX` for each of
+/// [`TableCreate::indexes`]. The first is written across several lines: it is
+/// the confirmation the user reads before it runs, and the [module
 /// documentation](self) says why that and the rest of the shape are what they
 /// are.
 ///
@@ -1112,7 +1281,11 @@ pub fn plan_create(create: &TableCreate, dialect: &Dialect) -> Result<Vec<String
         .map(|item| format!("{CREATE_INDENT}{item}"))
         .collect::<Vec<_>>()
         .join(",\n");
-    Ok(vec![format!("CREATE TABLE {table} (\n{body}\n)")])
+    let mut batch = vec![format!("CREATE TABLE {table} (\n{body}\n)")];
+    for index in &create.indexes {
+        batch.push(create_index(&create.table, index, style, dialect)?);
+    }
+    Ok(batch)
 }
 
 /// What one line of a `CREATE TABLE` body is indented by.
@@ -1497,6 +1670,81 @@ fn drop_constraint(
             });
         }
     })
+}
+
+/// One `CREATE [UNIQUE] INDEX`, on the table whose name parts are `table`.
+///
+/// `table` has been checked by the caller: at least one part, none empty.
+fn create_index(
+    table: &[String],
+    index: &TableIndex,
+    style: &AlterStyle,
+    dialect: &Dialect,
+) -> Result<String, DdlError> {
+    if index.name.is_empty() {
+        return Err(DdlError::NoIndexName);
+    }
+    if index.columns.is_empty() {
+        return Err(DdlError::NoIndexColumns {
+            index: index.name.clone(),
+        });
+    }
+    let columns = column_list(&index.columns, dialect)?;
+    let (name, on) = match style.index_create {
+        IndexCreate::Bare => (
+            dialect.quote_ident(&index.name).into_owned(),
+            qualified(table, dialect),
+        ),
+        IndexCreate::Qualified => (
+            in_schema_of(table, &index.name, dialect),
+            qualified(table, dialect),
+        ),
+        IndexCreate::QualifiedOnBare => (
+            in_schema_of(table, &index.name, dialect),
+            dialect
+                .quote_ident(table.last().map(String::as_str).unwrap_or_default())
+                .into_owned(),
+        ),
+    };
+    let unique = if index.unique { "UNIQUE " } else { "" };
+    Ok(format!("CREATE {unique}INDEX {name} ON {on} ({columns})"))
+}
+
+/// One `DROP INDEX`, of an index of the table whose name parts are `table`.
+fn drop_index(
+    table: &[String],
+    name: &str,
+    style: &AlterStyle,
+    dialect: &Dialect,
+) -> Result<String, DdlError> {
+    if name.is_empty() {
+        return Err(DdlError::NoIndexName);
+    }
+    Ok(match style.index_drop {
+        IndexDrop::Qualified => format!("DROP INDEX {}", in_schema_of(table, name, dialect)),
+        IndexDrop::OnTable => format!(
+            "DROP INDEX {} ON {}",
+            dialect.quote_ident(name),
+            qualified(table, dialect)
+        ),
+    })
+}
+
+/// The table's name parts, quoted and joined.
+fn qualified(table: &[String], dialect: &Dialect) -> String {
+    dialect.qualify(table.iter().map(String::as_str))
+}
+
+/// `name` qualified as a sibling of the table: the table's own qualifier,
+/// then `name` where the table's name was.
+fn in_schema_of(table: &[String], name: &str, dialect: &Dialect) -> String {
+    let qualifier = &table[..table.len().saturating_sub(1)];
+    dialect.qualify(
+        qualifier
+            .iter()
+            .map(String::as_str)
+            .chain(std::iter::once(name)),
+    )
 }
 
 /// A profile's template with its holes filled: each `{hole}` of `holes` by
@@ -2423,6 +2671,271 @@ mod tests {
                 &Dialect::POSTGRES
             ),
             Err(DdlError::NoConstraintName)
+        );
+    }
+
+    /// An index is a statement of its own, and the products disagree about two
+    /// names in it: whether the index's own is qualified, and whether a drop
+    /// names the table. Every one of them puts it in the table's schema.
+    #[test]
+    fn index_creates_and_drops_are_spelled_per_dialect() {
+        let mut alter = TableAlter::new(["app", "orders"]);
+        alter.drop_indexes.push("old_ix".to_string());
+        alter
+            .add_indexes
+            .push(TableIndex::new("by_cust", ["cust_id", "placed"]));
+        alter
+            .add_indexes
+            .push(TableIndex::new("one_ref", ["ref"]).with_unique(true));
+
+        assert_eq!(
+            sql(&alter, &Dialect::POSTGRES),
+            [
+                "DROP INDEX app.old_ix",
+                "CREATE INDEX by_cust ON app.orders (cust_id, placed)",
+                "CREATE UNIQUE INDEX one_ref ON app.orders (ref)",
+            ]
+        );
+        assert_eq!(
+            sql(&alter, &Dialect::MYSQL),
+            [
+                "DROP INDEX old_ix ON app.orders",
+                "CREATE INDEX by_cust ON app.orders (cust_id, placed)",
+                "CREATE UNIQUE INDEX one_ref ON app.orders (ref)",
+            ]
+        );
+        assert_eq!(sql(&alter, &Dialect::MARIADB), sql(&alter, &Dialect::MYSQL));
+        assert_eq!(
+            sql(&alter, &Dialect::MSSQL),
+            [
+                "DROP INDEX old_ix ON app.orders",
+                "CREATE INDEX by_cust ON app.orders (cust_id, placed)",
+                "CREATE UNIQUE INDEX one_ref ON app.orders (ref)",
+            ]
+        );
+        assert_eq!(
+            sql(&alter, &Dialect::ORACLE),
+            [
+                r#"DROP INDEX "app"."old_ix""#,
+                r#"CREATE INDEX "app"."by_cust" ON "app"."orders" ("cust_id", "placed")"#,
+                r#"CREATE UNIQUE INDEX "app"."one_ref" ON "app"."orders" ("ref")"#,
+            ]
+        );
+        for dialect in [Dialect::H2, Dialect::DB2] {
+            let q = |name: &str| dialect.qualify(["app", name]);
+            let c = |name: &str| dialect.quote_ident(name).into_owned();
+            assert_eq!(
+                sql(&alter, &dialect),
+                [
+                    format!("DROP INDEX {}", q("old_ix")),
+                    format!(
+                        "CREATE INDEX {} ON {} ({}, {})",
+                        q("by_cust"),
+                        q("orders"),
+                        c("cust_id"),
+                        c("placed")
+                    ),
+                    format!(
+                        "CREATE UNIQUE INDEX {} ON {} ({})",
+                        q("one_ref"),
+                        q("orders"),
+                        c("ref")
+                    ),
+                ],
+                "{}",
+                dialect.name()
+            );
+        }
+        // The schema goes on the index and not on the table; and SQLite,
+        // which has no `ALTER` for a constraint, has these.
+        assert_eq!(
+            sql(&alter, &Dialect::SQLITE),
+            [
+                "DROP INDEX app.old_ix",
+                "CREATE INDEX app.by_cust ON orders (cust_id, placed)",
+                "CREATE UNIQUE INDEX app.one_ref ON orders (ref)",
+            ]
+        );
+
+        // A table with no qualifier gives the index none.
+        let mut bare = orders();
+        bare.drop_indexes.push("old_ix".to_string());
+        bare.add_indexes
+            .push(TableIndex::new("by_cust", ["cust_id"]));
+        assert_eq!(
+            sql(&bare, &Dialect::ORACLE),
+            [
+                r#"DROP INDEX "old_ix""#,
+                r#"CREATE INDEX "by_cust" ON "orders" ("cust_id")"#,
+            ]
+        );
+        assert_eq!(
+            sql(&bare, &Dialect::SQLITE),
+            [
+                "DROP INDEX old_ix",
+                "CREATE INDEX by_cust ON orders (cust_id)"
+            ]
+        );
+    }
+
+    /// Index drops follow the constraint drops and precede every column
+    /// statement; index creates follow the `REORG` and precede the constraint
+    /// adds, and the rename is still last.
+    #[test]
+    fn index_statements_take_their_place_in_the_batch() {
+        // Spelled in the case the product folds to, so nothing is quoted.
+        let batch = |name: fn(&str) -> String| {
+            let mut alter = TableAlter::new([name("orders")]);
+            alter.drop_constraints.push(ConstraintDrop {
+                kind: ConstraintKind::ForeignKey,
+                name: name("old_fk"),
+            });
+            alter.drop_indexes.push(name("old_ix"));
+            alter.adds.push(ColumnDef::new(name("code"), "text"));
+            alter.changes.push(change(
+                ColumnDef::new(name("num"), "integer"),
+                ColumnDef::new(name("id"), "integer").with_not_null(true),
+            ));
+            alter.drops.push(name("legacy"));
+            alter
+                .add_indexes
+                .push(TableIndex::new(name("by_code"), [name("code"), name("id")]));
+            alter
+                .add_constraints
+                .push(TableConstraint::primary_key([name("id")]));
+            alter.rename_to = Some(name("order_lines"));
+            alter
+        };
+
+        assert_eq!(
+            sql(&batch(str::to_string), &Dialect::POSTGRES),
+            [
+                "ALTER TABLE orders DROP CONSTRAINT old_fk",
+                "DROP INDEX old_ix",
+                "ALTER TABLE orders ADD COLUMN code text",
+                "ALTER TABLE orders ALTER COLUMN num SET NOT NULL",
+                "ALTER TABLE orders RENAME COLUMN num TO id",
+                "ALTER TABLE orders DROP COLUMN legacy",
+                "CREATE INDEX by_code ON orders (code, id)",
+                "ALTER TABLE orders ADD PRIMARY KEY (id)",
+                "ALTER TABLE orders RENAME TO order_lines",
+            ]
+        );
+
+        // Db2 refuses an index on a table in reorg pending, as it refuses the
+        // index a key is built on.
+        assert_eq!(
+            sql(&batch(str::to_uppercase), &Dialect::DB2),
+            [
+                "ALTER TABLE ORDERS DROP CONSTRAINT OLD_FK",
+                "DROP INDEX OLD_IX",
+                "ALTER TABLE ORDERS ADD COLUMN CODE text",
+                "ALTER TABLE ORDERS ALTER COLUMN NUM SET NOT NULL",
+                "ALTER TABLE ORDERS RENAME COLUMN NUM TO ID",
+                "ALTER TABLE ORDERS DROP COLUMN LEGACY",
+                "CALL SYSPROC.ADMIN_CMD('REORG TABLE ORDERS')",
+                "CREATE INDEX BY_CODE ON ORDERS (CODE, ID)",
+                "ALTER TABLE ORDERS ADD PRIMARY KEY (ID)",
+                "RENAME TABLE ORDERS TO ORDER_LINES",
+            ]
+        );
+    }
+
+    /// An index needs a name and a column, and a drop needs the name: each
+    /// refused before anything is written, on every product.
+    #[test]
+    fn a_malformed_index_is_rejected() {
+        let add = |index: TableIndex| {
+            let mut alter = orders();
+            alter.add_indexes.push(index);
+            alter
+        };
+        for dialect in ALL {
+            assert_eq!(
+                plan_alter(&add(TableIndex::new("", ["code"])), dialect),
+                Err(DdlError::NoIndexName),
+                "{}",
+                dialect.name()
+            );
+            assert_eq!(
+                plan_alter(&add(TableIndex::new("ix", Vec::<String>::new())), dialect),
+                Err(DdlError::NoIndexColumns {
+                    index: "ix".to_string()
+                }),
+                "{}",
+                dialect.name()
+            );
+            assert_eq!(
+                plan_alter(&add(TableIndex::new("ix", ["code", ""])), dialect),
+                Err(DdlError::NoColumnName),
+                "{}",
+                dialect.name()
+            );
+
+            let mut drop = orders();
+            drop.drop_indexes.push(String::new());
+            assert_eq!(
+                plan_alter(&drop, dialect),
+                Err(DdlError::NoIndexName),
+                "{}",
+                dialect.name()
+            );
+        }
+
+        let mut create = new_orders();
+        create.indexes.push(TableIndex::new("", ["id"]));
+        assert_eq!(
+            plan_create(&create, &Dialect::POSTGRES),
+            Err(DdlError::NoIndexName)
+        );
+    }
+
+    /// A table is created with its indexes as one statement each after the
+    /// `CREATE TABLE`, named in its schema as an alter names them.
+    #[test]
+    fn create_writes_its_indexes_after_the_table() {
+        let mut create = TableCreate::new(["app", "orders"]);
+        create
+            .columns
+            .push(ColumnDef::new("id", "integer").with_not_null(true));
+        create.columns.push(ColumnDef::new("ref", "integer"));
+        create
+            .indexes
+            .push(TableIndex::new("one_ref", ["ref"]).with_unique(true));
+        create
+            .indexes
+            .push(TableIndex::new("by_both", ["ref", "id"]));
+
+        assert_eq!(
+            plan_create(&create, &Dialect::POSTGRES).unwrap(),
+            [
+                [
+                    "CREATE TABLE app.orders (",
+                    "  id integer NOT NULL,",
+                    "  ref integer",
+                    ")"
+                ]
+                .join("\n"),
+                "CREATE UNIQUE INDEX one_ref ON app.orders (ref)".to_string(),
+                "CREATE INDEX by_both ON app.orders (ref, id)".to_string(),
+            ]
+        );
+        assert_eq!(
+            plan_create(&create, &Dialect::ORACLE).unwrap()[1..],
+            [
+                r#"CREATE UNIQUE INDEX "app"."one_ref" ON "app"."orders" ("ref")"#,
+                r#"CREATE INDEX "app"."by_both" ON "app"."orders" ("ref", "id")"#,
+            ]
+        );
+
+        // An index alone is something staged: the create is not empty, and
+        // it is still refused for want of a column.
+        let mut indexed = TableCreate::new(["orders"]);
+        indexed.indexes.push(TableIndex::new("ix", ["id"]));
+        assert!(!indexed.is_empty());
+        assert_eq!(
+            plan_create(&indexed, &Dialect::POSTGRES),
+            Err(DdlError::NoColumns)
         );
     }
 

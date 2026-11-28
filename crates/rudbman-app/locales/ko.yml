@@ -669,6 +669,9 @@ struct:
   references: 참조할 테이블
   referenced_columns: 참조할 열(선택)
   add_constraint: 제약 조건 추가
+  indexes: 인덱스
+  new_index: 새 인덱스
+  add_index: 인덱스 추가
   rename_table: 테이블 이름 변경
   new_name: 새 이름
   new_table: 새 테이블

@@ -441,3 +441,26 @@ fn errors_name_the_profiles_product() {
         "{message}"
     );
 }
+
+/// An index's two spellings are inherited from the base and replaced one key
+/// at a time.
+#[test]
+fn index_spellings_come_from_the_base_and_can_be_replaced() {
+    let mut alter = crate::TableAlter::new(["app", "t"]);
+    alter.drop_indexes.push("ix".to_string());
+    alter.add_indexes.push(crate::TableIndex::new("ix", ["c"]));
+
+    let inherited = one("pg-like", on("postgres"));
+    assert_eq!(
+        crate::plan_alter(&alter, &inherited).unwrap(),
+        ["DROP INDEX app.ix", "CREATE INDEX ix ON app.t (c)"]
+    );
+
+    let mut spec = on("postgres");
+    spec.alter.index_create = Some(IndexCreateSpec::Qualified);
+    spec.alter.index_drop = Some(IndexDropSpec::OnTable);
+    assert_eq!(
+        crate::plan_alter(&alter, &one("own", spec)).unwrap(),
+        ["DROP INDEX ix ON app.t", "CREATE INDEX app.ix ON app.t (c)"]
+    );
+}

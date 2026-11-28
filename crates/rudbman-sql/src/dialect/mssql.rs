@@ -2,7 +2,7 @@
 
 use super::{DialectId, Syntax, Vendor};
 use crate::block::Family as Block;
-use crate::ddl::{AlterStyle, AttrStyle, ColumnRename, TableRename, Unsupported};
+use crate::ddl::{AlterStyle, AttrStyle, ColumnRename, IndexDrop, TableRename, Unsupported};
 use crate::explain::Explain;
 use crate::format::ddl::Family as Layout;
 use crate::ident::Folding;
@@ -125,6 +125,9 @@ const ALTER: AlterStyle = AlterStyle {
     column_rename: ColumnRename::SpRename,
     attrs: AttrStyle::TypeWithNull,
     table_rename: TableRename::SpRename,
+    // An index is named within its table, and a schema-qualified one is not a
+    // name SQL Server reads.
+    index_drop: IndexDrop::OnTable,
     ..AlterStyle::STANDARD
 };
 

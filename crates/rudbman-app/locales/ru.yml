@@ -669,6 +669,9 @@ struct:
   references: Целевая таблица
   referenced_columns: Целевые столбцы (необязательно)
   add_constraint: Добавить ограничение
+  indexes: Индексы
+  new_index: Новый индекс
+  add_index: Добавить индекс
   rename_table: Переименовать таблицу
   new_name: Новое имя
   new_table: Новая таблица

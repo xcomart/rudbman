@@ -12,8 +12,9 @@
 //! # The snapshot and the staging beside it
 //!
 //! A [`Structure`] is one reading of the catalog: the table's name parts, its
-//! columns in the order `DESCRIBE columns` gave them, and the constraints
-//! `primary_keys` and `imported_keys` reported. It is never modified. Every
+//! columns in the order `DESCRIBE columns` gave them, the constraints
+//! `primary_keys`, `imported_keys` and `indexes` reported, and the indexes no
+//! constraint owns. It is never modified. Every
 //! edit is recorded against it by *index* — a [`BTreeMap`] of changed columns,
 //! a [`BTreeSet`] of dropped ones — which is what lets a column be identified
 //! while its own name is the thing being retyped, and what makes the plan come
@@ -75,10 +76,11 @@
 //! # Order
 //!
 //! [`TableAlter`]'s fields are filled in and the generator's own order comes
-//! out: constraint drops, column adds, column changes, column drops,
-//! constraint adds, the table rename. Within the changes and the drops it is
-//! column order, because the staged collections are ordered by the index they
-//! are keyed with; the constraints come in the order they were added.
+//! out: constraint drops, index drops, column adds, column changes, column
+//! drops, index creates, constraint adds, the table rename. Within the changes
+//! and the drops it is column order, because the staged collections are
+//! ordered by the index they are keyed with; the constraints and the indexes
+//! come in the order they were added.
 //!
 //! # A table being created is a table whose current shape is empty
 //!
@@ -107,11 +109,13 @@
 //! the staging for one, and it becomes a clause inside the `CREATE TABLE` here
 //! and an `ALTER TABLE … ADD` on the alter path, where the columns it covers
 //! are named as the batch leaves them — a column renamed in the same batch by
-//! its new name.
+//! its new name. An [`IndexDraft`] is the same on both paths too, and is a
+//! `CREATE INDEX` of its own either way: after the `CREATE TABLE` here, and
+//! after every column statement there.
 //!
-//! What is *not* read on this path is [`StructEdits`]'s three snapshot-keyed
-//! collections — the changed columns, the dropped ones and the dropped
-//! constraints. There is no snapshot to change or drop against, and an empty
+//! What is *not* read on this path is [`StructEdits`]'s four snapshot-keyed
+//! collections — the changed columns, the dropped ones, the dropped
+//! constraints and the dropped indexes. There is no snapshot to change or drop against, and an empty
 //! one keeps them empty by construction: [`StructEdits::set_column`] stages
 //! nothing for an index the structure does not have.
 //!
@@ -132,7 +136,7 @@ use std::fmt;
 
 use rudbman_sql::{
     ColumnChange, ColumnDef, ConstraintDrop, ConstraintKind, DdlError, Dialect, TableAlter,
-    TableConstraint, TableCreate, plan_alter, plan_create,
+    TableConstraint, TableCreate, TableIndex, plan_alter, plan_create,
 };
 
 /// One column as the catalog reported it.
@@ -170,6 +174,23 @@ pub struct LoadedConstraint {
     pub columns: Vec<String>,
 }
 
+/// One index the catalog reported that no constraint owns, and that a
+/// `DROP INDEX` can therefore drop.
+///
+/// The indexes a key, a unique constraint or — on the products that make one
+/// for it — a foreign key is built on are not here: they go with the
+/// constraint, and the products refuse to drop them on their own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadedIndex {
+    /// Its name, as the catalog spells it.
+    pub name: String,
+    /// The columns it covers, in key order — or, for an index over an
+    /// expression, whatever the driver reports in the column's place.
+    pub columns: Vec<String>,
+    /// Whether it is a unique index.
+    pub unique: bool,
+}
+
 /// A table's structure as it was read: the snapshot every edit is staged
 /// against.
 ///
@@ -188,6 +209,9 @@ pub struct Structure {
     pub columns: Vec<LoadedColumn>,
     /// The constraints that can be dropped.
     pub constraints: Vec<LoadedConstraint>,
+    /// The indexes that can be dropped by name, which are the ones no
+    /// constraint owns.
+    pub indexes: Vec<LoadedIndex>,
 }
 
 /// One column's editable text, staged beside the snapshot rather than written
@@ -372,6 +396,29 @@ impl ConstraintDraft {
     }
 }
 
+/// One index a table is being created with, or given after the fact.
+///
+/// Its columns are chosen from the columns the table will have, as a
+/// constraint's are. A name is required, where a constraint's is not, and the
+/// generator says so — see [`TableIndex::name`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct IndexDraft {
+    /// The index's name, as the field holds it.
+    pub name: String,
+    /// The columns it covers, in the order they were chosen, which is the
+    /// key's own order.
+    pub columns: Vec<String>,
+    /// Whether it is `UNIQUE`.
+    pub unique: bool,
+}
+
+impl IndexDraft {
+    /// This draft as the generator's own record of an index.
+    fn index(&self) -> TableIndex {
+        TableIndex::new(self.name.clone(), self.columns.clone()).with_unique(self.unique)
+    }
+}
+
 /// One dotted name as its parts.
 ///
 /// A blank field answers no parts at all rather than one empty part, so that
@@ -428,6 +475,12 @@ pub struct StructEdits {
     /// the `CREATE` on the create path, and `ADD` statements after every
     /// column statement on the alter path.
     added_constraints: Vec<ConstraintDraft>,
+    /// Indices into [`Structure::indexes`] of the indexes to drop.
+    dropped_indexes: BTreeSet<usize>,
+    /// The indexes being made, in the order they were added: one
+    /// `CREATE INDEX` each, after the `CREATE TABLE` or after every column
+    /// statement.
+    added_indexes: Vec<IndexDraft>,
     /// The table's new bare name, if it is being renamed — or, on the create
     /// path, its name, which is the same field for the same reason: there is
     /// one name being typed and one slot to type it into.
@@ -453,13 +506,16 @@ impl StructEdits {
             && self.added.is_empty()
             && self.dropped_constraints.is_empty()
             && self.added_constraints.is_empty()
+            && self.dropped_indexes.is_empty()
+            && self.added_indexes.is_empty()
             && self.rename_to.is_none()
     }
 
     /// How many things are staged, for the pane's "N pending changes" line.
     ///
-    /// One per changed column, added column, dropped column, dropped
-    /// constraint and added constraint, plus one for the rename. Not one per statement: a change of
+    /// One per changed column, added column, dropped column, dropped or added
+    /// constraint and dropped or added index, plus one for the rename. Not one
+    /// per statement: a change of
     /// three attributes is one row the user edited and three statements on
     /// PostgreSQL, and the line is about the former. Counted the way
     /// [`StructEdits::is_empty`] is, and with the same caveat.
@@ -469,6 +525,8 @@ impl StructEdits {
             + self.added.len()
             + self.dropped_constraints.len()
             + self.added_constraints.len()
+            + self.dropped_indexes.len()
+            + self.added_indexes.len()
             + usize::from(self.rename_to.is_some())
     }
 
@@ -483,6 +541,8 @@ impl StructEdits {
         self.added.clear();
         self.dropped_constraints.clear();
         self.added_constraints.clear();
+        self.dropped_indexes.clear();
+        self.added_indexes.clear();
         self.rename_to = None;
     }
 
@@ -614,6 +674,47 @@ impl StructEdits {
         &self.added_constraints
     }
 
+    /// Marks an index to be dropped, or takes the mark off, and says which it
+    /// did.
+    pub fn toggle_index_drop(&mut self, index: usize) -> bool {
+        if self.dropped_indexes.remove(&index) {
+            return false;
+        }
+        self.dropped_indexes.insert(index);
+        true
+    }
+
+    /// Appends an index to make, and answers its position.
+    ///
+    /// Whole, as a constraint is added, and for the same reason: it is filled
+    /// in on a form and added when it is finished. A name left empty or no
+    /// column ticked is the generator's to refuse, in a sentence that says
+    /// which.
+    pub fn add_index(&mut self, draft: IndexDraft) -> usize {
+        self.added_indexes.push(draft);
+        self.added_indexes.len() - 1
+    }
+
+    /// Takes an added index back off the list, and says whether there was
+    /// one. The ones after it move up.
+    pub fn remove_added_index(&mut self, position: usize) -> bool {
+        if position >= self.added_indexes.len() {
+            return false;
+        }
+        self.added_indexes.remove(position);
+        true
+    }
+
+    /// The indexes being made, in the order the pane draws them.
+    pub fn added_indexes(&self) -> &[IndexDraft] {
+        &self.added_indexes
+    }
+
+    /// Whether an index is staged to be dropped.
+    pub fn is_index_dropped(&self, index: usize) -> bool {
+        self.dropped_indexes.contains(&index)
+    }
+
     /// Sets the table's new **bare** name, or `None` to leave it alone.
     ///
     /// Bare because that is what every product takes: a rename moves a table
@@ -674,6 +775,12 @@ impl StructEdits {
                 name: constraint.name.clone(),
             });
         }
+        for index in &self.dropped_indexes {
+            let Some(loaded) = structure.indexes.get(*index) else {
+                continue;
+            };
+            alter.drop_indexes.push(loaded.name.clone());
+        }
 
         for (position, draft) in self.added.iter().enumerate() {
             if draft.name.is_empty() {
@@ -720,7 +827,9 @@ impl StructEdits {
         }
 
         // After every column statement, which is the generator's order: a key
-        // wants its columns in their final shape, and names them that way.
+        // and an index want their columns in their final shape, and name them
+        // that way.
+        alter.add_indexes = self.added_indexes.iter().map(IndexDraft::index).collect();
         alter.add_constraints = self
             .added_constraints
             .iter()
@@ -794,6 +903,7 @@ impl StructEdits {
             .iter()
             .map(ConstraintDraft::constraint)
             .collect();
+        create.indexes = self.added_indexes.iter().map(IndexDraft::index).collect();
 
         plan_create(&create, dialect).map_err(PlanError::Ddl)
     }
@@ -962,6 +1072,18 @@ mod tests {
                     kind: ConstraintKind::ForeignKey,
                     name: "orders_note_fk".to_string(),
                     columns: vec!["note".to_string()],
+                },
+            ],
+            indexes: vec![
+                LoadedIndex {
+                    name: "orders_by_note".to_string(),
+                    columns: vec!["note".to_string(), "id".to_string()],
+                    unique: false,
+                },
+                LoadedIndex {
+                    name: "orders_one_qty".to_string(),
+                    columns: vec!["qty".to_string()],
+                    unique: true,
                 },
             ],
         }
@@ -1388,6 +1510,7 @@ mod tests {
             table: vec!["app".to_string()],
             columns: Vec::new(),
             constraints: Vec::new(),
+            indexes: Vec::new(),
         }
     }
 
@@ -1718,7 +1841,84 @@ mod tests {
         // and planned as nothing.
         edits.toggle_column_drop(9);
         edits.toggle_constraint_drop(9);
+        edits.toggle_index_drop(9);
         assert!(!edits.is_empty());
         assert_eq!(edits.plan(&structure, &Dialect::POSTGRES), Ok(Vec::new()));
+    }
+
+    /// An index is dropped by the name the catalog gave it once the
+    /// constraints are gone, and made after every column statement by the
+    /// names the batch leaves its columns with.
+    #[test]
+    fn an_index_is_dropped_and_made_in_its_place_in_the_batch() {
+        let structure = structure();
+        let mut edits = StructEdits::new();
+        edits.toggle_constraint_drop(1);
+        assert!(edits.toggle_index_drop(0));
+        edits.set_column(&structure, 1, DraftValue::Name("amount".to_string()));
+        edits.toggle_column_drop(3);
+        edits.add_index(IndexDraft {
+            name: "orders_by_amount".to_string(),
+            columns: vec!["amount".to_string(), "id".to_string()],
+            unique: true,
+        });
+        edits.add_constraint(ConstraintDraft {
+            kind: NewConstraintKind::Unique,
+            columns: vec!["note".to_string()],
+            ..ConstraintDraft::default()
+        });
+
+        assert!(edits.is_index_dropped(0));
+        assert!(!edits.is_index_dropped(1));
+        assert_eq!(edits.pending_count(), 6);
+        assert_eq!(
+            sql(&edits, &structure),
+            [
+                "ALTER TABLE app.orders DROP CONSTRAINT orders_note_fk",
+                "DROP INDEX app.orders_by_note",
+                "ALTER TABLE app.orders RENAME COLUMN qty TO amount",
+                "ALTER TABLE app.orders DROP COLUMN legacy",
+                "CREATE UNIQUE INDEX orders_by_amount ON app.orders (amount, id)",
+                "ALTER TABLE app.orders ADD UNIQUE (note)",
+            ]
+        );
+
+        // Taken back, the two plan to nothing; a discard empties the rest.
+        assert!(!edits.toggle_index_drop(0));
+        assert!(edits.remove_added_index(0));
+        assert!(!edits.remove_added_index(0));
+        assert!(edits.added_indexes().is_empty());
+        edits.toggle_index_drop(1);
+        edits.add_index(IndexDraft::default());
+        edits.clear();
+        assert!(edits.is_empty());
+        assert!(!edits.is_index_dropped(1));
+        assert!(edits.added_indexes().is_empty());
+    }
+
+    /// A table being created is followed by its indexes, one statement each,
+    /// and an index without a name is the generator's to refuse.
+    #[test]
+    fn a_created_table_is_followed_by_its_indexes() {
+        let mut edits = StructEdits::new();
+        two_columns(&mut edits);
+        edits.add_index(IndexDraft {
+            name: "orders_by_note".to_string(),
+            columns: vec!["note".to_string()],
+            unique: false,
+        });
+
+        let batch = edits.plan_create(&blank(), &Dialect::POSTGRES).unwrap();
+        assert_eq!(batch.len(), 2);
+        assert!(batch[0].starts_with("CREATE TABLE app.orders ("));
+        assert_eq!(batch[1], "CREATE INDEX orders_by_note ON app.orders (note)");
+
+        edits.add_index(IndexDraft {
+            columns: vec!["id".to_string()],
+            ..IndexDraft::default()
+        });
+        let refused = edits.plan_create(&blank(), &Dialect::POSTGRES);
+        assert_eq!(refused, Err(PlanError::Ddl(DdlError::NoIndexName)));
+        assert!(!refused.unwrap_err().is_unfinished());
     }
 }
