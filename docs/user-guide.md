@@ -1648,7 +1648,9 @@ RUST_LOG=info rudbman
 - A backup is replayed with the product's own client, not in a query tab.
 - A query result can be updated and deleted from, never inserted into.
 - The structure editor cannot add or drop an index, reorder columns, or touch
-  check constraints.
+  check constraints. On PostgreSQL, Oracle, SQL Server, Db2 and Firebird, a
+  unique index made by `CREATE UNIQUE INDEX` is listed as a unique constraint,
+  and dropping it fails.
 - Db2 has no explain plan.
 - A `;` inside a quoted identifier (`"a;b"`) splits a statement in the editor
   even though the database would not.
