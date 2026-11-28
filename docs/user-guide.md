@@ -166,17 +166,26 @@ bastion host can see.
 | **Key file** | For **Private key**: an OpenSSH or PKCS#8 PEM key. A leading `~` is the home directory of whoever runs rudbman. |
 | **Key passphrase** / **Bastion password** | Masked, and kept in the keychain like the database password. |
 | **Database** | The database's host and port *as the bastion sees them*, for example `db.internal` and `5432`. |
+| **Jump hosts** | Optional. SSH hosts to pass through before the bastion, in order, as OpenSSH's `ProxyJump` does. **Add jump host** adds a row of host, port, user and **Authentication** — the same three methods as the bastion, each with its own key file and secret — and **Remove** takes one out. |
 
 rudbman binds a free port on `127.0.0.1` — never on every interface — and
 points the driver there, so the database host and port in the URL are replaced
 with the tunnel's. A URL with no host and port to replace, such as an SQLite
 file, cannot go through a tunnel. The bastion is asked for no terminal, so a
-jump host whose login shell is `nologin` works. A single bastion is supported;
-chains of jump hosts are not.
+jump host whose login shell is `nologin` works.
+
+With jump hosts, rudbman connects to the first one, logs in to each in turn
+through the one before it, and the last one opens the connection to the
+bastion. Each jump host is named as the host before it sees it, and the
+bastion as the last jump host sees it. Up to eight jump hosts fit in a profile.
+Two connections whose bastion, jump hosts and database are the same — and that
+log in to each of them the same way — share one tunnel.
 
 Host keys are trusted on first use and kept in rudbman's own `known_hosts`
-file, not in `~/.ssh/known_hosts`. An unknown key is refused with its full
-fingerprint shown, and **Trust this key** (after **Test**) or **Trust the key
+file, not in `~/.ssh/known_hosts`. Every jump host's key is checked as the
+bastion's is, under its own host and port, one host at a time in the order they
+are reached. An unknown key is refused with its full fingerprint and the host
+it came from shown, and **Trust this key** (after **Test**) or **Trust the key
 and reconnect** (on a failed tab) adds it. A key that *changed* is refused with
 no button to accept it: if the change is expected, remove the old line from
 `known_hosts` by hand.
@@ -392,8 +401,8 @@ says why in its work area: the whole message, a one-line hint, and
   fix made with **Edit connection…** is picked up;
 - **Edit connection…** — opens the connection dialog on the profile;
 - **Copy message** — puts the error on the clipboard;
-- **Trust the key and reconnect** — only when the bastion's host key is not
-  trusted yet.
+- **Trust the key and reconnect** — only when the host key of the bastion, or
+  of a jump host before it, is not trusted yet.
 
 When the tab still has work tabs open, the same message is a band above them,
 so nothing you had open is closed. The dot in front of the tab's name is green
@@ -401,8 +410,8 @@ while connected and red when it failed or ended.
 
 ### Passwords and the keychain
 
-Passwords and the tunnel's password or key passphrase are kept in the
-operating system's keychain — Windows Credential Manager, the macOS Keychain,
+Passwords and the tunnel's passwords or key passphrases — the bastion's and
+each jump host's — are kept in the operating system's keychain — Windows Credential Manager, the macOS Keychain,
 or the Secret Service (GNOME Keyring, KWallet) on Linux — under the service
 name `rudbman`. They are never written to disk by rudbman. If no keychain is
 available, a notice says so at start-up: saved passwords cannot be read, and
@@ -1543,7 +1552,7 @@ typing and <kbd>Ctrl</kbd>+<kbd>V</kbd> work as in a data tab.
 | `drivers.json` | The driver definitions |
 | `drivers/` | Driver JARs downloaded from Maven Central, and the Groovy runtime profile scripts run on |
 | `dialects/` | [Dialect profiles](#dialect-profiles), their scripts and images; `shipped.json` records what rudbman wrote there, and `allowed.json` the scripts you allowed |
-| `known_hosts` | The SSH bastions' host keys |
+| `known_hosts` | The host keys of the SSH bastions and jump hosts |
 | `themes/`, `editor-themes/` | Themes of your own |
 | `workspaces/<profile-id>.json` | Each profile's tabs, layout and SQL drafts |
 | `history/<profile-id>.json` | Each profile's query history |
@@ -1629,7 +1638,6 @@ RUST_LOG=info rudbman
 - A query result can be updated and deleted from, never inserted into.
 - The structure editor cannot add a constraint or an index to an existing
   table, drop a table, reorder columns, or touch check constraints.
-- One SSH bastion per connection; no chains of jump hosts.
 - Db2 has no explain plan.
 - A `;` inside a quoted identifier (`"a;b"`) splits a statement in the editor
   even though the database would not.

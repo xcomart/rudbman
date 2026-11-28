@@ -24,7 +24,7 @@ does; this page is the short version.
 - **Connection tabs** — each connection keeps its own panes and tabs, restored when it reopens.
 - **Connection folders** — saved connections grouped into folders that fold away.
 - **Clear connection errors** — a failed tab shows the whole error with Reconnect and Edit connection.
-- **SSH tunnels** — password or key auth through a bastion; secrets stay in the OS keychain.
+- **SSH tunnels** — agent, password or key auth through a bastion and any jump hosts before it; secrets stay in the OS keychain.
 - **Connection dialog** — asks before dropping unsaved edits and downloads a missing driver in place.
 - **Schema explorer** — every object type, name and regex filters, and a detail panel with columns, keys and DDL.
 - **SQL workbench** — dialect-aware highlighting, completion, Format SQL, transactions and a virtualized result grid.

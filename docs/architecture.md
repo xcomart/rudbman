@@ -1774,7 +1774,11 @@ A connection profile (§8) gains an optional `tunnel` block:
   "auth": "agent | key | password",
   "key_path": "~/.ssh/id_ed25519",
   "remote_host": "db.internal", "remote_port": 5432,
-  "local_port": 0
+  "local_port": 0,
+  "jumps": [
+    { "id": "<uuid>", "host": "edge.example.com", "port": 22,
+      "username": "ops", "auth": { "kind": "password" } }
+  ]
 }
 ```
 
@@ -1782,8 +1786,15 @@ With `local_port: 0` the OS picks a free port — that is the default. A fixed
 port collides as soon as two sessions ask for the same one. The port that was
 actually bound is substituted into the `{host}:{port}` slot of the JDBC URL.
 
+`jumps` — left out when empty — lists SSH hosts to pass through before the
+bastion, in order, as OpenSSH's `ProxyJump` does. The first is reached over
+TCP, every later one and then the bastion through a `direct-tcpip` channel the
+host before opens, and each is logged in to with its own method. Every host key
+is checked under its own host and port.
+
 The tunnel's password and key passphrase also go into the `keyring`
-(service `rudbman`, account `<profile-id>:tunnel`).
+(service `rudbman`, account `<profile-id>:tunnel`), and each jump host's under
+`<profile-id>:jump:<hop-id>`.
 
 ### 9.3 Lifetime management
 
@@ -2083,9 +2094,13 @@ for "a usable tool".
    a pure module in `rudbman-erd`.
 5. **PNG export** — gpui's offscreen render path needs checking. Start with SVG
    only.
-6. **SSH agent forwarding and multi-hop jump hosts** — environments exist where
-   two or more bastions stack. M1 supports a single hop, and this expands once
-   the need is confirmed.
+6. **SSH agent forwarding and multi-hop jump hosts (jump hosts resolved)** —
+   a profile's tunnel lists jump hosts before the bastion, as OpenSSH's
+   `ProxyJump` does: `rudbkit-ssh` logs in to each through a `direct-tcpip`
+   channel the one before opens, checks every host key under its own host and
+   port, and keys the shared tunnel by the whole chain. Each hop's secret has a
+   keychain slot of its own, `<id>:jump:<hop-id>`. Agent forwarding is still
+   not offered.
 7. **LOB re-read strategy (resolved)** — fetch-time disk snapshots, as described
    in §4.6. The cursor may advance or close without invalidating displayed
    results. No key is needed for viewing/export, while writes retain §7.9's
