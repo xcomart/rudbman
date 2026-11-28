@@ -1019,7 +1019,8 @@ selects all) and right-click:
 ### Editing a table's structure
 
 **Edit structure** — from the explorer's menu or the detail panel — opens a
-table's columns and constraints in a pane that writes `ALTER TABLE` for you.
+table's columns, constraints and indexes in a pane that writes `ALTER TABLE`,
+`CREATE INDEX` and `DROP INDEX` for you.
 
 - **Columns** lists every column with its type, nullability, default and
   state. Pick one and change it in the **Selected column** form under the
@@ -1029,14 +1030,25 @@ table's columns and constraints in a pane that writes `ALTER TABLE` for you.
   (**Keep** takes the mark off), and **Remove** takes back an added one.
 - **Constraints** lists the primary key, unique constraints and foreign keys,
   each of which can be dropped. A unique index made by `CREATE UNIQUE INDEX`
-  is an index rather than a constraint, and is listed only on MySQL, MariaDB,
-  TiDB and CockroachDB, which drop a unique constraint as its index anyway. Under the list, **Add a constraint** gives the
+  is an index rather than a constraint, and is listed under **Indexes** —
+  except on MySQL, MariaDB, TiDB and CockroachDB, which drop a unique
+  constraint as its index anyway and list every unique index here. Under the
+  list, **Add a constraint** gives the
   table a new **PRIMARY KEY**, **UNIQUE** or **FOREIGN KEY**: tick its columns
   in the order you want them — a column you rename in the same batch is
   offered by its new name — optionally name it, and for a foreign key give the
   **Referenced table** (and its columns, or leave them empty for its primary
   key). **Add constraint** stages it; it is added after every column change,
   so a key can cover a column the same batch adds or makes NOT NULL.
+- **Indexes** lists the indexes no constraint is built on, each of which can
+  be dropped. The index behind a primary key, a unique constraint or a
+  foreign key goes with its constraint and is not listed. Under the list,
+  **Add an index** makes one: tick its columns in the order you want them,
+  give it a **Name** (required), tick **UNIQUE** if it should refuse
+  duplicates, and **Add index**. Indexes are dropped before any column change
+  and made after every one, so an index can cover a column the same batch adds
+  or renames. An index over an expression, in descending order or with a
+  `WHERE` is not offered; write it in a query tab.
 - **Rename table** gives the table a new name in the same schema.
 - **Statements** shows the batch your changes would send, recomputed as you
   type, or — in red — why a change cannot be written for this product.
@@ -1064,10 +1076,14 @@ in create mode, titled "New table in *schema*":
    KEY**, tick the columns in the order you want them, optionally name it,
    and for a foreign key give the **Referenced table** (and its columns, or
    leave them empty for its primary key). **Add constraint** stages it.
-4. **Create table**.
+4. Under **Add an index**, tick its columns, name it, and **Add index**. Each
+   index is a `CREATE INDEX` of its own, sent right after the `CREATE TABLE`.
+5. **Create table**.
 
-A create that fails keeps what you typed. One that succeeds turns the pane into the structure editor of the
-new table and refreshes the schema in the explorer.
+A create whose `CREATE TABLE` fails keeps what you typed. Once the table is
+made — the whole batch ran, or an index after it was refused — the pane turns
+into the structure editor of the new table and the explorer refreshes the
+schema.
 
 ### What each database cannot do
 
@@ -1081,13 +1097,14 @@ rather than sent and rejected:
 - **SQL Server** keeps a default as a separately named constraint the catalog
   does not report, so an existing column's default cannot be changed here.
 - **MySQL and MariaDB** need a new foreign key's referenced columns spelled
-  out.
+  out. The index they make for a foreign key goes by the key's name and is
+  not listed; for a key made without a name they name it after its column,
+  so it is listed, and dropping it is refused while the key stands.
 - **Db2** puts a table into *reorg pending* after a changed type or
   nullability or a dropped column; rudbman ends such a batch with
   `CALL SYSPROC.ADMIN_CMD('REORG TABLE …')` so the table takes writes again.
 
-Not supported anywhere: adding a constraint or an index to an existing table,
-dropping a table, reordering columns, and check constraints.
+Not supported anywhere: reordering columns, and check constraints.
 
 ## ERD diagrams
 
@@ -1649,8 +1666,8 @@ RUST_LOG=info rudbman
 
 - A backup is replayed with the product's own client, not in a query tab.
 - A query result can be updated and deleted from, never inserted into.
-- The structure editor cannot add or drop an index, reorder columns, or touch
-  check constraints.
+- The structure editor cannot reorder columns or touch check constraints, and
+  makes an index only over plain columns, in ascending order.
 - Db2 has no explain plan.
 - A `;` inside a quoted identifier (`"a;b"`) splits a statement in the editor
   even though the database would not.

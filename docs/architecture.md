@@ -1528,13 +1528,47 @@ clause, no bind parameters anywhere, and no undo on two of the six.
   the table's `CREATE`, including the MySQL family's refusal of a reference
   with no column list. SQLite, whose `ALTER TABLE` has no constraint clause in
   either direction, refuses the add by name as it refuses the drop.
-- **Order within a batch**: constraint drops, then column adds, then column
-  changes, then column drops, then constraint adds, then the table rename.
-  Constraints are dropped first because one naming a column blocks that
-  column's drop, and added once every column is in its final shape — a primary
-  key wants its columns `NOT NULL` already, and a key over a renamed column
-  names it by its new name. On Db2 the adds come after the `REORG` too, since a
-  table in reorg pending refuses the index a key is built on. The renames go
+- **An index is a statement of its own**, `CREATE [UNIQUE] INDEX` or
+  `DROP INDEX`, never a clause of an `ALTER` — so SQLite, which can add no
+  constraint to a table that exists, makes and drops indexes like every other
+  product. The products agree that an index lives in its table's schema and
+  disagree about which name says so: PostgreSQL, SQL Server and the MySQL
+  family take the index's name bare and refuse a qualified one; Oracle, Db2 and
+  H2 read a bare name as one in the session's current schema, so there it is
+  qualified with the table's; SQLite puts that qualifier on the index and
+  refuses it on the table. A drop is `DROP INDEX s.i`, or `DROP INDEX i ON t`
+  on SQL Server and the MySQL family, where an index is named within its table.
+  Two rows of the per-dialect table, and two profile keys. An index is a name,
+  its columns in key order and `UNIQUE` or not, and nothing else: a sort
+  direction, an expression, a predicate, a method and included columns are
+  each spelled differently by every product that has them. Its name is
+  required, where a constraint's is not, since every product but PostgreSQL
+  refuses a `CREATE INDEX` without one and a drop has nothing else to go by.
+- **Only the indexes no constraint owns are offered for a drop.** A key's, a
+  unique constraint's and — on H2, Firebird and the MySQL family, which make
+  one for every reference — a foreign key's index cannot be dropped while the
+  constraint stands, and goes with the constraint in the pane. Where the
+  bridge reads the product's dictionary (the vendor hook that names each
+  index's constraint, which on H2 and Firebird answers for the references
+  too), the row says so; where it cannot, a unique index is the unique
+  constraint the pane already lists, and an index carrying a constraint's name
+  is that constraint's — the name the MySQL family gives the index it makes
+  for a named reference. An unnamed reference there gets an index named after
+  its column, which nothing marks, and the server's refusal to drop it is the
+  answer the user gets.
+- **Order within a batch**: constraint drops, then index drops, then column
+  adds, then column changes, then column drops, then index creates, then
+  constraint adds, then the table rename. Constraints are dropped first
+  because one naming a column blocks that column's drop, and an index after
+  them because the MySQL family will not drop the index a reference still
+  uses; SQL Server will not drop a column an index covers, which is why both
+  come before any column statement. Indexes and constraints are made once
+  every column is in its final shape — a primary key wants its columns
+  `NOT NULL` already, and a key or an index over a renamed column names it by
+  its new name — the indexes first, so that a reference added on the MySQL
+  family uses the index made for it rather than making a second. On Db2 both
+  come after the `REORG` too, since a table in reorg pending refuses an index,
+  including the one a key is built on. The renames go
   last — a column's inside its change, the table's at the very end — so that
   every statement before them names its target the way the catalog still holds
   it, which is the same rule twice.
@@ -1583,10 +1617,12 @@ is the explorer's context menu on a schema — the place a table would appear �
 and the pane opens with nothing staged but its name field focused.
 
 - **The generator is a second entry point, not a special case of the first.**
-  `plan_create` takes a `TableCreate` and answers with one statement. Sharing
-  `ColumnDef` with `plan_alter` is the whole of what they have in common: an
-  `ALTER` is a batch of amendments to something that exists and has to be
-  ordered against itself, and a `CREATE` is one sentence.
+  `plan_create` takes a `TableCreate` and answers with the `CREATE TABLE` and,
+  after it, a `CREATE INDEX` for each index the table is made with. Sharing
+  `ColumnDef` with `plan_alter` is most of what they have in common, the index
+  statement the rest: an `ALTER` is a batch of amendments to something that
+  exists and has to be ordered against itself, and a `CREATE` is one sentence
+  with its indexes after it.
 - **The table-level constraint clauses are written here first.** The create
   path carries `PRIMARY KEY`, `UNIQUE` and `FOREIGN KEY` clauses, and
   `plan_alter` reuses the same clause after `ALTER TABLE t ADD` for a table
@@ -1621,12 +1657,17 @@ and the pane opens with nothing staged but its name field focused.
 - **A refused create keeps what was typed**, which is the one place the discard
   rule above does not reach — and it does not reach it for the same reason it
   exists. That rule discards because the statements before the failure are
-  committed and the snapshot's indices no longer describe anything. A create is
-  one statement: when it is refused nothing was committed, the snapshot is the
-  empty one it always was, and the staging was never keyed to it — a table
-  being defined is all additions. So a mistyped type in a thirty-column
-  definition costs the line it is on rather than the definition. The rule is
-  about what a committed statement invalidates, not about failure as such.
+  committed and the snapshot's indices no longer describe anything. The
+  `CREATE TABLE` is a create's first statement: when it is refused nothing was
+  committed, the snapshot is the empty one it always was, and the staging was
+  never keyed to it — a table being defined is all additions. So a mistyped
+  type in a thirty-column definition costs the line it is on rather than the
+  definition. The rule is about what a committed statement invalidates, not
+  about failure as such, and that is also why a batch stopped at one of the
+  `CREATE INDEX`es after it ends as a successful create does: the table is
+  made, a create sent again would be refused for that alone, and the pane
+  becomes the table's editor with the stopped statement reported like any
+  alter's.
 
 ---
 

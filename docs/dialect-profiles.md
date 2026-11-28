@@ -151,6 +151,8 @@ sql:
     check_drop: CHECK           # per_kind only: the word a check constraint's DROP takes
     unique_drop: null           # or a template; holes: table, constraint
     table_rename: rename_to     # rename_to | rename_table | sp_rename | none
+    index_create: bare          # bare | qualified | qualified_on_bare
+    index_drop: on_table        # qualified | on_table
     reorg: false
   unsupported_reasons:          # Unsupported -> the sentence a refused edit gives
     reference_without_columns: "..."
@@ -173,7 +175,12 @@ rename is refused as `Unsupported::TableRename`, with the sentence of
 `unsupported_reasons.table_rename`. `unique_drop` is the whole statement
 that drops a unique constraint where `DROP CONSTRAINT` does not
 (CockroachDB's `DROP INDEX {table}@{constraint} CASCADE`); `null` drops it
-as `constraints` says.
+as `constraints` says. `index_create` is how a `CREATE INDEX` names the index
+and its table: `bare` is `CREATE INDEX i ON s.t`, `qualified` is
+`CREATE INDEX s.i ON s.t` (a product that reads a bare index name as one in
+the session's current schema), and `qualified_on_bare` is SQLite's
+`CREATE INDEX s.i ON t`. `index_drop` is `DROP INDEX s.i` (`qualified`) or
+`DROP INDEX i ON s.t` (`on_table`).
 
 The enumerated values (`blocks`, `routine_layout`, `client`, the `alter` and
 `drops` spellings) select behaviour that is code in rudbman-sql.
@@ -380,7 +387,7 @@ type are the hook's; `ProfileScript.API_1` lists them.
 | | `void triggerRow(String[] r)` — rewrites a row of the query, in place |
 | | `List<String[]> tableComments(Connection conn, Map<String, String> req)` — rows of owner, table and comment |
 | | `List<String[]> columnComments(Connection conn, Map<String, String> req)` — rows of owner, table, column and comment |
-| | `Map<String, String> indexConstraints(Connection conn, Ident id, String catalog, String schema, String table)` — the constraint each index enforces, keyed by `Vendor.indexKey(schema, index)`; an index left out enforces none. `null`, which is what a profile without the hook answers whatever its base, takes each unique index's name as its constraint's |
+| | `Map<String, String> indexConstraints(Connection conn, Ident id, String catalog, String schema, String table)` — the constraint each index enforces or belongs to, keyed by `Vendor.indexKey(schema, index)` — on a product that makes an index for every foreign key, that key's too, since the index cannot be dropped while the key stands; an index left out enforces none, and is offered for a `DROP INDEX`. `null`, which is what a profile without the hook answers whatever its base, takes each unique index's name as its constraint's |
 | Backup plan | `Set<String> extensionMembers(Connection conn, String schema)`, and `materializedViews`, `tablesNotWritten` and `indexViews` the same |
 | | `List<String> packages(Connection conn, String schema)` |
 | | `List<String[]> backupPreamble(Connection conn, Ident id, String catalog, String schema)` — each object's create and drop |
