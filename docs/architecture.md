@@ -1485,7 +1485,17 @@ clause, no bind parameters anywhere, and no undo on two of the six.
   the column to nullable when the clause is omitted. The old side is also what
   lets a column rename be spelled `CHANGE a b <definition>` on MySQL, which is
   the form that works before 8.0 as well as after, since the client cannot see
-  the server's version.
+  the server's version. **Restating means restating everything**, and a
+  column is more than the four fields the pane edits: an `AUTO_INCREMENT`, an
+  `ON UPDATE`, a comment, a character set and an `ENUM`'s values all go unless
+  they are written again — and JDBC reports an `enum('a','b')` as `ENUM` and a
+  string default without its quotes, so even the four fields cannot be sent
+  back as read. On the MySQL family the pane therefore reads each column out
+  of the server's own `SHOW CREATE TABLE`: type, nullability and default from
+  the clause, and the rest carried, unread, after every definition written for
+  that column. A column whose clause could not be read is not restated at
+  all: the change is refused by name rather than sent short. A default
+  changed alone is `ALTER COLUMN ... SET DEFAULT` there, and needs none of it.
 - **Where the products differ is a table, not a pile of branches.** Four
   families: the standard one (PostgreSQL, H2, generic) with an independent
   clause per attribute — `SET DATA TYPE`, `SET`/`DROP NOT NULL`,

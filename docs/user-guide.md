@@ -1102,10 +1102,14 @@ rather than sent and rejected:
 - **SQL Server** keeps a default as a separately named constraint the catalog
   does not report, so an existing column's default cannot be changed here.
 - **MySQL and MariaDB** need a new foreign key's referenced columns spelled
-  out. They move a column by restating its whole definition; rudbman restates
-  the one the server itself reports, so an `AUTO_INCREMENT`, a comment or a
-  character set survives the move. If that definition cannot be read, the
-  pane offers no move. The index they make for a foreign key goes by the key's name and is
+  out. They move, retype and rename a column by restating its whole
+  definition, so rudbman reads each column from the server's own
+  `SHOW CREATE TABLE`: **Type** shows the type as the server writes it (an
+  `enum('a','b')`, a character set and collation), and what the form has no
+  field for — `AUTO_INCREMENT`, a comment, `ON UPDATE` — goes with the column
+  through every change. If that definition cannot be read, moving, retyping or
+  renaming the column is refused; changing only its default still works. The
+  index they make for a foreign key goes by the key's name and is
   not listed; for a key made without a name they name it after its column,
   so it is listed, and dropping it is refused while the key stands.
 - **Db2** puts a table into *reorg pending* after a changed type or
