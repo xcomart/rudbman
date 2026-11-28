@@ -46,6 +46,27 @@
 //! draft *says* anything is a question the plan answers, and only it has the
 //! snapshot in hand to answer it with.
 //!
+//! # The column order is a list of slots
+//!
+//! A moved column is not renumbered: the staged order is a list of
+//! [`ColumnSlot`]s — a snapshot index or a position among the added columns —
+//! and everything else goes on keying to the slot, so a column can be moved,
+//! retyped and moved again without anything losing track of it. `None` is the
+//! order the columns are in, and a move that makes the order that again puts
+//! `None` back, so moving a column and moving it back stages nothing. A move
+//! trades places with the nearest column that is not being dropped: a dropped
+//! row stays where it is drawn, and is left out of the plan.
+//!
+//! The plan hands the generator both orders ([`ColumnOrder`]) — the one the
+//! other statements leave, which is the snapshot's without the dropped
+//! columns and then the added ones, and the one wanted — and the generator
+//! writes the fewest moves between them. The added columns are written in the
+//! order they are drawn, so ordering them among themselves takes no move, and
+//! a table being created is written in that order too. A snapshot column the
+//! batch does not otherwise change carries the server's own clause for it,
+//! [`LoadedColumn::definition`], which is what the MySQL family restates to
+//! move it.
+//!
 //! # A drop is the later intent
 //!
 //! Marking a column dropped discards whatever was staged against it. The two
@@ -77,7 +98,7 @@
 //!
 //! [`TableAlter`]'s fields are filled in and the generator's own order comes
 //! out: constraint drops, index drops, column adds, column changes, column
-//! drops, index creates, constraint adds, the table rename. Within the changes
+//! drops, column moves, index creates, constraint adds, the table rename. Within the changes
 //! and the drops it is column order, because the staged collections are
 //! ordered by the index they are keyed with; the constraints and the indexes
 //! come in the order they were added.
@@ -135,8 +156,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use rudbman_sql::{
-    ColumnChange, ColumnDef, ConstraintDrop, ConstraintKind, DdlError, Dialect, TableAlter,
-    TableConstraint, TableCreate, TableIndex, plan_alter, plan_create,
+    ColumnChange, ColumnDef, ColumnOrder, ConstraintDrop, ConstraintKind, DdlError, Dialect,
+    MovedColumn, TableAlter, TableConstraint, TableCreate, TableIndex, plan_alter, plan_create,
 };
 
 /// One column as the catalog reported it.
@@ -154,6 +175,11 @@ pub struct LoadedColumn {
     pub not_null: bool,
     /// The default expression, as SQL. `None` is "no default".
     pub default_sql: Option<String>,
+    /// The whole column clause as the server's own DDL writes it, where it was
+    /// read: on the MySQL family, which restates a column to move it, so that
+    /// a move keeps what the four fields above do not hold. See
+    /// [`MovedColumn::definition`].
+    pub definition: Option<String>,
 }
 
 /// One constraint the catalog reported, and can therefore be dropped.
@@ -212,6 +238,29 @@ pub struct Structure {
     /// The indexes that can be dropped by name, which are the ones no
     /// constraint owns.
     pub indexes: Vec<LoadedIndex>,
+}
+
+/// A column row, wherever it is drawn: one of the snapshot's, by index into
+/// [`Structure::columns`], or one being added, by position in
+/// [`StructEdits::added`].
+///
+/// What the staged column order is a list of. A column keeps its slot when it
+/// is moved, so a selection or a staged edit keyed to it is not disturbed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ColumnSlot {
+    /// A column the catalog reported.
+    Existing(usize),
+    /// A column being added.
+    Added(usize),
+}
+
+/// Which way a column is moved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Toward {
+    /// Toward the first column.
+    Front,
+    /// Toward the last.
+    Back,
 }
 
 /// One column's editable text, staged beside the snapshot rather than written
@@ -481,6 +530,12 @@ pub struct StructEdits {
     /// `CREATE INDEX` each, after the `CREATE TABLE` or after every column
     /// statement.
     added_indexes: Vec<IndexDraft>,
+    /// The order the columns are wanted in, every slot once, or `None` for the
+    /// order they are in: the snapshot's, then the added ones.
+    ///
+    /// Put back to `None` whenever a move makes it that order again, so that
+    /// moving a column and moving it back stages nothing.
+    order: Option<Vec<ColumnSlot>>,
     /// The table's new bare name, if it is being renamed — or, on the create
     /// path, its name, which is the same field for the same reason: there is
     /// one name being typed and one slot to type it into.
@@ -508,14 +563,15 @@ impl StructEdits {
             && self.added_constraints.is_empty()
             && self.dropped_indexes.is_empty()
             && self.added_indexes.is_empty()
+            && self.order.is_none()
             && self.rename_to.is_none()
     }
 
     /// How many things are staged, for the pane's "N pending changes" line.
     ///
     /// One per changed column, added column, dropped column, dropped or added
-    /// constraint and dropped or added index, plus one for the rename. Not one
-    /// per statement: a change of
+    /// constraint and dropped or added index, plus one for a new column order
+    /// and one for the rename. Not one per statement: a change of
     /// three attributes is one row the user edited and three statements on
     /// PostgreSQL, and the line is about the former. Counted the way
     /// [`StructEdits::is_empty`] is, and with the same caveat.
@@ -527,6 +583,7 @@ impl StructEdits {
             + self.added_constraints.len()
             + self.dropped_indexes.len()
             + self.added_indexes.len()
+            + usize::from(self.order.is_some())
             + usize::from(self.rename_to.is_some())
     }
 
@@ -543,6 +600,7 @@ impl StructEdits {
         self.added_constraints.clear();
         self.dropped_indexes.clear();
         self.added_indexes.clear();
+        self.order = None;
         self.rename_to = None;
     }
 
@@ -607,7 +665,11 @@ impl StructEdits {
     /// earns names the row it came from.
     pub fn add_column(&mut self) -> usize {
         self.added.push(ColumnDraft::default());
-        self.added.len() - 1
+        let position = self.added.len() - 1;
+        if let Some(order) = &mut self.order {
+            order.push(ColumnSlot::Added(position));
+        }
+        position
     }
 
     /// Takes an added column back off the list, and says whether there was one.
@@ -619,7 +681,88 @@ impl StructEdits {
             return false;
         }
         self.added.remove(position);
+        if let Some(order) = &mut self.order {
+            order.retain(|slot| *slot != ColumnSlot::Added(position));
+            for slot in order.iter_mut() {
+                if let ColumnSlot::Added(later) = slot
+                    && *later > position
+                {
+                    *later -= 1;
+                }
+            }
+        }
         true
+    }
+
+    /// The columns in the order the pane draws them and the batch leaves
+    /// them: the staged order, or the snapshot's followed by the added ones.
+    ///
+    /// Dropped columns keep their place in it — a dropped row is drawn struck
+    /// through where it was — and are left out of the plan.
+    pub fn column_order(&self, structure: &Structure) -> Vec<ColumnSlot> {
+        match &self.order {
+            Some(order) => order.clone(),
+            None => natural_order(structure, self.added.len()),
+        }
+    }
+
+    /// The slot a column would trade places with if it were moved, which is
+    /// the nearest one that way that is not being dropped; `None` at the end
+    /// of the table, and for a dropped column, which goes nowhere.
+    fn neighbour(&self, structure: &Structure, slot: ColumnSlot, toward: Toward) -> Option<usize> {
+        let order = self.column_order(structure);
+        let at = order.iter().position(|held| *held == slot)?;
+        if self.is_slot_dropped(slot) {
+            return None;
+        }
+        let kept = |index: &usize| !self.is_slot_dropped(order[*index]);
+        match toward {
+            Toward::Front => (0..at).rev().find(kept),
+            Toward::Back => (at + 1..order.len()).find(kept),
+        }
+    }
+
+    /// Whether a column can be moved one place `toward` either end.
+    pub fn can_move(&self, structure: &Structure, slot: ColumnSlot, toward: Toward) -> bool {
+        self.neighbour(structure, slot, toward).is_some()
+    }
+
+    /// Moves a column one place `toward` either end, trading places with the
+    /// nearest column that is not being dropped, and says whether it moved. A
+    /// dropped column in between stays where it is drawn.
+    ///
+    /// The order goes back to `None` when the move makes it the table's own
+    /// again. Nothing here asks whether the product can move a column: on the
+    /// create path every product can, since the order is just the order of
+    /// the `CREATE TABLE`, and on the alter path the generator refuses by
+    /// name a product that cannot.
+    pub fn move_column(&mut self, structure: &Structure, slot: ColumnSlot, toward: Toward) -> bool {
+        let Some(other) = self.neighbour(structure, slot, toward) else {
+            return false;
+        };
+        let mut order = self.column_order(structure);
+        let Some(at) = order.iter().position(|held| *held == slot) else {
+            return false;
+        };
+        order.swap(at, other);
+        self.order = (order != natural_order(structure, self.added.len())).then_some(order);
+        true
+    }
+
+    /// Whether the column in `slot` is staged to be dropped.
+    fn is_slot_dropped(&self, slot: ColumnSlot) -> bool {
+        matches!(slot, ColumnSlot::Existing(index) if self.dropped.contains(&index))
+    }
+
+    /// The positions of the added columns, in the order the pane draws them.
+    fn added_in_order(&self, structure: &Structure) -> Vec<usize> {
+        self.column_order(structure)
+            .into_iter()
+            .filter_map(|slot| match slot {
+                ColumnSlot::Added(position) if position < self.added.len() => Some(position),
+                _ => None,
+            })
+            .collect()
     }
 
     /// Stages an edit to an added column.
@@ -782,7 +925,10 @@ impl StructEdits {
             alter.drop_indexes.push(loaded.name.clone());
         }
 
-        for (position, draft) in self.added.iter().enumerate() {
+        // In the order they are drawn, so that a batch that only orders the
+        // added columns among themselves needs no move to do it.
+        let added = self.added_in_order(structure);
+        for (position, draft) in added.iter().map(|at| &self.added[*at]).enumerate() {
             if draft.name.is_empty() {
                 return Err(PlanError::AddedHasNoName { position });
             }
@@ -824,6 +970,10 @@ impl StructEdits {
                 continue;
             };
             alter.drops.push(column.name.clone());
+        }
+
+        if self.order.is_some() {
+            alter.order = Some(self.column_moves(structure, &added));
         }
 
         // After every column statement, which is the generator's order: a key
@@ -876,7 +1026,8 @@ impl StructEdits {
         dialect: &Dialect,
     ) -> Result<Vec<String>, PlanError> {
         let mut columns = Vec::with_capacity(self.added.len());
-        for (position, draft) in self.added.iter().enumerate() {
+        let added = self.added_in_order(structure);
+        for (position, draft) in added.iter().map(|at| &self.added[*at]).enumerate() {
             if draft.name.is_empty() {
                 return Err(PlanError::AddedHasNoName { position });
             }
@@ -907,6 +1058,62 @@ impl StructEdits {
 
         plan_create(&create, dialect).map_err(PlanError::Ddl)
     }
+}
+
+impl StructEdits {
+    /// The column order a batch leaves and the one wanted, for the generator.
+    ///
+    /// `current` is what the other statements leave: the snapshot's columns
+    /// in their order, without the dropped ones and by their new names, then
+    /// the added ones in `added`'s order, which is the order they are written
+    /// in. `wanted` is the staged order without the dropped ones, each column
+    /// by its final definition — and a snapshot column the batch does not
+    /// otherwise change by the server's own clause as well, which is what the
+    /// MySQL family restates to move it.
+    fn column_moves(&self, structure: &Structure, added: &[usize]) -> ColumnOrder {
+        let kept =
+            |index: &usize| *index < structure.columns.len() && !self.dropped.contains(index);
+        let mut current: Vec<String> = (0..structure.columns.len())
+            .filter(kept)
+            .map(|index| self.draft(structure, index).name)
+            .collect();
+        current.extend(added.iter().map(|at| self.added[*at].name.clone()));
+
+        let wanted = self
+            .column_order(structure)
+            .into_iter()
+            .filter_map(|slot| match slot {
+                ColumnSlot::Existing(index) if kept(&index) => {
+                    let draft = self.draft(structure, index);
+                    let column = &structure.columns[index];
+                    let moved = MovedColumn::new(draft.def());
+                    // The server's text is the column only while nothing in
+                    // the batch has changed it.
+                    Some(match &column.definition {
+                        Some(definition) if draft == ColumnDraft::from(column) => {
+                            moved.with_definition(definition.clone())
+                        }
+                        _ => moved,
+                    })
+                }
+                ColumnSlot::Added(position) => self
+                    .added
+                    .get(position)
+                    .map(|draft| MovedColumn::new(draft.def())),
+                ColumnSlot::Existing(_) => None,
+            })
+            .collect();
+        ColumnOrder { current, wanted }
+    }
+}
+
+/// The order a table's columns are in before anything moves them: the
+/// snapshot's, then the `added` ones.
+fn natural_order(structure: &Structure, added: usize) -> Vec<ColumnSlot> {
+    (0..structure.columns.len())
+        .map(ColumnSlot::Existing)
+        .chain((0..added).map(ColumnSlot::Added))
+        .collect()
 }
 
 impl LoadedColumn {
@@ -943,8 +1150,8 @@ impl ColumnDraft {
 pub enum PlanError {
     /// A column being added has no name.
     AddedHasNoName {
-        /// Its position in the added list, which is the row to point at — it
-        /// has no name to be pointed at by.
+        /// Its place among the added columns as the pane draws them, which is
+        /// the row to point at — it has no name to be pointed at by.
         position: usize,
     },
     /// A column being added has no type, and a column cannot be added without
@@ -1042,24 +1249,28 @@ mod tests {
                     type_sql: "integer".to_string(),
                     not_null: true,
                     default_sql: None,
+                    definition: None,
                 },
                 LoadedColumn {
                     name: "qty".to_string(),
                     type_sql: "integer".to_string(),
                     not_null: false,
                     default_sql: Some("0".to_string()),
+                    definition: None,
                 },
                 LoadedColumn {
                     name: "note".to_string(),
                     type_sql: "varchar(80)".to_string(),
                     not_null: false,
                     default_sql: None,
+                    definition: None,
                 },
                 LoadedColumn {
                     name: "legacy".to_string(),
                     type_sql: "integer".to_string(),
                     not_null: false,
                     default_sql: None,
+                    definition: None,
                 },
             ],
             constraints: vec![
@@ -1087,6 +1298,13 @@ mod tests {
                 },
             ],
         }
+    }
+
+    /// The statements on `dialect`, or a panic carrying the refusal.
+    fn sql_on(edits: &StructEdits, structure: &Structure, dialect: &Dialect) -> Vec<String> {
+        edits
+            .plan(structure, dialect)
+            .unwrap_or_else(|error| panic!("{error}"))
     }
 
     /// The statements, or a panic carrying the refusal.
@@ -1894,6 +2112,142 @@ mod tests {
         assert!(edits.is_empty());
         assert!(!edits.is_index_dropped(1));
         assert!(edits.added_indexes().is_empty());
+    }
+
+    /// A column moves one place at a time, trading places with the nearest
+    /// column that is not being dropped — a dropped one stays where it is
+    /// drawn — and moving it back is no change at all.
+    #[test]
+    fn a_column_moves_past_a_dropped_one_and_back_to_nothing() {
+        use ColumnSlot::{Added, Existing};
+        let structure = structure();
+        let mut edits = StructEdits::new();
+        edits.toggle_column_drop(2);
+
+        assert!(!edits.can_move(&structure, Existing(0), Toward::Front));
+        assert!(
+            !edits.can_move(&structure, Existing(2), Toward::Back),
+            "a dropped one stays"
+        );
+        assert!(edits.move_column(&structure, Existing(1), Toward::Back));
+        assert_eq!(
+            edits.column_order(&structure),
+            [Existing(0), Existing(3), Existing(2), Existing(1)],
+            "traded with `legacy`, over `note`, which is going and stays put"
+        );
+        assert!(!edits.can_move(&structure, Existing(1), Toward::Back));
+        assert_eq!(edits.pending_count(), 2);
+
+        assert!(edits.move_column(&structure, Existing(1), Toward::Front));
+        assert_eq!(edits.pending_count(), 1, "back where it was: only the drop");
+        assert_eq!(edits.plan(&structure, &Dialect::POSTGRES).unwrap().len(), 1);
+
+        // An added column joins a staged order at its end, and one taken off
+        // the list takes its slot with it.
+        edits.move_column(&structure, Existing(3), Toward::Front);
+        let first = edits.add_column();
+        let second = edits.add_column();
+        assert_eq!(
+            edits.column_order(&structure),
+            [
+                Existing(0),
+                Existing(3),
+                Existing(2),
+                Existing(1),
+                Added(first),
+                Added(second)
+            ]
+        );
+        edits.remove_added(first);
+        assert_eq!(
+            edits.column_order(&structure),
+            [Existing(0), Existing(3), Existing(2), Existing(1), Added(0)]
+        );
+        edits.clear();
+        assert!(edits.is_empty());
+        assert_eq!(edits.column_order(&structure), natural_order(&structure, 0));
+    }
+
+    /// On the MySQL family a moved column the batch leaves alone is restated
+    /// by the server's own clause, and one it changes by its new definition.
+    #[test]
+    fn a_moved_column_is_restated_by_the_servers_clause_while_it_is_unchanged() {
+        let mut structure = structure();
+        structure.table = vec!["shop".to_string(), "orders".to_string()];
+        structure.columns[0].definition = Some("`id` int NOT NULL AUTO_INCREMENT".to_string());
+        structure.columns[3].definition =
+            Some("`legacy` int DEFAULT NULL COMMENT 'old'".to_string());
+        let mut edits = StructEdits::new();
+        // `id` to the back: one move.
+        for _ in 0..3 {
+            edits.move_column(&structure, ColumnSlot::Existing(0), Toward::Back);
+        }
+        assert_eq!(
+            sql_on(&edits, &structure, &Dialect::MYSQL),
+            ["ALTER TABLE shop.orders MODIFY COLUMN `id` int NOT NULL AUTO_INCREMENT AFTER legacy"]
+        );
+
+        // Retyped as well, it is restated as the batch leaves it.
+        edits.set_column(&structure, 0, DraftValue::Type("bigint".to_string()));
+        assert_eq!(
+            sql_on(&edits, &structure, &Dialect::MYSQL)[1],
+            "ALTER TABLE shop.orders MODIFY COLUMN id bigint NOT NULL AFTER legacy"
+        );
+
+        // And the products with no statement for it say so.
+        edits.clear();
+        edits.move_column(&structure, ColumnSlot::Existing(1), Toward::Back);
+        assert!(matches!(
+            edits.plan(&structure, &Dialect::POSTGRES),
+            Err(PlanError::Ddl(DdlError::Unsupported {
+                what: rudbman_sql::Unsupported::ColumnOrder,
+                ..
+            }))
+        ));
+    }
+
+    /// Added columns are written in the order they are drawn in, so ordering
+    /// them among themselves moves nothing — on any product — and a refusal
+    /// counts them the way they are drawn.
+    #[test]
+    fn the_added_columns_are_written_in_the_order_they_are_drawn_in() {
+        let structure = structure();
+        let mut edits = StructEdits::new();
+        for name in ["a", "b"] {
+            let at = edits.add_column();
+            edits.set_added(at, DraftValue::Name(name.to_string()));
+            edits.set_added(at, DraftValue::Type("int".to_string()));
+        }
+        edits.move_column(&structure, ColumnSlot::Added(1), Toward::Front);
+        assert_eq!(
+            sql(&edits, &structure),
+            [
+                "ALTER TABLE app.orders ADD COLUMN b int",
+                "ALTER TABLE app.orders ADD COLUMN a int",
+            ]
+        );
+        edits.set_added(1, DraftValue::Name(String::new()));
+        assert_eq!(
+            edits.plan(&structure, &Dialect::POSTGRES),
+            Err(PlanError::AddedHasNoName { position: 0 }),
+            "the first one drawn"
+        );
+
+        // A table being created is written in that order too.
+        let mut edits = StructEdits::new();
+        two_columns(&mut edits);
+        edits.move_column(&blank(), ColumnSlot::Added(1), Toward::Front);
+        let batch = edits.plan_create(&blank(), &Dialect::POSTGRES).unwrap();
+        assert_eq!(
+            batch[0],
+            [
+                "CREATE TABLE app.orders (",
+                "  note varchar(80),",
+                "  id integer NOT NULL",
+                ")"
+            ]
+            .join("\n")
+        );
     }
 
     /// A table being created is followed by its indexes, one statement each,

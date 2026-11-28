@@ -659,6 +659,10 @@ struct:
   no_selection: 请在上方选择一列进行编辑。
   name: 名称
   has_default: 有默认值
+  move_up: "上移"
+  move_down: "下移"
+  no_column_move: "%{dialect} 没有移动列的 ALTER TABLE。"
+  no_column_definition: "无法从服务器读取此表的定义，因此移动列会丢失此窗格未显示的属性，故不能移动。"
   constraints: 约束
   kind: 种类
   empty: 无

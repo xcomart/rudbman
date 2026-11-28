@@ -21,8 +21,8 @@ use std::sync::RwLock;
 use super::{Dialect, DialectId, Syntax, Vendor};
 use crate::block::{BeginRule, Family as Block, Routines};
 use crate::ddl::{
-    AlterStyle, AttrStyle, ColumnRename, DropStyle, IndexCreate, IndexDrop, TableRename,
-    Unsupported,
+    AlterStyle, AttrStyle, ColumnMove, ColumnRename, DropStyle, IndexCreate, IndexDrop,
+    TableRename, Unsupported,
 };
 use crate::explain::Explain;
 use crate::format::ddl::Family as Layout;
@@ -251,6 +251,7 @@ pub struct AlterSpec {
     pub constraints: Option<ConstraintDrops>,
     pub check_drop: Option<String>,
     pub table_rename: Option<TableRenameSpec>,
+    pub column_move: Option<ColumnMoveSpec>,
     pub index_create: Option<IndexCreateSpec>,
     pub index_drop: Option<IndexDropSpec>,
     pub reorg: Option<bool>,
@@ -285,6 +286,15 @@ pub enum ConstraintDrops {
     Named,
     PerKind,
     Rebuild,
+}
+
+/// How a column is moved to another place in its table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(missing_docs)]
+pub enum ColumnMoveSpec {
+    None,
+    Restate,
+    Position,
 }
 
 /// How a `CREATE INDEX` names the index and its table.
@@ -890,6 +900,13 @@ fn alter_over(id: &str, spec: &AlterSpec, base: &AlterStyle) -> Result<AlterStyl
             TableRenameSpec::None => TableRename::None,
         };
     }
+    if let Some(value) = spec.column_move {
+        out.column_move = match value {
+            ColumnMoveSpec::None => ColumnMove::None,
+            ColumnMoveSpec::Restate => ColumnMove::Restate,
+            ColumnMoveSpec::Position => ColumnMove::Position,
+        };
+    }
     if let Some(value) = spec.index_create {
         out.index_create = match value {
             IndexCreateSpec::Bare => IndexCreate::Bare,
@@ -1418,6 +1435,11 @@ impl ProfileSpec {
                         TableRename::RenameTable => TableRenameSpec::RenameTable,
                         TableRename::SpRename => TableRenameSpec::SpRename,
                         TableRename::None => TableRenameSpec::None,
+                    }),
+                    column_move: Some(match alter.column_move {
+                        ColumnMove::None => ColumnMoveSpec::None,
+                        ColumnMove::Restate => ColumnMoveSpec::Restate,
+                        ColumnMove::Position => ColumnMoveSpec::Position,
                     }),
                     index_create: Some(match alter.index_create {
                         IndexCreate::Bare => IndexCreateSpec::Bare,

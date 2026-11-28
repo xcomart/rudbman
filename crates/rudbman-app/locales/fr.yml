@@ -659,6 +659,10 @@ struct:
   no_selection: Choisissez une colonne ci-dessus pour la modifier.
   name: Nom
   has_default: A une valeur par défaut
+  move_up: "Monter"
+  move_down: "Descendre"
+  no_column_move: "%{dialect} n’a pas d’ALTER TABLE qui déplace une colonne."
+  no_column_definition: "La définition de cette table n’a pas pu être lue sur le serveur ; ses colonnes ne peuvent donc pas être déplacées sans perdre ce que ce volet n’affiche pas."
   constraints: Contraintes
   kind: Nature
   empty: rien ici

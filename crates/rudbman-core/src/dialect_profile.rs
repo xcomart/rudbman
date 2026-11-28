@@ -14,9 +14,9 @@
 
 use rudbkit_core::dialects::{self as shared, null_or};
 use rudbman_sql::dialect::profile::{
-    AlterSpec, AttrSpec, BlockBegin, BlockLanguage, BlockRoutines, BlocksSpec, ColumnRenameSpec,
-    ConstraintDrops, DropsSpec, ExplainSpec, IndexCreateSpec, IndexDropSpec, NameFolding,
-    ProfileSpec, RoutineLayout, ScriptClient, SyntaxSpec, TableRenameSpec,
+    AlterSpec, AttrSpec, BlockBegin, BlockLanguage, BlockRoutines, BlocksSpec, ColumnMoveSpec,
+    ColumnRenameSpec, ConstraintDrops, DropsSpec, ExplainSpec, IndexCreateSpec, IndexDropSpec,
+    NameFolding, ProfileSpec, RoutineLayout, ScriptClient, SyntaxSpec, TableRenameSpec,
 };
 use rudbman_sql::{RoutineDrop, SchemaDrop, TableTruncate, TriggerDrop, Unsupported};
 use serde::{Deserialize, Serialize};
@@ -260,6 +260,8 @@ struct YamlAlter {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     table_rename: Option<YTableRename>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    column_move: Option<YColumnMove>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     index_create: Option<YIndexCreate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     index_drop: Option<YIndexDrop>,
@@ -284,6 +286,8 @@ struct YamlReasons {
     reference_without_columns: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     table_rename: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    column_order: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -380,6 +384,11 @@ spelled!(YTableRename <=> TableRenameSpec {
     SpRename = "sp_rename",
     None = "none",
 });
+spelled!(YColumnMove <=> ColumnMoveSpec {
+    None = "none",
+    Restate = "restate",
+    Position = "position",
+});
 spelled!(YIndexCreate <=> IndexCreateSpec {
     Bare = "bare",
     Qualified = "qualified",
@@ -463,6 +472,7 @@ fn into_spec(file: YamlProfile) -> ProfileSpec {
             constraints: alter.constraints.map(Into::into),
             check_drop: alter.check_drop,
             table_rename: alter.table_rename.map(Into::into),
+            column_move: alter.column_move.map(Into::into),
             index_create: alter.index_create.map(Into::into),
             index_drop: alter.index_drop.map(Into::into),
             reorg: alter.reorg,
@@ -478,6 +488,7 @@ fn into_spec(file: YamlProfile) -> ProfileSpec {
                 reasons.reference_without_columns,
             ),
             (Unsupported::TableRename, reasons.table_rename),
+            (Unsupported::ColumnOrder, reasons.column_order),
         ]
         .into_iter()
         .filter_map(|(what, reason)| reason.map(|reason| (what, reason)))
@@ -511,6 +522,7 @@ fn yaml_of(spec: &ProfileSpec) -> YamlProfile {
         constraint_add: reason(Unsupported::ConstraintAdd),
         reference_without_columns: reason(Unsupported::ReferenceWithoutColumns),
         table_rename: reason(Unsupported::TableRename),
+        column_order: reason(Unsupported::ColumnOrder),
     };
     let words = YamlWords {
         keywords: spec.keywords.clone(),
@@ -534,6 +546,7 @@ fn yaml_of(spec: &ProfileSpec) -> YamlProfile {
         constraints: a.constraints.map(Into::into),
         check_drop: a.check_drop.clone(),
         table_rename: a.table_rename.map(Into::into),
+        column_move: a.column_move.map(Into::into),
         index_create: a.index_create.map(Into::into),
         index_drop: a.index_drop.map(Into::into),
         reorg: a.reorg,

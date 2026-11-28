@@ -1025,6 +1025,17 @@ struct:
   # are two states the server tells apart and one field cannot say both.
   has_default: Has a default
 
+  # Under the selected column's fields: they move it one place, and are drawn
+  # for a table being created on every product and for one that exists only
+  # where the product has a statement for it — the MySQL family and Firebird.
+  # Elsewhere `no_column_move` is drawn in their place, and
+  # `no_column_definition` where the MySQL family's own column clauses, which a
+  # move restates, could not be read.
+  move_up: "Move up"
+  move_down: "Move down"
+  no_column_move: "%{dialect} has no ALTER TABLE that moves a column."
+  no_column_definition: "This table's definition could not be read from the server, so its columns cannot be moved without losing what this pane does not show."
+
   # The constraint table. The kinds themselves — PRIMARY KEY, FOREIGN KEY,
   # UNIQUE, CHECK — are SQL keywords and stay as they are.
   constraints: Constraints

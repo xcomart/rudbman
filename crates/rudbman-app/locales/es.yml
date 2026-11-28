@@ -659,6 +659,10 @@ struct:
   no_selection: Elige arriba una columna para editarla.
   name: Nombre
   has_default: Tiene un valor predeterminado
+  move_up: "Subir"
+  move_down: "Bajar"
+  no_column_move: "%{dialect} no tiene un ALTER TABLE que mueva una columna."
+  no_column_definition: "No se pudo leer del servidor la definición de esta tabla, así que sus columnas no se pueden mover sin perder lo que este panel no muestra."
   constraints: Restricciones
   kind: Clase
   empty: no hay nada

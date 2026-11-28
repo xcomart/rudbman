@@ -659,6 +659,10 @@ struct:
   no_selection: 위에서 열을 고르면 편집할 수 있습니다.
   name: 이름
   has_default: 기본값 있음
+  move_up: "위로"
+  move_down: "아래로"
+  no_column_move: "%{dialect}에는 열을 옮기는 ALTER TABLE이 없습니다."
+  no_column_definition: "서버에서 이 테이블의 정의를 읽지 못해, 이 창에 보이지 않는 속성을 잃지 않고는 열을 옮길 수 없습니다."
   constraints: 제약 조건
   kind: 종류
   empty: 없음

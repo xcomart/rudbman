@@ -659,6 +659,10 @@ struct:
   no_selection: Wählen Sie oben eine Spalte, um sie zu bearbeiten.
   name: Name
   has_default: Hat eine Vorgabe
+  move_up: "Nach oben"
+  move_down: "Nach unten"
+  no_column_move: "%{dialect} hat kein ALTER TABLE, das eine Spalte verschiebt."
+  no_column_definition: "Die Definition dieser Tabelle konnte nicht vom Server gelesen werden; ihre Spalten lassen sich daher nicht verschieben, ohne zu verlieren, was dieser Bereich nicht zeigt."
   constraints: Constraints
   kind: Art
   empty: nichts vorhanden

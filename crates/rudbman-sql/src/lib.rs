@@ -175,8 +175,9 @@ mod keywords;
 
 pub use access::{StatementAccess, ends_transaction, statement_access};
 pub use ddl::{
-    ColumnChange, ColumnDef, ConstraintDrop, ConstraintKind, DdlError, TableAlter, TableConstraint,
-    TableCreate, TableIndex, Unsupported, plan_alter, plan_create,
+    ColumnChange, ColumnDef, ColumnOrder, ConstraintDrop, ConstraintKind, DdlError, MovedColumn,
+    TableAlter, TableConstraint, TableCreate, TableIndex, Unsupported, column_definitions,
+    plan_alter, plan_create,
 };
 pub use dialect::{Dialect, DialectId, Syntax};
 pub use dml::{

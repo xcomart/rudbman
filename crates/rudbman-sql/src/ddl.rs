@@ -64,8 +64,8 @@
 //! # Statement order
 //!
 //! Constraint drops, then index drops, then column adds, then column changes,
-//! then column drops, then index creates, then constraint adds, then the table
-//! rename. Constraints are dropped first because one naming a column blocks
+//! then column drops, then column moves, then index creates, then constraint
+//! adds, then the table rename. Constraints are dropped first because one naming a column blocks
 //! that column's drop, and an index after them because the MySQL family will
 //! not drop the index a foreign key is still using; SQL Server will not drop a
 //! column an index covers, which is why both come before any column
@@ -225,6 +225,29 @@
 //! product but PostgreSQL refuses a `CREATE INDEX` without one and a drop has
 //! nothing else to go by.
 //!
+//! # Column order
+//!
+//! A [`ColumnOrder`] is the order the rest of the batch leaves the columns in
+//! and the order they are wanted in, and the moves are the difference: the
+//! columns of the longest run already in order stay put, and each of the rest
+//! is moved, in wanted order, to just after the column it is wanted after.
+//! That is the fewest statements there are, which matters because each one
+//! rewrites the table.
+//!
+//! Only two families have a statement for it. The MySQL family's is
+//! `MODIFY COLUMN <definition> FIRST | AFTER p`, which **restates the whole
+//! column**, and restating a [`ColumnDef`] would drop all a `ColumnDef` does
+//! not hold — an `AUTO_INCREMENT`, a comment, a character set, a generation
+//! expression — from a column the user only asked to move. So a column the
+//! batch does not otherwise change is restated from
+//! [`MovedColumn::definition`], the server's own clause as
+//! [`column_definitions`] reads it out of `SHOW CREATE TABLE`. Firebird's is
+//! `ALTER COLUMN c POSITION n`, which names only the place. Every other
+//! product would have to rebuild the table, and a move there is
+//! [`Unsupported::ColumnOrder`]. The moves follow every column statement, so
+//! they name the columns as the batch leaves them, and precede the indexes,
+//! the constraints and the rename.
+//!
 //! # What is deliberately not here
 //!
 //! * **A transaction.** MySQL and Oracle commit implicitly at every DDL
@@ -236,10 +259,10 @@
 //!   `ON UPDATE` or match rule, in a `CREATE` or an `ADD` alike: each is a
 //!   per-event choice the products spell and default differently, and leaving
 //!   them out writes the standard's `NO ACTION`, which every product takes.
-//! * **Column position.** No `FIRST`/`AFTER`: two of the six products have no
-//!   syntax for it, and a server that puts a new column at the end regardless
-//!   is why the pane re-reads the catalog after an apply instead of patching
-//!   what it holds.
+//! * **A position for an added column.** No `ADD ... FIRST`/`AFTER`: an added
+//!   column goes at the end, and one wanted elsewhere is moved there by the
+//!   column order below, the one way to say it that the products which can
+//!   say it at all share.
 
 use std::fmt;
 
@@ -308,6 +331,81 @@ pub struct ColumnChange {
     pub from: ColumnDef,
     /// The column as the user wants it.
     pub to: ColumnDef,
+}
+
+/// The order a table's columns are wanted in, and the order the rest of the
+/// batch leaves them in.
+///
+/// Both, for the reason a [`ColumnChange`] carries both sides: the moves are
+/// the difference between the two, and only the caller has the whole list — a
+/// [`TableAlter`] names the columns it adds, changes and drops, not the ones it
+/// leaves alone. [`plan_alter`] moves as few columns as it can: the longest
+/// run already in the wanted order stays where it is, and every other column
+/// is moved to its place after the column it is wanted after. See the [module
+/// documentation](self) for which products can do this at all.
+///
+/// ```
+/// use rudbman_sql::{ColumnDef, ColumnOrder, Dialect, MovedColumn, TableAlter, plan_alter};
+///
+/// let mut alter = TableAlter::new(["orders"]);
+/// alter.order = Some(ColumnOrder {
+///     current: vec!["id".into(), "qty".into(), "note".into()],
+///     wanted: vec![
+///         MovedColumn::new(ColumnDef::new("id", "int")),
+///         MovedColumn::new(ColumnDef::new("note", "text")),
+///         MovedColumn::new(ColumnDef::new("qty", "int")),
+///     ],
+/// });
+///
+/// // Two columns trading places is one statement.
+/// assert_eq!(
+///     plan_alter(&alter, &Dialect::MYSQL).unwrap(),
+///     ["ALTER TABLE orders MODIFY COLUMN note text AFTER id"]
+/// );
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ColumnOrder {
+    /// The columns' names in the order the batch's other statements leave
+    /// them: the table's own, without the dropped ones and by their new names,
+    /// then the added ones.
+    pub current: Vec<String>,
+    /// The same columns in the order they are wanted.
+    pub wanted: Vec<MovedColumn>,
+}
+
+/// One column of a [`ColumnOrder::wanted`] list: its final definition, and,
+/// for a column the batch does not otherwise change, its definition as the
+/// server writes it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MovedColumn {
+    /// The column as the batch leaves it.
+    pub def: ColumnDef,
+    /// The whole column clause, name first, as the server's own DDL writes it
+    /// — `` `id` int NOT NULL AUTO_INCREMENT COMMENT 'key' `` — or `None`.
+    ///
+    /// The MySQL family moves a column only by restating it, and restating a
+    /// [`ColumnDef`] would drop everything a `ColumnDef` does not hold: an
+    /// `AUTO_INCREMENT`, a comment, a character set, a generation expression.
+    /// When this is present it is restated as it stands, which is the server's
+    /// text back to the server; [`column_definitions`] reads it out of a
+    /// `SHOW CREATE TABLE`. Read on no other product.
+    pub definition: Option<String>,
+}
+
+impl MovedColumn {
+    /// A column known only by its definition.
+    pub fn new(def: ColumnDef) -> Self {
+        MovedColumn {
+            def,
+            definition: None,
+        }
+    }
+
+    /// This column, restated by the server's own text where it has to be.
+    pub fn with_definition(mut self, definition: impl Into<String>) -> Self {
+        self.definition = Some(definition.into());
+        self
+    }
 }
 
 /// Which kind of constraint a [`ConstraintDrop`] names.
@@ -390,6 +488,9 @@ pub struct TableAlter {
     pub changes: Vec<ColumnChange>,
     /// Column names to drop.
     pub drops: Vec<String>,
+    /// The order the columns are wanted in, once they have been added, changed
+    /// and dropped, or `None` to leave it alone.
+    pub order: Option<ColumnOrder>,
     /// The indexes to make, once every column above is in its final shape
     /// and ahead of the constraints.
     ///
@@ -434,6 +535,7 @@ impl TableAlter {
             && self.adds.is_empty()
             && self.changes.is_empty()
             && self.drops.is_empty()
+            && self.order.is_none()
             && self.add_indexes.is_empty()
             && self.add_constraints.is_empty()
             && self.rename_to.is_none()
@@ -740,11 +842,14 @@ pub enum Unsupported {
     ReferenceWithoutColumns,
     /// Renaming the table, which Firebird has no statement for.
     TableRename,
+    /// Moving a column to another place in the table, which only the MySQL
+    /// family and Firebird have a statement for.
+    ColumnOrder,
 }
 
 impl Unsupported {
     /// Every kind, in declaration order.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::ColumnType,
         Self::Nullability,
         Self::Default,
@@ -752,6 +857,7 @@ impl Unsupported {
         Self::ConstraintAdd,
         Self::ReferenceWithoutColumns,
         Self::TableRename,
+        Self::ColumnOrder,
     ];
 }
 
@@ -827,6 +933,10 @@ pub enum DdlError {
     },
     /// [`TableAlter::rename_to`] is `Some("")`.
     NoNewName,
+    /// A [`ColumnOrder`] whose two lists do not name the same columns, or name
+    /// one twice. Always a caller's mistake: both lists are built from one
+    /// table.
+    OrderMismatch,
     /// This dialect has no way to express the change. See the [module
     /// documentation](self).
     Unsupported {
@@ -889,6 +999,9 @@ impl fmt::Display for DdlError {
                 "column `{column}` is unchanged, so it does not belong in the change list"
             ),
             DdlError::NoNewName => f.write_str("the table's new name is empty"),
+            DdlError::OrderMismatch => f.write_str(
+                "the wanted column order does not name the columns the table has, once each",
+            ),
             DdlError::Unsupported {
                 dialect,
                 what,
@@ -904,6 +1017,7 @@ impl fmt::Display for DdlError {
                         "write a foreign key that does not name the columns it references"
                     }
                     Unsupported::TableRename => "rename a table",
+                    Unsupported::ColumnOrder => "move a column",
                 };
                 let vendor = dialect.vendor();
                 let reason = vendor
@@ -1001,6 +1115,22 @@ pub(crate) enum TableRename {
     None,
 }
 
+/// How a column is moved to another place in its table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ColumnMove {
+    /// Not at all: the standard has no column order to change, and nearly
+    /// every product would have to rebuild the table. A move is
+    /// [`Unsupported::ColumnOrder`].
+    None,
+    /// `ALTER TABLE t MODIFY COLUMN <definition> FIRST | AFTER p`: the MySQL
+    /// family, which restates the whole column to move it — from
+    /// [`MovedColumn::definition`] where the caller has the server's text.
+    Restate,
+    /// `ALTER TABLE t ALTER COLUMN c POSITION n`: Firebird, by a one-based
+    /// position that shifts the columns after it.
+    Position,
+}
+
 /// How a `CREATE INDEX` names the index and the table it is on.
 ///
 /// The index goes in the table's own schema on every product, and the products
@@ -1083,6 +1213,8 @@ pub(crate) struct AlterStyle {
     pub(crate) constraints: DropStyle,
     /// How the table is renamed.
     pub(crate) table_rename: TableRename,
+    /// How a column is moved to another place.
+    pub(crate) column_move: ColumnMove,
     /// How a `CREATE INDEX` names the index and its table.
     pub(crate) index_create: IndexCreate,
     /// How an index is dropped.
@@ -1116,6 +1248,7 @@ impl AlterStyle {
         attrs: AttrStyle::Clauses,
         constraints: DropStyle::Named,
         table_rename: TableRename::RenameTo,
+        column_move: ColumnMove::None,
         index_create: IndexCreate::Bare,
         index_drop: IndexDrop::Qualified,
         reorg: false,
@@ -1126,7 +1259,8 @@ impl AlterStyle {
 /// them.
 ///
 /// The batch is ordered constraint drops, index drops, column adds, column
-/// changes, column drops, index creates, constraint adds, table rename; see the [module documentation](self)
+/// changes, column drops, column moves, index creates, constraint adds, table
+/// rename; see the [module documentation](self)
 /// for why, and for why a statement is a string with nothing bound to it.
 ///
 /// A dialect that cannot express one of the changes is
@@ -1185,6 +1319,9 @@ pub fn plan_alter(alter: &TableAlter, dialect: &Dialect) -> Result<Vec<String>, 
             style.drop,
             dialect.quote_ident(name)
         ));
+    }
+    if let Some(order) = &alter.order {
+        move_columns(&mut batch, &table, order, style, dialect)?;
     }
     // Before the table rename, so the command names the table the way every
     // statement above it did; Db2 renames a table in reorg pending as readily
@@ -1670,6 +1807,175 @@ fn drop_constraint(
             });
         }
     })
+}
+
+/// The statements that take the columns from [`ColumnOrder::current`] to
+/// [`ColumnOrder::wanted`], fewest first.
+///
+/// The columns of the longest run that is already in the wanted order stay
+/// where they are, and every other one is moved, in wanted order, to just
+/// after the column it is wanted after — or to the front. Moving them in that
+/// order is what makes each placement final: a column is only ever put after
+/// one that is already in its place.
+fn move_columns(
+    batch: &mut Vec<String>,
+    table: &str,
+    order: &ColumnOrder,
+    style: &AlterStyle,
+    dialect: &Dialect,
+) -> Result<(), DdlError> {
+    let wanted: Vec<&str> = order
+        .wanted
+        .iter()
+        .map(|column| named(&column.def.name))
+        .collect::<Result<_, _>>()?;
+    for name in &order.current {
+        named(name)?;
+    }
+    let mut current: Vec<&str> = order.current.iter().map(String::as_str).collect();
+    let mut sorted = current.clone();
+    sorted.sort_unstable();
+    let mut wanted_sorted = wanted.clone();
+    wanted_sorted.sort_unstable();
+    if sorted != wanted_sorted || sorted.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err(DdlError::OrderMismatch);
+    }
+
+    let places: Vec<usize> = wanted
+        .iter()
+        .map(|name| current.iter().position(|held| held == name).unwrap_or(0))
+        .collect();
+    let stays = longest_rising(&places);
+    if stays.iter().all(|stays| *stays) {
+        return Ok(());
+    }
+    if style.column_move == ColumnMove::None {
+        return Err(DdlError::Unsupported {
+            dialect: *dialect,
+            what: Unsupported::ColumnOrder,
+            column: None,
+        });
+    }
+
+    for (at, column) in order.wanted.iter().enumerate() {
+        if stays[at] {
+            continue;
+        }
+        let name = wanted[at];
+        let after = at.checked_sub(1).map(|before| wanted[before]);
+        // Where it lands, for the product that says so by number.
+        current.retain(|held| *held != name);
+        let landing = after.map_or(0, |after| {
+            current.iter().position(|held| *held == after).unwrap_or(0) + 1
+        });
+        current.insert(landing, name);
+        batch.push(match style.column_move {
+            ColumnMove::Restate => {
+                let clause = match column.definition.as_deref() {
+                    Some(definition) if !definition.trim().is_empty() => {
+                        definition.trim().to_string()
+                    }
+                    _ => column_def(&column.def, style, dialect)?,
+                };
+                let place = match after {
+                    Some(after) => format!("AFTER {}", dialect.quote_ident(after)),
+                    None => "FIRST".to_string(),
+                };
+                format!("ALTER TABLE {table} MODIFY COLUMN {clause} {place}")
+            }
+            ColumnMove::Position => format!(
+                "ALTER TABLE {table} ALTER COLUMN {} POSITION {}",
+                dialect.quote_ident(name),
+                landing + 1
+            ),
+            ColumnMove::None => unreachable!("refused above"),
+        });
+    }
+    Ok(())
+}
+
+/// Which of `places` belong to one longest strictly rising run, as a mask.
+///
+/// The patience-sort form, `O(n log n)`: a table of a few hundred columns is
+/// nothing to the quadratic one, but the quadratic one is no simpler.
+fn longest_rising(places: &[usize]) -> Vec<bool> {
+    // `tails[k]` is the index into `places` of the smallest tail of a rising
+    // run of length `k + 1`; `back[i]` the index before `i` in its run.
+    let mut tails: Vec<usize> = Vec::new();
+    let mut back: Vec<Option<usize>> = vec![None; places.len()];
+    for (at, place) in places.iter().enumerate() {
+        let length = tails.partition_point(|tail| places[*tail] < *place);
+        back[at] = length.checked_sub(1).map(|before| tails[before]);
+        if length == tails.len() {
+            tails.push(at);
+        } else {
+            tails[length] = at;
+        }
+    }
+    let mut mask = vec![false; places.len()];
+    let mut at = tails.last().copied();
+    while let Some(index) = at {
+        mask[index] = true;
+        at = back[index];
+    }
+    mask
+}
+
+/// The column clauses of a MySQL-family `SHOW CREATE TABLE`, by name: each
+/// column's whole definition, name first, exactly as the server wrote it.
+///
+/// What [`MovedColumn::definition`] wants. The server writes one column to a
+/// line, its name in backticks and nothing after it but a comma — a newline
+/// inside a comment or a default is written as `\n` — so a line of the body
+/// that starts with a backtick is a column and every other line (the keys, the
+/// indexes, the checks) is not. A name with a backtick in it is written with
+/// the backtick doubled.
+///
+/// ```
+/// use rudbman_sql::column_definitions;
+///
+/// let ddl = "CREATE TABLE `t` (\n  `id` int NOT NULL AUTO_INCREMENT,\n  \
+///            `note` varchar(10) DEFAULT NULL COMMENT 'a, b',\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB";
+/// assert_eq!(
+///     column_definitions(ddl),
+///     [
+///         ("id".to_string(), "`id` int NOT NULL AUTO_INCREMENT".to_string()),
+///         ("note".to_string(), "`note` varchar(10) DEFAULT NULL COMMENT 'a, b'".to_string()),
+///     ]
+/// );
+/// ```
+pub fn column_definitions(create_table: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for line in create_table.lines().skip(1) {
+        let clause = line.trim();
+        if clause.starts_with(')') {
+            break;
+        }
+        let Some(rest) = clause.strip_prefix('`') else {
+            continue;
+        };
+        let mut name = String::new();
+        let mut chars = rest.chars().peekable();
+        let mut closed = false;
+        while let Some(c) = chars.next() {
+            if c == '`' {
+                if chars.peek() == Some(&'`') {
+                    chars.next();
+                    name.push('`');
+                    continue;
+                }
+                closed = true;
+                break;
+            }
+            name.push(c);
+        }
+        if !closed {
+            continue;
+        }
+        let definition = clause.strip_suffix(',').unwrap_or(clause).trim_end();
+        out.push((name, definition.to_string()));
+    }
+    out
 }
 
 /// One `CREATE [UNIQUE] INDEX`, on the table whose name parts are `table`.
@@ -2672,6 +2978,216 @@ mod tests {
             ),
             Err(DdlError::NoConstraintName)
         );
+    }
+
+    /// `current` and `wanted` over four `int` columns named by one letter each.
+    fn reorder(current: &str, wanted: &str) -> TableAlter {
+        let mut alter = orders();
+        alter.order = Some(ColumnOrder {
+            current: current.chars().map(String::from).collect(),
+            wanted: wanted
+                .chars()
+                .map(|name| MovedColumn::new(ColumnDef::new(name.to_string(), "int")))
+                .collect(),
+        });
+        alter
+    }
+
+    /// The columns outside the longest run already in order are moved, and
+    /// nothing else: a column taken from one end to the other is one
+    /// statement, not three.
+    #[test]
+    fn columns_are_moved_by_as_few_statements_as_there_are() {
+        assert_eq!(
+            sql(&reorder("abcd", "bcda"), &Dialect::MYSQL),
+            ["ALTER TABLE orders MODIFY COLUMN a int AFTER d"]
+        );
+        assert_eq!(
+            sql(&reorder("abcd", "dabc"), &Dialect::MYSQL),
+            ["ALTER TABLE orders MODIFY COLUMN d int FIRST"]
+        );
+        assert_eq!(
+            sql(&reorder("abcd", "badc"), &Dialect::MYSQL),
+            [
+                "ALTER TABLE orders MODIFY COLUMN b int FIRST",
+                "ALTER TABLE orders MODIFY COLUMN d int AFTER a",
+            ]
+        );
+        assert_eq!(
+            sql(&reorder("abcd", "dcba"), &Dialect::MYSQL).len(),
+            3,
+            "reversed, one column stays"
+        );
+        // An order the batch already leaves is no statement at all, on a
+        // product that could not move a column either.
+        assert!(sql(&reorder("abcd", "abcd"), &Dialect::POSTGRES).is_empty());
+        assert_eq!(
+            sql(&reorder("abcd", "abcd"), &Dialect::MARIADB),
+            Vec::<String>::new()
+        );
+    }
+
+    /// The MySQL family restates a moved column, and restates the server's own
+    /// clause where it has one — which is how an `AUTO_INCREMENT` or a comment
+    /// survives the move.
+    #[test]
+    fn a_moved_column_is_restated_by_the_servers_own_text() {
+        let mut alter = orders();
+        alter.order = Some(ColumnOrder {
+            current: vec!["id".into(), "note".into()],
+            wanted: vec![
+                MovedColumn::new(ColumnDef::new("note", "varchar(10)"))
+                    .with_definition("`note` varchar(10) DEFAULT NULL COMMENT 'kept'"),
+                MovedColumn::new(ColumnDef::new("id", "int").with_not_null(true)),
+            ],
+        });
+        assert_eq!(
+            sql(&alter, &Dialect::MYSQL),
+            [
+                "ALTER TABLE orders MODIFY COLUMN `note` varchar(10) DEFAULT NULL COMMENT 'kept' FIRST"
+            ]
+        );
+        // Without it, the definition the batch holds; and that one has to
+        // have a type.
+        let mut alter = reorder("ab", "ba");
+        if let Some(order) = &mut alter.order {
+            order.wanted[0].def.type_sql.clear();
+        }
+        assert_eq!(
+            plan_alter(&alter, &Dialect::MYSQL),
+            Err(DdlError::NoTypeSql {
+                column: "b".to_string()
+            })
+        );
+    }
+
+    /// Every other built-in product has no statement for it, and says so by
+    /// name.
+    #[test]
+    fn a_move_is_refused_where_there_is_no_statement_for_it() {
+        for dialect in [
+            Dialect::GENERIC,
+            Dialect::H2,
+            Dialect::POSTGRES,
+            Dialect::SQLITE,
+            Dialect::ORACLE,
+            Dialect::MSSQL,
+            Dialect::DB2,
+        ] {
+            assert_eq!(
+                plan_alter(&reorder("ab", "ba"), &dialect),
+                Err(DdlError::Unsupported {
+                    dialect,
+                    what: Unsupported::ColumnOrder,
+                    column: None,
+                }),
+                "{}",
+                dialect.name()
+            );
+        }
+        assert!(
+            DdlError::Unsupported {
+                dialect: Dialect::POSTGRES,
+                what: Unsupported::ColumnOrder,
+                column: None,
+            }
+            .to_string()
+            .contains("cannot move a column")
+        );
+    }
+
+    /// Two lists that do not name the same columns once each are the caller's
+    /// mistake, and nothing is written for them.
+    #[test]
+    fn an_order_over_other_columns_is_rejected() {
+        for (current, wanted) in [("abc", "ab"), ("abc", "abd"), ("aab", "aba")] {
+            assert_eq!(
+                plan_alter(&reorder(current, wanted), &Dialect::MYSQL),
+                Err(DdlError::OrderMismatch),
+                "{current} -> {wanted}"
+            );
+        }
+        let mut alter = reorder("ab", "ba");
+        if let Some(order) = &mut alter.order {
+            order.current[0].clear();
+        }
+        assert_eq!(
+            plan_alter(&alter, &Dialect::MYSQL),
+            Err(DdlError::NoColumnName)
+        );
+    }
+
+    /// The moves follow every column statement, so a column is moved by the
+    /// name the batch has given it and after one by its new name, and precede
+    /// the indexes and the rename.
+    #[test]
+    fn moves_follow_the_column_statements_and_precede_the_rest() {
+        let mut alter = orders();
+        alter.adds.push(ColumnDef::new("code", "text"));
+        alter.changes.push(change(
+            ColumnDef::new("num", "int"),
+            ColumnDef::new("qty", "int"),
+        ));
+        alter.drops.push("legacy".to_string());
+        alter.order = Some(ColumnOrder {
+            current: vec!["id".into(), "qty".into(), "code".into()],
+            wanted: vec![
+                MovedColumn::new(ColumnDef::new("id", "int")),
+                MovedColumn::new(ColumnDef::new("code", "text")),
+                MovedColumn::new(ColumnDef::new("qty", "int")),
+            ],
+        });
+        alter.add_indexes.push(TableIndex::new("by_code", ["code"]));
+        alter.rename_to = Some("order_lines".to_string());
+        assert_eq!(
+            sql(&alter, &Dialect::MYSQL),
+            [
+                "ALTER TABLE orders ADD COLUMN code text",
+                "ALTER TABLE orders CHANGE COLUMN num qty int",
+                "ALTER TABLE orders DROP COLUMN legacy",
+                // One column out of place either way; the added one is it.
+                "ALTER TABLE orders MODIFY COLUMN code text AFTER id",
+                "CREATE INDEX by_code ON orders (code)",
+                "ALTER TABLE orders RENAME TO order_lines",
+            ]
+        );
+    }
+
+    /// A `SHOW CREATE TABLE` yields its columns' clauses and none of its keys,
+    /// a doubled backtick is one backtick of the name, and the table options
+    /// after the body are not read.
+    #[test]
+    fn column_clauses_are_read_from_show_create_table() {
+        let ddl = [
+            "CREATE TABLE `t` (",
+            "  `id` int NOT NULL AUTO_INCREMENT,",
+            "  `we``ird` varchar(10) COLLATE utf8mb4_bin DEFAULT NULL COMMENT 'a,\\n b',",
+            "  `total` int GENERATED ALWAYS AS ((`id` * 2)) VIRTUAL",
+            "  PRIMARY KEY (`id`),",
+            "  KEY `ix` (`total`),",
+            "  CONSTRAINT `fk` FOREIGN KEY (`id`) REFERENCES `p` (`id`)",
+            ") ENGINE=InnoDB AUTO_INCREMENT=3 COMMENT='`x` int'",
+        ]
+        .join("\n");
+        assert_eq!(
+            column_definitions(&ddl),
+            [
+                (
+                    "id".to_string(),
+                    "`id` int NOT NULL AUTO_INCREMENT".to_string()
+                ),
+                (
+                    "we`ird".to_string(),
+                    "`we``ird` varchar(10) COLLATE utf8mb4_bin DEFAULT NULL COMMENT 'a,\\n b'"
+                        .to_string()
+                ),
+                (
+                    "total".to_string(),
+                    "`total` int GENERATED ALWAYS AS ((`id` * 2)) VIRTUAL".to_string()
+                ),
+            ]
+        );
+        assert!(column_definitions("").is_empty());
     }
 
     /// An index is a statement of its own, and the products disagree about two

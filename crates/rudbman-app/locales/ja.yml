@@ -659,6 +659,10 @@ struct:
   no_selection: 上の一覧から列を選ぶと編集できます。
   name: 名前
   has_default: 既定値を持つ
+  move_up: "上へ"
+  move_down: "下へ"
+  no_column_move: "%{dialect} には列を移動する ALTER TABLE がありません。"
+  no_column_definition: "このテーブルの定義をサーバーから読めなかったため、このペインに表示されない属性を失わずに列を移動することはできません。"
   constraints: 制約
   kind: 種類
   empty: ありません

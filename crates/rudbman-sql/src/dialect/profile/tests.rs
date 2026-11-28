@@ -464,3 +464,39 @@ fn index_spellings_come_from_the_base_and_can_be_replaced() {
         ["DROP INDEX ix ON app.t", "CREATE INDEX app.ix ON app.t (c)"]
     );
 }
+
+/// A product that moves a column by position — Firebird's profile — counts
+/// each landing one-based in the order as it stands when the statement runs.
+#[test]
+fn a_column_moved_by_position_counts_where_it_lands() {
+    let mut spec = on("generic");
+    spec.alter.column_move = Some(ColumnMoveSpec::Position);
+    let dialect = one("by-position", spec);
+    let mut alter = TableAlter::new(["t"]);
+    alter.order = Some(crate::ColumnOrder {
+        current: ["a", "b", "c", "d"].map(String::from).to_vec(),
+        wanted: ["b", "a", "d", "c"]
+            .map(|name| crate::MovedColumn::new(ColumnDef::new(name, "int")))
+            .to_vec(),
+    });
+    assert_eq!(
+        plan_alter(&alter, &dialect).unwrap(),
+        [
+            r#"ALTER TABLE "t" ALTER COLUMN "b" POSITION 1"#,
+            r#"ALTER TABLE "t" ALTER COLUMN "d" POSITION 3"#,
+        ]
+    );
+
+    // And the base's refusal, until a profile says otherwise.
+    let refused = plan_alter(&alter, &one("standard", on("generic")));
+    assert!(
+        matches!(
+            refused,
+            Err(DdlError::Unsupported {
+                what: Unsupported::ColumnOrder,
+                ..
+            })
+        ),
+        "{refused:?}"
+    );
+}

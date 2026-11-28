@@ -5,7 +5,9 @@
 
 use super::{DialectId, Syntax, Vendor};
 use crate::block::{BeginRule, Family as Block, Routines};
-use crate::ddl::{AlterStyle, AttrStyle, ColumnRename, DropStyle, IndexDrop, Unsupported};
+use crate::ddl::{
+    AlterStyle, AttrStyle, ColumnMove, ColumnRename, DropStyle, IndexDrop, Unsupported,
+};
 use crate::explain::Explain;
 use crate::format::ddl::Family as Layout;
 use crate::ident::Folding;
@@ -145,6 +147,8 @@ pub(super) const ALTER: AlterStyle = AlterStyle {
     // An index is named within its table, as the family's unique-key drop
     // already says.
     index_drop: IndexDrop::OnTable,
+    // `MODIFY COLUMN ... FIRST | AFTER p`, which restates the column.
+    column_move: ColumnMove::Restate,
     ..AlterStyle::STANDARD
 };
 

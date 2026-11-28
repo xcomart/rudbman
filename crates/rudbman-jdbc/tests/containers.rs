@@ -126,9 +126,9 @@ use rudbman_jdbc::{
 // `ALTER TABLE`s out by hand here would prove something about a different
 // string than the one the application sends.
 use rudbman_sql::{
-    ColumnChange, ColumnDef, ConstraintDrop, ConstraintKind, Dialect, InsertCell, TableAlter,
-    TableConstraint, TableCreate, TableEdits, TableIndex, format_ddl, plan_alter, plan_create,
-    plan_edits,
+    ColumnChange, ColumnDef, ColumnOrder, ConstraintDrop, ConstraintKind, Dialect, InsertCell,
+    MovedColumn, TableAlter, TableConstraint, TableCreate, TableEdits, TableIndex,
+    column_definitions, format_ddl, plan_alter, plan_create, plan_edits,
 };
 
 /// The process-wide JVM, started by whichever test needs it first.
@@ -1725,6 +1725,112 @@ fn indexes(server: &Server) {
         "{:?}: the foreign key went with its index",
         server.product
     );
+}
+
+// --- Column order ------------------------------------------------------------
+
+on_products!(moves_columns_where_there_is_a_statement_for_it => move_columns:
+    mysql MySql,
+    mariadb MariaDb,
+    tidb TiDb,
+    firebird Firebird;
+    mariadb_profile MariaDb mariadb_on_mysql,
+);
+
+/// `plan_alter`'s column moves, read back as the catalog's column order.
+///
+/// Four columns go from `id, num, note, grp` to `note, id, grp, num`, which is
+/// two moves. On the MySQL family the table is made by hand with what the
+/// generator does not model — an `AUTO_INCREMENT` key and a comment — and each
+/// moved column is restated from `SHOW CREATE TABLE`'s own clause, as the
+/// structure pane does it; both have to survive. Firebird names a position
+/// instead, and its table is the generator's.
+fn move_columns(server: &Server) {
+    let table = server.table("mov");
+    let mysql = server.product != Product::Firebird;
+    if mysql {
+        server.exec(&format!(
+            "create table {table} (id int NOT NULL AUTO_INCREMENT, num int, \
+             note varchar(10) COMMENT 'kept', grp int, PRIMARY KEY (id))"
+        ));
+    } else {
+        let mut create = TableCreate::new([table.as_str()]);
+        create
+            .columns
+            .push(ColumnDef::new("id", "integer").with_not_null(true));
+        create.columns.push(ColumnDef::new("num", "integer"));
+        create.columns.push(ColumnDef::new("note", "varchar(10)"));
+        create.columns.push(ColumnDef::new("grp", "integer"));
+        server.run(&plan_create(&create, server.dialect()).expect("the table plans"));
+    }
+
+    let clauses = if mysql {
+        let ddl = server
+            .session
+            .describe_ddl(
+                server.catalog.as_deref(),
+                server.schema.as_deref(),
+                &table,
+                rudbman_jdbc::DdlSource::Native,
+            )
+            .unwrap_or_else(|error| panic!("{:?}: SHOW CREATE TABLE: {error}", server.product))
+            .ddl;
+        let clauses = column_definitions(&ddl);
+        assert_eq!(clauses.len(), 4, "{:?}: {ddl}", server.product);
+        clauses
+    } else {
+        Vec::new()
+    };
+    let column = |name: &str, type_sql: &str| {
+        let moved = MovedColumn::new(ColumnDef::new(name, type_sql));
+        match clauses.iter().find(|(held, _)| held == name) {
+            Some((_, clause)) => moved.with_definition(clause.clone()),
+            None => moved,
+        }
+    };
+
+    let mut alter = TableAlter::new(server.parts(&table));
+    alter.order = Some(ColumnOrder {
+        current: ["id", "num", "note", "grp"].map(String::from).to_vec(),
+        wanted: vec![
+            column("note", "varchar(10)"),
+            column("id", "integer"),
+            column("grp", "integer"),
+            column("num", "integer"),
+        ],
+    });
+    let batch = plan_alter(&alter, server.dialect()).expect("the moves plan");
+    assert_eq!(batch.len(), 2, "{batch:?}");
+    server.run(&batch);
+    assert_eq!(
+        server.column_names(&table),
+        ["note", "id", "grp", "num"],
+        "{:?}",
+        server.product
+    );
+
+    if mysql {
+        let rows = server.describe("columns", &table);
+        let field = |name: &str, key: &str| {
+            rows.iter()
+                .find(|row| row.get("name").and_then(serde_json::Value::as_str) == Some(name))
+                .and_then(|row| row.get(key).cloned())
+        };
+        assert_eq!(
+            field("id", "auto_increment"),
+            Some(serde_json::Value::Bool(true)),
+            "{:?}: {rows:?}",
+            server.product
+        );
+        assert_eq!(
+            field("note", "remarks"),
+            Some(serde_json::Value::String("kept".to_string())),
+            "{:?}: {rows:?}",
+            server.product
+        );
+        // And the key still numbers itself.
+        server.exec(&format!("insert into {table} (num) values (7)"));
+    }
 }
 
 // --- ALTER TABLE ... ADD CONSTRAINT ------------------------------------------

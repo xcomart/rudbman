@@ -40,6 +40,20 @@
 //! together anyway. Every keystroke stages immediately, so moving the selection
 //! needs no commit step and nothing can be lost by clicking elsewhere.
 //!
+//! # Moving a column
+//!
+//! Two buttons under the form move the selected column one place, and the
+//! staging keeps the order as a list of slots ([`ColumnSlot`]), so a moved
+//! column keeps its selection and whatever is staged against it. A table being
+//! created can be ordered on every product — the order is the `CREATE
+//! TABLE`'s — and one that exists only where the generator has a statement for
+//! a move: the MySQL family, which restates the column, and Firebird, which
+//! names a position. The MySQL family's restatement is the server's own
+//! clause, read out of `SHOW CREATE TABLE` at load ([`load_structure`]), so a
+//! move keeps an `AUTO_INCREMENT` or a comment the four fields here do not
+//! hold; where those clauses could not be read, nothing is moved. Everywhere
+//! else the buttons give way to a line naming the product.
+//!
 //! # The second mode: a table being created
 //!
 //! §7.10's create path is **this pane with an empty snapshot**, and that is
@@ -83,9 +97,10 @@ use gpui::{
     Window, div, prelude::*, px,
 };
 use rudbman_core::ConnectionProfile;
-use rudbman_jdbc::{DescribeRequest, Error as JdbcError, Session, StatementSpec};
+use rudbman_jdbc::{DdlSource, DescribeRequest, Error as JdbcError, Session, StatementSpec};
 use rudbman_sql::{
-    ConstraintDrop, ConstraintKind, Dialect, TableAlter, TableConstraint, plan_alter,
+    ColumnDef, ColumnOrder, ConstraintDrop, ConstraintKind, Dialect, MovedColumn, TableAlter,
+    TableConstraint, column_definitions, plan_alter,
 };
 use rugpui::{
     Button, ButtonVariant, Checkbox, DraggedThumb, Scrollbar, ScrollbarAxis, ScrollbarExt as _,
@@ -101,8 +116,8 @@ use crate::icons;
 use crate::notice::{Notice, NoticeClock, render_notice};
 use crate::query::{QueryError, error_lines, note};
 use crate::struct_edit::{
-    ColumnDraft, ColumnField, ConstraintDraft, DraftValue, IndexDraft, LoadedColumn,
-    LoadedConstraint, LoadedIndex, NewConstraintKind, PlanError, StructEdits, Structure,
+    ColumnDraft, ColumnField, ColumnSlot, ConstraintDraft, DraftValue, IndexDraft, LoadedColumn,
+    LoadedConstraint, LoadedIndex, NewConstraintKind, PlanError, StructEdits, Structure, Toward,
 };
 use crate::table_detail::{NOTHING, flag, items, number, text, type_of};
 
@@ -172,6 +187,16 @@ enum Selection {
     Added(usize),
 }
 
+impl Selection {
+    /// The column this is, as the staging's column order names it.
+    fn slot(self) -> ColumnSlot {
+        match self {
+            Selection::Column(index) => ColumnSlot::Existing(index),
+            Selection::Added(position) => ColumnSlot::Added(position),
+        }
+    }
+}
+
 /// What a stopped batch left behind, and what to say about it.
 ///
 /// Two parts where the data pane's has three, because there is only one shape
@@ -200,6 +225,8 @@ mod tab {
     pub const NOT_NULL: isize = 23;
     /// "Has a default".
     pub const HAS_DEFAULT: isize = 24;
+    /// The first of the two move buttons.
+    pub const MOVE: isize = 25;
     /// The table's new name.
     pub const RENAME: isize = 30;
     /// The first of the constraint form's three fields.
@@ -662,9 +689,12 @@ impl StructPane {
         self.select(None, cx);
 
         let target = self.target.clone();
+        let dialect = self.dialect;
         cx.spawn(async move |pane, cx| {
             let outcome = cx
-                .background_spawn(async move { load_structure(session.session(), &target) })
+                .background_spawn(
+                    async move { load_structure(session.session(), &target, &dialect) },
+                )
                 .await;
             pane.update(cx, |pane, cx| pane.deliver(generation, outcome, cx))
                 .ok();
@@ -1055,6 +1085,47 @@ impl StructPane {
         }
         self.edits.remove_added_index(position);
         cx.notify();
+    }
+
+    /// Moves the selected column one place toward either end of the table.
+    ///
+    /// The selection goes with it: a moved column keeps its slot, so the form
+    /// stays on the column it was filled from.
+    fn move_selected(&mut self, toward: Toward, cx: &mut Context<Self>) {
+        if self.read_only || self.move_refusal().is_some() {
+            return;
+        }
+        let (Some(selected), Load::Ready(structure)) = (self.selected, &self.load) else {
+            return;
+        };
+        if self.edits.move_column(structure, selected.slot(), toward) {
+            cx.notify();
+        }
+    }
+
+    /// Why the selected column cannot be moved on this product, or `None`
+    /// when it can.
+    ///
+    /// A table being created can always be ordered — the order is that of its
+    /// `CREATE TABLE` — and one that exists only where the product has a
+    /// statement for a move. On a product that restates a column to move it,
+    /// the server's own clause for every column is wanted too, since restating
+    /// one without it would drop what the pane does not show.
+    fn move_refusal(&self) -> Option<SharedString> {
+        if self.mode == Mode::Create {
+            return None;
+        }
+        if !moves_columns(&self.dialect) {
+            return Some(ts!("struct.no_column_move", dialect = self.dialect.name()));
+        }
+        let unread = self.structure().is_some_and(|structure| {
+            restates_to_move(&self.dialect)
+                && structure
+                    .columns
+                    .iter()
+                    .any(|column| column.definition.is_none())
+        });
+        unread.then(|| ts!("struct.no_column_definition"))
     }
 
     /// Whether the header's drop button can be pressed at all.
@@ -1576,7 +1647,9 @@ impl StructPane {
             .into_any_element()
     }
 
-    /// The columns: one row per snapshot column, then one per added column.
+    /// The columns: a row per snapshot column and per added column, in the
+    /// staged order — the snapshot's and then the added ones until something
+    /// is moved.
     ///
     /// A dropped row is struck through and stays where it is rather than
     /// vanishing, for §7.9's reason: a row that disappears when it is marked
@@ -1590,93 +1663,19 @@ impl StructPane {
         let this = cx.entity();
         let writable = self.read_only_reason().is_none();
 
-        let rows = (0..structure.columns.len()).map(|index| {
-            let draft = self.edits.draft(structure, index);
-            let dropped = self.edits.is_column_dropped(index);
-            let state = if dropped {
-                ts!("struct.state_dropped")
-            } else if self.edits.is_column_changed(index) {
-                ts!("struct.state_changed")
-            } else {
-                NOTHING
-            };
-            let label = if dropped {
-                ts!("struct.keep")
-            } else {
-                ts!("struct.drop")
-            };
-            let selector = this.clone();
-            let dropper = this.clone();
-            // The row's *index* in the id, never its name: an element id that
-            // changed while a name was being retyped would make gpui treat the
-            // row as a new one on every keystroke.
-            self.row(
-                ("struct-column", index),
-                &draft,
-                state,
-                dropped,
-                self.selected == Some(Selection::Column(index)),
-                index % 2 == 1,
-                chrome,
-                move |_window, cx| {
-                    selector.update(cx, |pane, cx| {
-                        pane.select(Some(Selection::Column(index)), cx);
-                    });
-                },
-                cx,
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .w(rugpui::scaled(84., cx))
-                    .px(px(4.))
-                    .children(writable.then(|| {
-                        Button::new(("struct-drop", index), label)
-                            .variant(ButtonVariant::Secondary)
-                            .on_click(move |_, _window, cx| {
-                                dropper.update(cx, |pane, cx| pane.toggle_drop(index, cx));
-                            })
-                    })),
-            )
-        });
-
-        let added = self
-            .edits
-            .added()
-            .iter()
-            .enumerate()
-            .map(|(position, draft)| {
-                let selector = this.clone();
-                let remover = this.clone();
-                self.row(
-                    ("struct-added", position),
-                    draft,
-                    ts!("struct.state_added"),
-                    false,
-                    self.selected == Some(Selection::Added(position)),
-                    (structure.columns.len() + position) % 2 == 1,
-                    chrome,
-                    move |_window, cx| {
-                        selector.update(cx, |pane, cx| {
-                            pane.select(Some(Selection::Added(position)), cx);
-                        });
-                    },
-                    cx,
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .w(rugpui::scaled(84., cx))
-                        .px(px(4.))
-                        .children(writable.then(|| {
-                            Button::new(("struct-remove", position), ts!("struct.remove"))
-                                .variant(ButtonVariant::Secondary)
-                                .on_click(move |_, _window, cx| {
-                                    remover.update(cx, |pane, cx| pane.remove_added(position, cx));
-                                })
-                        })),
-                )
+        let order = self.edits.column_order(structure);
+        let mut drawn = Vec::with_capacity(order.len());
+        for (place, slot) in order.into_iter().enumerate() {
+            drawn.push(match slot {
+                ColumnSlot::Existing(index) if index < structure.columns.len() => {
+                    self.existing_row(structure, index, place, writable, chrome, cx)
+                }
+                ColumnSlot::Added(position) if position < self.edits.added().len() => {
+                    self.added_row(position, place, writable, chrome, cx)
+                }
+                _ => continue,
             });
+        }
 
         let adder = this.clone();
         let add = writable.then(|| {
@@ -1711,13 +1710,117 @@ impl StructPane {
                     )
                     .child(div().flex_none().w(rugpui::scaled(84., cx))),
                 )
-                .children(rows)
-                .children(added)
+                .children(drawn)
                 .child(div().flex().flex_row().pt(px(6.)).children(add)),
             chrome,
             cx,
         )
         .into_any_element()
+    }
+
+    /// One of the snapshot's rows, drawn `place`th: its values as staged, and
+    /// its drop toggle.
+    fn existing_row(
+        &self,
+        structure: &Structure,
+        index: usize,
+        place: usize,
+        writable: bool,
+        chrome: &Theme,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        let this = cx.entity();
+        let draft = self.edits.draft(structure, index);
+        let dropped = self.edits.is_column_dropped(index);
+        let state = if dropped {
+            ts!("struct.state_dropped")
+        } else if self.edits.is_column_changed(index) {
+            ts!("struct.state_changed")
+        } else {
+            NOTHING
+        };
+        let label = if dropped {
+            ts!("struct.keep")
+        } else {
+            ts!("struct.drop")
+        };
+        let selector = this.clone();
+        let dropper = this.clone();
+        // The row's *index* in the id, never its name or its place: an
+        // element id that changed while a name was being retyped, or a
+        // column moved, would make gpui treat the row as a new one.
+        self.row(
+            ("struct-column", index),
+            &draft,
+            state,
+            dropped,
+            self.selected == Some(Selection::Column(index)),
+            place % 2 == 1,
+            chrome,
+            move |_window, cx| {
+                selector.update(cx, |pane, cx| {
+                    pane.select(Some(Selection::Column(index)), cx);
+                });
+            },
+            cx,
+        )
+        .child(
+            div()
+                .flex_none()
+                .w(rugpui::scaled(84., cx))
+                .px(px(4.))
+                .children(writable.then(|| {
+                    Button::new(("struct-drop", index), label)
+                        .variant(ButtonVariant::Secondary)
+                        .on_click(move |_, _window, cx| {
+                            dropper.update(cx, |pane, cx| pane.toggle_drop(index, cx));
+                        })
+                })),
+        )
+    }
+
+    /// One of the rows being added, drawn `place`th, and the button that
+    /// takes it back off the list.
+    fn added_row(
+        &self,
+        position: usize,
+        place: usize,
+        writable: bool,
+        chrome: &Theme,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        let this = cx.entity();
+        let selector = this.clone();
+        let remover = this.clone();
+        let draft = self.edits.added()[position].clone();
+        self.row(
+            ("struct-added", position),
+            &draft,
+            ts!("struct.state_added"),
+            false,
+            self.selected == Some(Selection::Added(position)),
+            place % 2 == 1,
+            chrome,
+            move |_window, cx| {
+                selector.update(cx, |pane, cx| {
+                    pane.select(Some(Selection::Added(position)), cx);
+                });
+            },
+            cx,
+        )
+        .child(
+            div()
+                .flex_none()
+                .w(rugpui::scaled(84., cx))
+                .px(px(4.))
+                .children(writable.then(|| {
+                    Button::new(("struct-remove", position), ts!("struct.remove"))
+                        .variant(ButtonVariant::Secondary)
+                        .on_click(move |_, _window, cx| {
+                            remover.update(cx, |pane, cx| pane.remove_added(position, cx));
+                        })
+                })),
+        )
     }
 
     /// One column row, up to the button at the end of it.
@@ -1827,11 +1930,65 @@ impl StructPane {
                                 }),
                         ),
                 )
+                .children(writable.then(|| self.render_move(chrome, cx)))
                 .when(!writable, |form| form.opacity(0.6)),
             chrome,
             cx,
         )
         .into_any_element()
+    }
+
+    /// The selected column's two move buttons, or the line saying why there
+    /// are none.
+    ///
+    /// The line rather than nothing, for §7.8's reason, and only for a table
+    /// that exists: the order of a table being created is the order of its
+    /// `CREATE TABLE`, which every product takes. A button is disabled at the
+    /// end it points to, and for a dropped column, which goes nowhere.
+    fn render_move(&self, chrome: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(reason) = self.move_refusal() {
+            return div()
+                .text_size(rugpui::TextSize::Xs.size(cx))
+                .text_color(chrome.text_muted)
+                .child(reason)
+                .into_any_element();
+        }
+        let movable = |toward| match (self.selected, self.structure()) {
+            (Some(selected), Some(structure)) => {
+                self.edits.can_move(structure, selected.slot(), toward)
+            }
+            _ => false,
+        };
+        let buttons = [
+            (
+                "struct-move-up",
+                ts!("struct.move_up"),
+                Toward::Front,
+                tab::MOVE,
+            ),
+            (
+                "struct-move-down",
+                ts!("struct.move_down"),
+                Toward::Back,
+                tab::MOVE + 1,
+            ),
+        ]
+        .map(|(id, label, toward, tab_index)| {
+            let this = cx.entity();
+            Button::new(id, label)
+                .variant(ButtonVariant::Secondary)
+                .disabled(!movable(toward))
+                .tab_index(tab_index)
+                .on_click(move |_, _window, cx| {
+                    this.update(cx, |pane, cx| pane.move_selected(toward, cx));
+                })
+        });
+        div()
+            .flex()
+            .flex_row()
+            .gap(px(8.))
+            .children(buttons)
+            .into_any_element()
     }
 
     /// The constraints: the ones the catalog reported, the ones being added,
@@ -2287,20 +2444,29 @@ impl StructPane {
     /// table will have once the batch has run, in the order the column table
     /// draws it.
     ///
-    /// The snapshot's own columns first and the added ones after, which in
-    /// [`Mode::Create`] means only the added ones — the snapshot is empty. A
-    /// snapshot column goes by its effective name and a dropped one not at
-    /// all, because the constraint adds come after every column statement and
+    /// In the order the column table draws them, which in [`Mode::Create`]
+    /// means only the added ones — the snapshot is empty. A snapshot column
+    /// goes by its effective name and a dropped one not at all, because the constraint adds come after every column statement and
     /// name the columns as the batch leaves them. A column with no name yet is
     /// left out because there is nothing to tick, and a constraint already
     /// staged goes on naming whatever it was given: a column renamed
     /// underneath one is visible in the statement, which is where §7.10 puts
     /// every question of this kind.
     fn constraint_candidates(&self, structure: &Structure) -> Vec<String> {
-        (0..structure.columns.len())
-            .filter(|index| !self.edits.is_column_dropped(*index))
-            .map(|index| self.edits.draft(structure, index).name)
-            .chain(self.edits.added().iter().map(|draft| draft.name.clone()))
+        self.edits
+            .column_order(structure)
+            .into_iter()
+            .filter_map(|slot| match slot {
+                ColumnSlot::Existing(index) if !self.edits.is_column_dropped(index) => {
+                    Some(self.edits.draft(structure, index).name)
+                }
+                ColumnSlot::Added(position) => self
+                    .edits
+                    .added()
+                    .get(position)
+                    .map(|draft| draft.name.clone()),
+                ColumnSlot::Existing(_) => None,
+            })
             .filter(|name| !name.is_empty())
             .collect()
     }
@@ -2812,6 +2978,38 @@ fn adds_constraints(dialect: &Dialect) -> bool {
     plan_alter(&probe, dialect).is_ok()
 }
 
+/// Two columns trading places, as a probe of what the generator writes.
+fn swap_probe(definition: Option<&str>) -> TableAlter {
+    let mut probe = TableAlter::new(["t"]);
+    let mut first = MovedColumn::new(ColumnDef::new("b", "int"));
+    if let Some(definition) = definition {
+        first = first.with_definition(definition);
+    }
+    probe.order = Some(ColumnOrder {
+        current: vec!["a".to_string(), "b".to_string()],
+        wanted: vec![first, MovedColumn::new(ColumnDef::new("a", "int"))],
+    });
+    probe
+}
+
+/// Whether this dialect can move a column of a table that exists.
+///
+/// Asked of the generator for [`drops_constraints`]' reason: the MySQL family
+/// and Firebird can, and a second list saying so here could disagree with the
+/// one that writes the statements.
+fn moves_columns(dialect: &Dialect) -> bool {
+    plan_alter(&swap_probe(None), dialect).is_ok()
+}
+
+/// Whether this dialect moves a column by restating it, and so wants the
+/// server's own clause for it — which is what the probe's marker, restated
+/// back, says.
+fn restates_to_move(dialect: &Dialect) -> bool {
+    const MARKER: &str = "\u{1}restated";
+    plan_alter(&swap_probe(Some(MARKER)), dialect)
+        .is_ok_and(|batch| batch.iter().any(|statement| statement.contains(MARKER)))
+}
+
 /// A batch that stopped: what the driver refused, and how much of the batch is
 /// already in.
 ///
@@ -2910,7 +3108,11 @@ pub(crate) fn apply_alter(
 /// Four `DESCRIBE`s and no more, because four is what JDBC's
 /// `DatabaseMetaData` answers: there is no call for check constraints at all,
 /// so a [`Structure`] read this way never holds one (§7.10).
-pub fn load_structure(session: &Session, target: &ObjectTarget) -> Result<Structure, String> {
+pub fn load_structure(
+    session: &Session,
+    target: &ObjectTarget,
+    dialect: &Dialect,
+) -> Result<Structure, String> {
     let scoped = |kind: &str| {
         let mut request = DescribeRequest::new(kind).with_table(&target.name);
         request.catalog = target.catalog.clone();
@@ -2930,16 +3132,58 @@ pub fn load_structure(session: &Session, target: &ObjectTarget) -> Result<Struct
     let indexes = items(session, &scoped("indexes"))?;
 
     let constraints = constraints_of(&primary, &imported, &indexes);
+    let mut columns = columns_of(&columns);
+    if restates_to_move(dialect) {
+        read_definitions(session, target, &mut columns);
+    }
     Ok(Structure {
         table: builder_sql::table_parts(
             target.catalog.as_deref(),
             target.schema.as_deref(),
             &target.name,
         ),
-        columns: columns_of(&columns),
+        columns,
         indexes: indexes_of(&indexes, &constraints),
         constraints,
     })
+}
+
+/// Fills in each column's clause as the server's own `CREATE TABLE` writes it,
+/// for a product that restates a column to move it.
+///
+/// Not a failure when it cannot: the table is still worth showing and every
+/// other edit still works, and a column left without its clause is what makes
+/// the pane decline to move one (see [`StructPane::move_refusal`]). Matched by
+/// name as the catalog spells it, and then without regard to case, which is
+/// how the MySQL family compares column names.
+fn read_definitions(session: &Session, target: &ObjectTarget, columns: &mut [LoadedColumn]) {
+    let ddl = match session.describe_ddl(
+        target.catalog.as_deref(),
+        target.schema.as_deref(),
+        &target.name,
+        DdlSource::Native,
+    ) {
+        Ok(result) => result.ddl,
+        Err(error) => {
+            log::warn!(
+                "reading {}'s own DDL for column moves: {error}",
+                target.name
+            );
+            return;
+        }
+    };
+    let clauses = column_definitions(&ddl);
+    for column in columns {
+        column.definition = clauses
+            .iter()
+            .find(|(name, _)| *name == column.name)
+            .or_else(|| {
+                clauses
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case(&column.name))
+            })
+            .map(|(_, clause)| clause.clone());
+    }
 }
 
 /// The columns of one `DESCRIBE columns` answer, in ordinal order.
@@ -2966,6 +3210,9 @@ fn columns_of(items: &[Item]) -> Vec<LoadedColumn> {
                     // needs: no default at all, rather than a default of the
                     // empty string.
                     default_sql: text(column, "default").map(str::to_owned),
+                    // Read from the server's own DDL afterwards, on the products
+                    // that restate a column to move it.
+                    definition: None,
                 },
             )
         })
@@ -3217,7 +3464,7 @@ mod tests {
     #[test]
     fn a_table_is_read_as_its_columns_and_its_droppable_constraints() {
         let connected = crate::explorer::tests::h2_fixture("struct-load");
-        let structure = load_structure(connected.session(), &target("PERSON"))
+        let structure = load_structure(connected.session(), &target("PERSON"), &Dialect::H2)
             .unwrap_or_else(|error| panic!("PERSON: {error}"));
 
         assert_eq!(structure.table, ["APP", "PERSON"]);
@@ -3675,6 +3922,81 @@ mod tests {
                     }),
                     "{:?}",
                     structure.constraints
+                );
+            })
+            .expect("the window is open");
+        connected.close().expect("close");
+    }
+
+    /// The products that can move a column are the generator's to say, and
+    /// the one family that restates to do it is told apart from the one that
+    /// names a position.
+    #[test]
+    fn only_the_products_with_a_statement_offer_a_move() {
+        for dialect in [Dialect::MYSQL, Dialect::MARIADB] {
+            assert!(moves_columns(&dialect), "{}", dialect.name());
+            assert!(restates_to_move(&dialect), "{}", dialect.name());
+        }
+        for dialect in [
+            Dialect::GENERIC,
+            Dialect::H2,
+            Dialect::POSTGRES,
+            Dialect::SQLITE,
+            Dialect::ORACLE,
+            Dialect::MSSQL,
+            Dialect::DB2,
+        ] {
+            assert!(!moves_columns(&dialect), "{}", dialect.name());
+            assert!(!restates_to_move(&dialect), "{}", dialect.name());
+        }
+    }
+
+    /// A table being created is ordered on every product, H2 among them: the
+    /// buttons move the selected column, the selection goes with it, and the
+    /// `CREATE TABLE` is written in the new order. An existing H2 table has no
+    /// statement for it, and the pane says so instead.
+    #[gpui::test]
+    fn the_columns_of_a_new_table_are_ordered_and_an_h2_table_is_not(cx: &mut TestAppContext) {
+        let connected = crate::explorer::tests::h2_fixture("struct-order");
+        let window = create_pane(&connected, false, cx);
+        window
+            .update(cx, |pane, _window, cx| {
+                stage_new_table(pane, cx);
+                assert_eq!(pane.move_refusal(), None);
+                pane.select(Some(Selection::Added(1)), cx);
+                pane.move_selected(Toward::Front, cx);
+                assert_eq!(pane.selected, Some(Selection::Added(1)), "it went with it");
+                let structure = pane.structure().expect("blank").clone();
+                assert_eq!(pane.constraint_candidates(&structure), ["BODY", "ID"]);
+                assert!(
+                    !pane
+                        .edits
+                        .can_move(&structure, ColumnSlot::Added(1), Toward::Front)
+                );
+                let Some(Ok(batch)) = pane.plan() else {
+                    panic!("the create plans: {:?}", pane.plan());
+                };
+                assert!(
+                    batch[0].contains("BODY varchar(40),\n  ID integer NOT NULL"),
+                    "{batch:?}"
+                );
+            })
+            .expect("the window is open");
+        connected.close().expect("close");
+
+        let connected = crate::explorer::tests::h2_fixture("struct-order-h2");
+        let window = pane(&connected, target("TEAM"), cx);
+        window
+            .update(cx, |pane, _window, cx| {
+                assert_eq!(
+                    pane.move_refusal(),
+                    Some(ts!("struct.no_column_move", dialect = Dialect::H2.name()))
+                );
+                pane.select(Some(Selection::Column(1)), cx);
+                pane.move_selected(Toward::Front, cx);
+                assert!(
+                    !pane.has_pending_edits(),
+                    "nothing is staged where nothing can run"
                 );
             })
             .expect("the window is open");
@@ -4412,7 +4734,7 @@ mod tests {
         // Read straight off the session and not through the pane: a table that
         // was never made answers no columns, which is how the catalog says a
         // table is not there.
-        let made = load_structure(connected.session(), &target("NOTE"))
+        let made = load_structure(connected.session(), &target("NOTE"), &Dialect::H2)
             .map(|structure| !structure.columns.is_empty())
             .unwrap_or(false);
         assert!(!made, "a table was created over a read-only connection");
@@ -4479,7 +4801,7 @@ mod tests {
     /// the table itself.
     fn server_columns(connected: &Connected, table: &str) -> Vec<String> {
         columns_named(
-            &load_structure(connected.session(), &target(table))
+            &load_structure(connected.session(), &target(table), &Dialect::H2)
                 .unwrap_or_else(|error| panic!("{table}: {error}")),
         )
     }
@@ -4875,6 +5197,9 @@ mod tests {
                 pane.add_constraint(cx);
                 pane.toggle_index_column("BODY", cx);
                 pane.add_index(cx);
+                // The move buttons, which a new table has on every product.
+                pane.select(Some(Selection::Added(0)), cx);
+                pane.move_selected(Toward::Back, cx);
             })
             .expect("the window is open");
         vcx.run_until_parked();
@@ -4921,6 +5246,10 @@ mod tests {
             ts!("struct.no_selection"),
             ts!("struct.name"),
             ts!("struct.has_default"),
+            ts!("struct.move_up"),
+            ts!("struct.move_down"),
+            ts!("struct.no_column_move", dialect = "PostgreSQL"),
+            ts!("struct.no_column_definition"),
             ts!("struct.constraints"),
             ts!("struct.kind"),
             ts!("struct.empty"),
@@ -4972,6 +5301,7 @@ mod tests {
         // dropped the placeholder would lose the schema.
         assert!(ts!("struct.new_table_in", scope = "APP").contains("APP"));
         assert!(ts!("struct.no_constraint_add", dialect = "SQLite").contains("SQLite"));
+        assert!(ts!("struct.no_column_move", dialect = "PostgreSQL").contains("PostgreSQL"));
     }
 
     /// Nothing is asked for from the constructor: the host has a tab to open
