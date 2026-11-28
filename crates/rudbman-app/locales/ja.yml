@@ -663,6 +663,7 @@ struct:
   kind: 種類
   empty: ありません
   no_constraint_drop: "%{dialect} には制約を削除する ALTER TABLE がありません。"
+  no_constraint_add: "%{dialect} には制約を追加する ALTER TABLE がありません。"
   new_constraint: 新しい制約
   constraint_name: 名前（任意）
   references: 参照先テーブル

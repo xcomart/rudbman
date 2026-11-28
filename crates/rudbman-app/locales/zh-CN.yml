@@ -663,6 +663,7 @@ struct:
   kind: 种类
   empty: 无
   no_constraint_drop: "%{dialect} 没有可删除约束的 ALTER TABLE。"
+  no_constraint_add: "%{dialect} 没有可添加约束的 ALTER TABLE。"
   new_constraint: 添加约束
   constraint_name: 名称（可选）
   references: 引用的表

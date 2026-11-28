@@ -62,9 +62,9 @@
 //! * **The name.** The same field and the same staging slot, with a label that
 //!   says "the table's name" rather than "a new name for it" — and required,
 //!   where a rename left alone is the commonest thing to do with one.
-//! * **The constraints.** In alter mode the table only drops them; in create
-//!   mode it is the only place they can be born at all (§7.10), so the form
-//!   under it adds one.
+//! * **The drop.** Only a table that exists can be dropped, so the header's
+//!   drop button is drawn in [`Mode::Alter`] alone. It writes and sends
+//!   nothing itself: see [`StructPane::request_drop`].
 //! * **The refusals that only say "not finished yet".** See
 //!   [`StructPane::plan`].
 //! * **What an apply ends in.** A create that succeeds *becomes* the editor for
@@ -84,7 +84,9 @@ use gpui::{
 };
 use rudbman_core::ConnectionProfile;
 use rudbman_jdbc::{DescribeRequest, Error as JdbcError, Session, StatementSpec};
-use rudbman_sql::{ConstraintDrop, ConstraintKind, Dialect, TableAlter, plan_alter};
+use rudbman_sql::{
+    ConstraintDrop, ConstraintKind, Dialect, TableAlter, TableConstraint, plan_alter,
+};
 use rugpui::{
     Button, ButtonVariant, Checkbox, DraggedThumb, Scrollbar, ScrollbarAxis, ScrollbarExt as _,
     ScrollbarState, TextInput, Theme, form_row, hide_later, hide_now, modal, scroll_to, scrolled,
@@ -111,6 +113,12 @@ const BODY_SCROLLBAR: &str = "struct-body-scrollbar";
 pub enum StructPaneEvent {
     /// A new table was successfully committed.
     Created(ObjectTarget),
+    /// The user asked to drop the table this pane edits.
+    ///
+    /// The workspace answers with the explorer's own drop question, which
+    /// shows the statement and wants the table's name typed back; see
+    /// [`StructPane::request_drop`].
+    DropRequested(ObjectTarget),
 }
 
 impl EventEmitter<StructPaneEvent> for StructPane {}
@@ -242,7 +250,7 @@ pub struct StructPane {
     default_input: Entity<TextInput>,
     /// The table's new bare name — or, in [`Mode::Create`], its name.
     rename_input: Entity<TextInput>,
-    /// The kind of the constraint the create-mode form is filling in.
+    /// The kind of the constraint the constraint form is filling in.
     constraint_kind: NewConstraintKind,
     /// The columns it covers, in the order they were ticked, which is the
     /// key's own order.
@@ -572,10 +580,10 @@ impl StructPane {
 
     /// Every field of the pane, for the focus question only.
     ///
-    /// The create-mode form's three are in here as well as the four that are
-    /// always drawn: a focus left on a field of a tab that has stopped being
-    /// rendered swallows every shortcut in the window, and which mode the pane
-    /// was in when it happened makes no difference to that.
+    /// The constraint form's three are in here as well as the four column and
+    /// name fields: a focus left on a field of a tab that has stopped being
+    /// rendered swallows every shortcut in the window, whichever block the
+    /// field was in.
     fn fields(&self) -> [&Entity<TextInput>; 7] {
         let [name, references, referenced] = &self.constraint_fields;
         [
@@ -891,7 +899,7 @@ impl StructPane {
         cx.notify();
     }
 
-    /// Which of the three the create-mode form is filling in.
+    /// Which of the three the constraint form is filling in.
     ///
     /// The column list survives the change and the two reference fields do
     /// not stop existing either — they are simply not drawn on the two kinds
@@ -951,7 +959,7 @@ impl StructPane {
         cx.notify();
     }
 
-    /// Empties the create-mode constraint form: its three fields and its ticks.
+    /// Empties the constraint form: its three fields and its ticks.
     ///
     /// The kind is left where it was, because it is the one part of a
     /// constraint that a second one is likely to share: two unique constraints
@@ -974,6 +982,42 @@ impl StructPane {
         }
         self.edits.remove_added_constraint(position);
         cx.notify();
+    }
+
+    /// Whether the header's drop button can be pressed at all.
+    ///
+    /// A table that exists, on a session that is still there and may write,
+    /// with nothing out on it. Staged edits do not gray it out: they refuse it
+    /// with a line saying why, the way a reload is refused.
+    fn can_drop(&self) -> bool {
+        self.mode == Mode::Alter
+            && self.read_only_reason().is_none()
+            && self.session.is_some()
+            && !self.is_loading()
+            && !self.applying
+    }
+
+    /// Asks the workspace to drop the table.
+    ///
+    /// Nothing here writes or sends the statement. A drop is the explorer's
+    /// command, with the confirmation that shows the statement and wants the
+    /// table's name typed back before it runs, and a second copy of that in
+    /// this pane would be a second place to keep right. The workspace closes
+    /// this tab once the table is gone.
+    ///
+    /// Refused while anything is staged, with the line a reload is refused
+    /// with: the edits would go with the table, and the user should be the
+    /// one to throw them away.
+    pub(crate) fn request_drop(&mut self, cx: &mut Context<Self>) {
+        if !self.can_drop() {
+            return;
+        }
+        if self.has_pending_edits() {
+            self.notice = Some(Notice::warn(ts!("struct.discard_first")));
+            cx.notify();
+            return;
+        }
+        cx.emit(StructPaneEvent::DropRequested(self.target.clone()));
     }
 
     /// Throws away everything staged.
@@ -1336,15 +1380,29 @@ impl StructPane {
                         this.update(cx, |pane, cx| pane.discard(cx));
                     })
             })
-            .child(
+            .child({
+                let this = this.clone();
                 Button::new("struct-refresh", ts!("struct.refresh"))
                     .compact()
                     .variant(ButtonVariant::Secondary)
                     .disabled(loading)
                     .on_click(move |_, _window, cx| {
                         this.update(cx, |pane, cx| pane.refresh(cx));
-                    }),
-            )
+                    })
+            })
+            // The explorer's own label, because it opens the explorer's own
+            // question; see `request_drop`.
+            .when(self.mode == Mode::Alter, |header| {
+                header.child(
+                    Button::new("struct-drop-table", ts!("menu.drop_table"))
+                        .compact()
+                        .variant(ButtonVariant::Danger)
+                        .disabled(!self.can_drop())
+                        .on_click(move |_, _window, cx| {
+                            this.update(cx, |pane, cx| pane.request_drop(cx));
+                        }),
+                )
+            })
     }
 
     /// The one line that says why nothing here can be staged.
@@ -1689,18 +1747,20 @@ impl StructPane {
     }
 
     /// The constraints: the ones the catalog reported, the ones being added,
-    /// and — in [`Mode::Create`] — the form that adds one.
+    /// and the form that adds one.
     ///
-    /// The two lists are drawn one after the other rather than switched
-    /// between, because in each mode the other one is empty: an alter can only
-    /// drop and a create has nothing read to drop. That is the same trick the
-    /// column table has already been playing with its snapshot rows and its
-    /// added ones.
+    /// The two lists are drawn one after the other, the read ones with a drop
+    /// toggle and the staged ones with a remove button: the trick the column
+    /// table already plays with its snapshot rows and its added ones. A create
+    /// has nothing read, so only the second list is ever there.
     ///
     /// The drop toggle is drawn disabled where the dialect cannot drop a
     /// constraint at all rather than left out, and a line underneath says which
     /// product and why: §7.8's rule that a surface documents itself, and the
-    /// same sentence the generator would have refused with.
+    /// same sentence the generator would have refused with. A dialect that
+    /// cannot add one to a table that exists gets the same treatment, a line in
+    /// place of the form — but only for an existing table, since a `CREATE`
+    /// takes the clause on every product.
     fn render_constraints(
         &self,
         structure: &Structure,
@@ -1711,6 +1771,7 @@ impl StructPane {
         let writable = self.read_only_reason().is_none();
         let droppable = drops_constraints(&self.dialect);
         let creating = self.mode == Mode::Create;
+        let addable = creating || adds_constraints(&self.dialect);
         let added = self.edits.added_constraints();
 
         let loaded = structure
@@ -1822,27 +1883,34 @@ impl StructPane {
             .gap(px(10.))
             .child(listing)
             .children(
-                (creating && writable).then(|| self.render_add_constraint(structure, chrome, cx)),
-            );
+                (writable && addable).then(|| self.render_add_constraint(structure, chrome, cx)),
+            )
+            .children((writable && !addable).then(|| {
+                div()
+                    .text_size(rugpui::TextSize::Xs.size(cx))
+                    .text_color(chrome.text_muted)
+                    .child(ts!(
+                        "struct.no_constraint_add",
+                        dialect = self.dialect.name()
+                    ))
+            }));
 
         section(ts!("struct.constraints"), body, chrome, cx).into_any_element()
     }
 
-    /// The form that gives a table being created a key or a reference.
-    ///
-    /// The only place a constraint can be born (§7.10): `plan_alter` drops them
-    /// and never adds one, so without this a table made by rudbman could never
-    /// be given a key at all.
+    /// The form that gives a table a key or a reference: a clause of the
+    /// `CREATE` for a table being created, and an `ALTER TABLE … ADD` after
+    /// every column statement for one that exists (§7.10).
     ///
     /// Four controls and no more. The kind is three buttons carrying their own
-    /// SQL keywords; the columns are ticked off the columns being defined,
-    /// because a constraint over a column this table does not have is not a
+    /// SQL keywords; the columns are ticked off the columns the table will
+    /// have, because a constraint over a column it does not have is not a
     /// thing anyone means; the name is optional, and says so, since an unnamed
     /// constraint is ordinary and the server names it. Only a foreign key draws
     /// the last two, and those are free text: the pane has no catalog browser
-    /// and §7.10's create path does not want one, so the other side of a
-    /// reference reaches the server as it was typed — which is the rule a
-    /// column's type has followed all along.
+    /// and §7.10 does not want one, so the other side of a reference reaches
+    /// the server as it was typed — which is the rule a column's type has
+    /// followed all along.
     fn render_add_constraint(
         &self,
         structure: &Structure,
@@ -1973,19 +2041,21 @@ impl StructPane {
     }
 
     /// The columns a constraint can be put over: everything the table will
-    /// have, in the order the column table draws it.
+    /// have once the batch has run, in the order the column table draws it.
     ///
     /// The snapshot's own columns first and the added ones after, which in
     /// [`Mode::Create`] means only the added ones — the snapshot is empty. A
-    /// column with no name yet is left out because there is nothing to tick,
-    /// and a constraint already staged goes on naming whatever it was given: a
-    /// column renamed underneath one is visible in the statement, which is
-    /// where §7.10 puts every question of this kind.
+    /// snapshot column goes by its effective name and a dropped one not at
+    /// all, because the constraint adds come after every column statement and
+    /// name the columns as the batch leaves them. A column with no name yet is
+    /// left out because there is nothing to tick, and a constraint already
+    /// staged goes on naming whatever it was given: a column renamed
+    /// underneath one is visible in the statement, which is where §7.10 puts
+    /// every question of this kind.
     fn constraint_candidates(&self, structure: &Structure) -> Vec<String> {
-        structure
-            .columns
-            .iter()
-            .map(|column| column.name.clone())
+        (0..structure.columns.len())
+            .filter(|index| !self.edits.is_column_dropped(*index))
+            .map(|index| self.edits.draft(structure, index).name)
             .chain(self.edits.added().iter().map(|draft| draft.name.clone()))
             .filter(|name| !name.is_empty())
             .collect()
@@ -2422,6 +2492,16 @@ fn drops_constraints(dialect: &Dialect) -> bool {
         kind: ConstraintKind::PrimaryKey,
         name: "c".to_string(),
     });
+    plan_alter(&probe, dialect).is_ok()
+}
+
+/// Whether this dialect can add a constraint to a table that exists.
+///
+/// Asked of the generator for [`drops_constraints`]' reason, with a probe of
+/// the same cost.
+fn adds_constraints(dialect: &Dialect) -> bool {
+    let mut probe = TableAlter::new(["t"]);
+    probe.add_constraints.push(TableConstraint::unique(["c"]));
     plan_alter(&probe, dialect).is_ok()
 }
 
@@ -2880,6 +2960,11 @@ mod tests {
         assert!(drops_constraints(&Dialect::MYSQL));
         assert!(drops_constraints(&Dialect::ORACLE));
         assert!(!drops_constraints(&Dialect::SQLITE));
+        // The same products can add one to a table that exists.
+        assert!(adds_constraints(&Dialect::POSTGRES));
+        assert!(adds_constraints(&Dialect::MYSQL));
+        assert!(adds_constraints(&Dialect::ORACLE));
+        assert!(!adds_constraints(&Dialect::SQLITE));
     }
 
     /// The block under the tables is the staged state turned into statements,
@@ -2931,6 +3016,134 @@ mod tests {
                 assert_eq!(pane.plan(), None);
             })
             .expect("the window is open");
+        connected.close().expect("close");
+    }
+
+    /// The constraint form works on a table that exists: it offers the
+    /// columns as the batch leaves them, and what it adds is an `ADD` after
+    /// every column statement — which a real server takes, and the reload
+    /// reads back.
+    #[gpui::test]
+    fn an_existing_table_is_given_a_key_from_the_form(cx: &mut TestAppContext) {
+        let connected = crate::explorer::tests::h2_fixture("struct-add-constraint");
+        let window = pane(&connected, target("TEAM"), cx);
+
+        window
+            .update(cx, |pane, _window, cx| {
+                let structure = pane.structure().expect("the structure arrived").clone();
+                assert_eq!(pane.constraint_candidates(&structure), ["ID", "NAME"]);
+
+                // A renamed column is offered by its new name, a dropped one
+                // not at all, and an added one once it has a name.
+                pane.select(Some(Selection::Column(1)), cx);
+                pane.typed(ColumnField::Name, "TITLE".to_string(), cx);
+                assert_eq!(pane.constraint_candidates(&structure), ["ID", "TITLE"]);
+                pane.toggle_drop(1, cx);
+                assert_eq!(pane.constraint_candidates(&structure), ["ID"]);
+                pane.discard(cx);
+
+                pane.add_column(cx);
+                pane.typed(ColumnField::Name, "LEAD_ID".to_string(), cx);
+                pane.typed(ColumnField::Type, "INT".to_string(), cx);
+                assert_eq!(
+                    pane.constraint_candidates(&structure),
+                    ["ID", "NAME", "LEAD_ID"]
+                );
+
+                pane.set_constraint_kind(NewConstraintKind::ForeignKey, cx);
+                pane.toggle_constraint_column("LEAD_ID", cx);
+                let [name, references, referenced] = pane.constraint_fields.clone();
+                for (input, text) in [
+                    (name, "FK_TEAM_LEAD"),
+                    (references, "APP.PERSON"),
+                    (referenced, "ID"),
+                ] {
+                    input.update(cx, |input, cx| input.set_content(text.to_string(), cx));
+                }
+                pane.add_constraint(cx);
+                assert_eq!(pane.edits.added_constraints().len(), 1);
+                assert!(
+                    pane.constraint_columns.is_empty(),
+                    "the form emptied once the constraint was staged"
+                );
+                assert_eq!(
+                    pane.plan(),
+                    Some(Ok(vec![
+                        "ALTER TABLE APP.TEAM ADD COLUMN LEAD_ID INT".to_string(),
+                        "ALTER TABLE APP.TEAM ADD CONSTRAINT FK_TEAM_LEAD FOREIGN KEY (LEAD_ID) \
+                         REFERENCES APP.PERSON (ID)"
+                            .to_string(),
+                    ]))
+                );
+
+                pane.apply(cx);
+                pane.confirm_apply(cx);
+            })
+            .expect("the window is open");
+        cx.run_until_parked();
+
+        window
+            .update(cx, |pane, _window, _cx| {
+                assert!(pane.apply_error.is_none(), "the batch ran");
+                assert!(!pane.has_pending_edits());
+                let structure = pane.structure().expect("the reload arrived");
+                assert!(
+                    structure.constraints.contains(&LoadedConstraint {
+                        kind: ConstraintKind::ForeignKey,
+                        name: "FK_TEAM_LEAD".to_string(),
+                        columns: vec!["LEAD_ID".to_string()],
+                    }),
+                    "{:?}",
+                    structure.constraints
+                );
+            })
+            .expect("the window is open");
+        connected.close().expect("close");
+    }
+
+    /// The header's drop button asks the workspace and writes nothing itself,
+    /// and a pane holding staged edits refuses it the way a reload is refused.
+    #[gpui::test]
+    fn the_drop_button_asks_the_shell_and_only_from_a_clean_pane(cx: &mut TestAppContext) {
+        let connected = crate::explorer::tests::h2_fixture("struct-drop-request");
+        let window = pane(&connected, target("TEAM"), cx);
+        let asked = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let pane = window.update(cx, |_pane, _window, cx| cx.entity()).unwrap();
+        let _subscription = cx.update(|cx| {
+            let asked = asked.clone();
+            cx.subscribe(&pane, move |_pane, event, _cx| {
+                if let StructPaneEvent::DropRequested(target) = event {
+                    asked.borrow_mut().push(target.clone());
+                }
+            })
+        });
+
+        window
+            .update(cx, |pane, _window, cx| {
+                assert!(pane.can_drop());
+                pane.add_column(cx);
+                pane.request_drop(cx);
+                assert_eq!(
+                    pane.notice.as_ref().map(|notice| notice.text.clone()),
+                    Some(ts!("struct.discard_first"))
+                );
+                pane.discard(cx);
+                pane.request_drop(cx);
+            })
+            .expect("the window is open");
+        cx.run_until_parked();
+        assert_eq!(*asked.borrow(), [target("TEAM")]);
+
+        // A detached pane has no session to drop over.
+        window
+            .update(cx, |pane, _window, cx| {
+                pane.detach(cx);
+                assert!(!pane.can_drop());
+                pane.request_drop(cx);
+            })
+            .expect("the window is open");
+        cx.run_until_parked();
+        assert_eq!(asked.borrow().len(), 1);
         connected.close().expect("close");
     }
 
@@ -3042,6 +3255,7 @@ mod tests {
                 pane.add_column(cx);
                 pane.renamed("SQUAD".to_string(), cx);
                 assert!(!pane.has_pending_edits(), "nothing may be staged");
+                assert!(!pane.can_drop(), "nor dropped");
             })
             .expect("the window is open");
         connected.close().expect("close");
@@ -3308,8 +3522,9 @@ mod tests {
         let _subscription = cx.update(|cx| {
             let created = created.clone();
             cx.subscribe(&pane, move |_pane, event, _cx| {
-                let StructPaneEvent::Created(target) = event;
-                created.borrow_mut().push(target.clone());
+                if let StructPaneEvent::Created(target) = event {
+                    created.borrow_mut().push(target.clone());
+                }
             })
         });
 
@@ -3400,8 +3615,9 @@ mod tests {
         let _subscription = cx.update(|cx| {
             let created = created.clone();
             cx.subscribe(&pane, move |_pane, event, _cx| {
-                let StructPaneEvent::Created(target) = event;
-                created.borrow_mut().push(target.clone());
+                if let StructPaneEvent::Created(target) = event {
+                    created.borrow_mut().push(target.clone());
+                }
             })
         });
 
@@ -3999,6 +4215,7 @@ mod tests {
             ts!("struct.kind"),
             ts!("struct.empty"),
             ts!("struct.no_constraint_drop", dialect = "SQLite"),
+            ts!("struct.no_constraint_add", dialect = "SQLite"),
             ts!("struct.new_constraint"),
             ts!("struct.constraint_name"),
             ts!("struct.references"),
@@ -4019,6 +4236,7 @@ mod tests {
             ts!("struct.apply_stopped", number = 2, total = 3, committed = 1),
             ts!("menu.view_structure"),
             ts!("menu.new_table"),
+            ts!("menu.drop_table"),
         ] {
             assert!(!label.is_empty(), "empty label");
             assert!(!label.starts_with("struct."), "untranslated {label:?}");
@@ -4038,6 +4256,7 @@ mod tests {
         // The scope is named in the create-mode heading, so a language that
         // dropped the placeholder would lose the schema.
         assert!(ts!("struct.new_table_in", scope = "APP").contains("APP"));
+        assert!(ts!("struct.no_constraint_add", dialect = "SQLite").contains("SQLite"));
     }
 
     /// Nothing is asked for from the constructor: the host has a tab to open

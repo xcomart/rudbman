@@ -663,6 +663,7 @@ struct:
   kind: 종류
   empty: 없음
   no_constraint_drop: "%{dialect}에는 제약 조건을 삭제하는 ALTER TABLE이 없습니다."
+  no_constraint_add: "%{dialect}에는 제약 조건을 추가하는 ALTER TABLE이 없습니다."
   new_constraint: 새 제약 조건
   constraint_name: 이름(선택)
   references: 참조할 테이블

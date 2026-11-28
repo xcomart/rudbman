@@ -64,13 +64,18 @@
 //! # Statement order
 //!
 //! Constraint drops, then column adds, then column changes, then column drops,
-//! then the table rename. Constraints go first because one naming a column
-//! blocks that column's drop. The renames go last — both a column's and the
-//! table's — so that every statement before them names its target the way the
-//! catalog still holds it, which is the same rule twice: inside a single
-//! [`ColumnChange`] that renames *and* retypes, the attribute statements come
-//! first and the rename last, and they all name the column by
-//! [`ColumnChange::from`].
+//! then constraint adds, then the table rename. Constraints are dropped first
+//! because one naming a column blocks that column's drop, and added once every
+//! column is in its final shape: a primary key wants its columns `NOT NULL`
+//! already, a key over an added column wants the column there, and a key over
+//! a renamed column names it by its new name. On Db2 the adds also come after
+//! the `REORG` a batch may end with (below), since a table in reorg pending
+//! refuses the index a key is built on. The table rename goes last, so that
+//! every statement before it names the table the way the catalog still holds
+//! it — the rule a column's own rename follows inside a single
+//! [`ColumnChange`] that renames *and* retypes, where the attribute statements
+//! come first, name the column by [`ColumnChange::from`], and the rename
+//! comes last.
 //!
 //! Within one column's attribute statements the order is type, then default,
 //! then nullability. A default that is already in place when the column is made
@@ -138,14 +143,15 @@
 //! the same fragment wherever it is written, down to the `DEFAULT`/`NOT NULL`
 //! order Oracle inverts, so both paths write it with the same `column_def`.
 //!
-//! This is also where constraints are born, and the only place. [`plan_alter`]
-//! drops constraints and never adds one, so without the table-level clauses
-//! here a table rudbman made could never be given a key or a reference at all.
-//! They are the easier half of the problem, too: unlike `ALTER`, whose every
-//! clause is spelled differently per product, a table-level `PRIMARY KEY`,
-//! `UNIQUE` or `FOREIGN KEY` inside a `CREATE TABLE` is near enough standard
-//! everywhere rudbman speaks, and the create path reads only two rows of
-//! `AlterStyle` — `default_first` and `named_reference_columns`.
+//! The table-level clauses a constraint is written as are shared too.
+//! [`TableConstraint`] is written inside a `CREATE TABLE` here and after an
+//! `ALTER TABLE t ADD` by [`plan_alter`], and it is the same clause both times:
+//! unlike the rest of `ALTER`, whose every clause is spelled differently per
+//! product, a table-level `PRIMARY KEY`, `UNIQUE` or `FOREIGN KEY` is near
+//! enough standard everywhere rudbman speaks, and the clause reads only two
+//! rows of `AlterStyle` — `default_first` and `named_reference_columns`. The
+//! one product that cannot take it after the fact is SQLite, whose table would
+//! have to be rebuilt: [`Unsupported::ConstraintAdd`].
 //!
 //! A constraint may carry a name or leave one to the server, and both are
 //! wanted. A name the user chose is the name they will later have to drop it
@@ -194,12 +200,10 @@
 //!   nothing about how the caller runs one. The batch is a list, it stops at
 //!   the first failure, and how many statements were committed before it
 //!   stopped is a fact the caller reports rather than a promise made here.
-//! * **Adding a constraint to a table that exists.** [`TableAlter`] drops
-//!   constraints and does not add them; constraints are born in the `CREATE`
-//!   that gives the table its shape, and nowhere else. An `ADD CONSTRAINT`
-//!   would want a match rule and an action per event on top of what
-//!   [`TableConstraint`] carries, which is a form of its own rather than a
-//!   field of this one.
+//! * **A foreign key's actions.** [`TableConstraint`] has no `ON DELETE`,
+//!   `ON UPDATE` or match rule, in a `CREATE` or an `ADD` alike: each is a
+//!   per-event choice the products spell and default differently, and leaving
+//!   them out writes the standard's `NO ACTION`, which every product takes.
 //! * **Column position.** No `FIRST`/`AFTER`: two of the six products have no
 //!   syntax for it, and a server that puts a new column at the end regardless
 //!   is why the pane re-reads the catalog after an apply instead of patching
@@ -348,6 +352,12 @@ pub struct TableAlter {
     pub changes: Vec<ColumnChange>,
     /// Column names to drop.
     pub drops: Vec<String>,
+    /// The constraints to add, once every column above is in its final shape.
+    ///
+    /// The clause is the one [`plan_create`] writes inside a `CREATE TABLE`,
+    /// after an `ALTER TABLE t ADD`. A key over a column renamed in
+    /// [`TableAlter::changes`] names it by its new name.
+    pub add_constraints: Vec<TableConstraint>,
     /// The table's new **bare** name.
     ///
     /// Bare because that is what every product takes: a rename moves a table
@@ -378,11 +388,13 @@ impl TableAlter {
             && self.adds.is_empty()
             && self.changes.is_empty()
             && self.drops.is_empty()
+            && self.add_constraints.is_empty()
             && self.rename_to.is_none()
     }
 }
 
-/// A table-level constraint, written into the `CREATE` that gives it life.
+/// A table-level constraint, written into the `CREATE` that gives it life or
+/// added to a table that exists.
 ///
 /// Every variant carries an optional name. A named one is written
 /// `CONSTRAINT <name> PRIMARY KEY (...)`; an unnamed one omits the prefix and
@@ -605,6 +617,8 @@ pub enum Unsupported {
     Default,
     /// Dropping a constraint.
     ConstraintDrop,
+    /// Adding a constraint to a table that exists.
+    ConstraintAdd,
     /// Writing a foreign key that does not name the columns it references.
     ///
     /// The MySQL family's alone, and the one entry in this enum that was found
@@ -622,11 +636,12 @@ pub enum Unsupported {
 
 impl Unsupported {
     /// Every kind, in declaration order.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::ColumnType,
         Self::Nullability,
         Self::Default,
         Self::ConstraintDrop,
+        Self::ConstraintAdd,
         Self::ReferenceWithoutColumns,
         Self::TableRename,
     ];
@@ -758,6 +773,7 @@ impl fmt::Display for DdlError {
                     Unsupported::Nullability => "change whether NULL is accepted",
                     Unsupported::Default => "change the default",
                     Unsupported::ConstraintDrop => "drop a constraint",
+                    Unsupported::ConstraintAdd => "add a constraint to a table that exists",
                     Unsupported::ReferenceWithoutColumns => {
                         "write a foreign key that does not name the columns it references"
                     }
@@ -817,7 +833,8 @@ pub(crate) enum AttrStyle {
     Rebuild,
 }
 
-/// How a constraint is dropped.
+/// How a constraint is dropped — and whether one can be added to a table that
+/// exists, which every product that drops one by statement can.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DropStyle {
     /// `DROP CONSTRAINT n`, whatever the kind.
@@ -837,7 +854,10 @@ pub(crate) enum DropStyle {
         /// `CONSTRAINT`.
         check: &'static str,
     },
-    /// Not at all: SQLite.
+    /// Not at all, and none can be added either: SQLite, whose `ALTER TABLE`
+    /// has no constraint clause in either direction. Both are
+    /// [`Unsupported`] — [`Unsupported::ConstraintDrop`] and
+    /// [`Unsupported::ConstraintAdd`].
     Rebuild,
 }
 
@@ -944,8 +964,8 @@ impl AlterStyle {
 /// them.
 ///
 /// The batch is ordered constraint drops, column adds, column changes, column
-/// drops, table rename; see the [module documentation](self) for why, and for
-/// why a statement is a string with nothing bound to it.
+/// drops, constraint adds, table rename; see the [module documentation](self)
+/// for why, and for why a statement is a string with nothing bound to it.
 ///
 /// A dialect that cannot express one of the changes is
 /// [`DdlError::Unsupported`] rather than a statement it would reject — SQLite
@@ -1008,6 +1028,19 @@ pub fn plan_alter(alter: &TableAlter, dialect: &Dialect) -> Result<Vec<String>, 
         batch.push(format!(
             "CALL SYSPROC.ADMIN_CMD('REORG TABLE {}')",
             quote_literal(&table)
+        ));
+    }
+    for constraint in &alter.add_constraints {
+        if style.constraints == DropStyle::Rebuild {
+            return Err(DdlError::Unsupported {
+                dialect: *dialect,
+                what: Unsupported::ConstraintAdd,
+                column: None,
+            });
+        }
+        batch.push(format!(
+            "ALTER TABLE {table} ADD {}",
+            table_constraint(constraint, style, dialect)?
         ));
     }
     if let Some(new_name) = &alter.rename_to {
@@ -2192,6 +2225,204 @@ mod tests {
                 what: Unsupported::ConstraintDrop,
                 column: None,
             })
+        );
+    }
+
+    /// A constraint added to a table that exists is the `CREATE TABLE` clause
+    /// after an `ALTER TABLE t ADD`, on every product that has one: named or
+    /// left to the server, and on the MySQL family a reference that names its
+    /// columns.
+    #[test]
+    fn constraint_adds_are_the_create_clause_after_add() {
+        let mut alter = orders();
+        alter
+            .add_constraints
+            .push(TableConstraint::primary_key(["id"]).with_name("orders_pk"));
+        alter
+            .add_constraints
+            .push(TableConstraint::unique(["code", "region"]));
+        alter.add_constraints.push(TableConstraint::foreign_key_to(
+            ["cust_id"],
+            ["app", "customers"],
+            ["id"],
+        ));
+
+        assert_eq!(
+            sql(&alter, &Dialect::POSTGRES),
+            [
+                "ALTER TABLE orders ADD CONSTRAINT orders_pk PRIMARY KEY (id)",
+                "ALTER TABLE orders ADD UNIQUE (code, region)",
+                "ALTER TABLE orders ADD FOREIGN KEY (cust_id) REFERENCES app.customers (id)",
+            ]
+        );
+        assert_eq!(
+            sql(&alter, &Dialect::MYSQL),
+            [
+                "ALTER TABLE orders ADD CONSTRAINT orders_pk PRIMARY KEY (id)",
+                "ALTER TABLE orders ADD UNIQUE (code, region)",
+                "ALTER TABLE orders ADD FOREIGN KEY (cust_id) REFERENCES app.customers (id)",
+            ]
+        );
+        // The same three clauses everywhere else, quoted as each product
+        // quotes: the bare `ADD` is not `style.add`, which is a column's.
+        for dialect in [
+            Dialect::GENERIC,
+            Dialect::H2,
+            Dialect::ORACLE,
+            Dialect::MSSQL,
+            Dialect::DB2,
+            Dialect::MARIADB,
+        ] {
+            let q = |name: &str| dialect.quote_ident(name).into_owned();
+            let table = dialect.qualify(["orders"]);
+            assert_eq!(
+                sql(&alter, &dialect),
+                [
+                    format!(
+                        "ALTER TABLE {table} ADD CONSTRAINT {} PRIMARY KEY ({})",
+                        q("orders_pk"),
+                        q("id")
+                    ),
+                    format!(
+                        "ALTER TABLE {table} ADD UNIQUE ({}, {})",
+                        q("code"),
+                        q("region")
+                    ),
+                    format!(
+                        "ALTER TABLE {table} ADD FOREIGN KEY ({}) REFERENCES {} ({})",
+                        q("cust_id"),
+                        dialect.qualify(["app", "customers"]),
+                        q("id")
+                    ),
+                ],
+                "{}",
+                dialect.name()
+            );
+        }
+    }
+
+    /// The adds come after every column statement, so a key can cover a column
+    /// the batch adds, makes `NOT NULL` or renames, and before the table
+    /// rename, so they name the table the way the catalog still does.
+    #[test]
+    fn constraint_adds_follow_the_columns_and_precede_the_rename() {
+        // Spelled in the case the product folds to, so nothing is quoted.
+        let batch = |name: fn(&str) -> String| {
+            let mut alter = TableAlter::new([name("orders")]);
+            alter.drop_constraints.push(ConstraintDrop {
+                kind: ConstraintKind::PrimaryKey,
+                name: name("old_pk"),
+            });
+            alter.adds.push(ColumnDef::new(name("code"), "text"));
+            alter.changes.push(change(
+                ColumnDef::new(name("num"), "integer"),
+                ColumnDef::new(name("id"), "integer").with_not_null(true),
+            ));
+            alter.drops.push(name("legacy"));
+            alter
+                .add_constraints
+                .push(TableConstraint::primary_key([name("id")]));
+            alter
+                .add_constraints
+                .push(TableConstraint::unique([name("code")]));
+            alter.rename_to = Some(name("order_lines"));
+            alter
+        };
+
+        assert_eq!(
+            sql(&batch(str::to_string), &Dialect::POSTGRES),
+            [
+                "ALTER TABLE orders DROP CONSTRAINT old_pk",
+                "ALTER TABLE orders ADD COLUMN code text",
+                "ALTER TABLE orders ALTER COLUMN num SET NOT NULL",
+                "ALTER TABLE orders RENAME COLUMN num TO id",
+                "ALTER TABLE orders DROP COLUMN legacy",
+                "ALTER TABLE orders ADD PRIMARY KEY (id)",
+                "ALTER TABLE orders ADD UNIQUE (code)",
+                "ALTER TABLE orders RENAME TO order_lines",
+            ]
+        );
+
+        // On Db2 they wait for the `REORG` too: a table in reorg pending
+        // refuses the index a key is built on.
+        assert_eq!(
+            sql(&batch(str::to_uppercase), &Dialect::DB2),
+            [
+                "ALTER TABLE ORDERS DROP CONSTRAINT OLD_PK",
+                "ALTER TABLE ORDERS ADD COLUMN CODE text",
+                "ALTER TABLE ORDERS ALTER COLUMN NUM SET NOT NULL",
+                "ALTER TABLE ORDERS RENAME COLUMN NUM TO ID",
+                "ALTER TABLE ORDERS DROP COLUMN LEGACY",
+                "CALL SYSPROC.ADMIN_CMD('REORG TABLE ORDERS')",
+                "ALTER TABLE ORDERS ADD PRIMARY KEY (ID)",
+                "ALTER TABLE ORDERS ADD UNIQUE (CODE)",
+                "RENAME TABLE ORDERS TO ORDER_LINES",
+            ]
+        );
+    }
+
+    /// What a `CREATE` refuses in a constraint is refused in an `ADD` too, and
+    /// SQLite, which has no clause for either direction, refuses the add as a
+    /// whole.
+    #[test]
+    fn a_constraint_add_is_refused_as_the_create_refuses_it() {
+        let only = |constraint: TableConstraint, dialect: &Dialect| {
+            let mut alter = orders();
+            alter.add_constraints.push(constraint);
+            plan_alter(&alter, dialect)
+        };
+
+        assert_eq!(
+            only(TableConstraint::unique(["code"]), &Dialect::SQLITE),
+            Err(DdlError::Unsupported {
+                dialect: Dialect::SQLITE,
+                what: Unsupported::ConstraintAdd,
+                column: None,
+            })
+        );
+        let refusal = only(TableConstraint::unique(["code"]), &Dialect::SQLITE)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refusal.starts_with("SQLite cannot add a constraint to a table that exists: "),
+            "{refusal}"
+        );
+
+        assert_eq!(
+            only(
+                TableConstraint::foreign_key(["cust_id"], ["customers"]),
+                &Dialect::MYSQL
+            ),
+            Err(DdlError::Unsupported {
+                dialect: Dialect::MYSQL,
+                what: Unsupported::ReferenceWithoutColumns,
+                column: None,
+            })
+        );
+        assert_eq!(
+            only(
+                TableConstraint::foreign_key(["cust_id"], ["customers"]),
+                &Dialect::POSTGRES
+            ),
+            Ok(vec![
+                "ALTER TABLE orders ADD FOREIGN KEY (cust_id) REFERENCES customers".to_string()
+            ])
+        );
+        assert_eq!(
+            only(
+                TableConstraint::primary_key(Vec::<String>::new()),
+                &Dialect::POSTGRES
+            ),
+            Err(DdlError::NoConstraintColumns {
+                constraint: "PRIMARY KEY".to_string(),
+            })
+        );
+        assert_eq!(
+            only(
+                TableConstraint::unique(["code"]).with_name(""),
+                &Dialect::POSTGRES
+            ),
+            Err(DdlError::NoConstraintName)
         );
     }
 

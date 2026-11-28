@@ -1035,12 +1035,14 @@ struct:
   # The product has no ALTER that drops one, so the toggles are drawn disabled
   # rather than left out: a surface says what it cannot do.
   no_constraint_drop: "%{dialect} has no ALTER TABLE that drops a constraint."
+  # The same, for the form that adds one to a table that exists: drawn in
+  # place of the form, for the reason the toggles above are drawn disabled.
+  no_constraint_add: "%{dialect} has no ALTER TABLE that adds a constraint."
 
-  # The form that gives a table being created a key or a reference, and drawn
-  # only there: ALTER TABLE drops constraints and never adds one, so this is
-  # the only place a table made by rudbman can be given either. The three kinds
-  # themselves — PRIMARY KEY, UNIQUE, FOREIGN KEY — are the SQL keywords and
-  # carry no keys of their own, exactly as NOT NULL does above.
+  # The form that gives a table a key or a reference: a clause of the CREATE
+  # for a table being created, and an ALTER TABLE … ADD for one that exists.
+  # The three kinds themselves — PRIMARY KEY, UNIQUE, FOREIGN KEY — are the SQL
+  # keywords and carry no keys of their own, exactly as NOT NULL does above.
   new_constraint: Add a constraint
   # Optional, and it says so: an unnamed constraint is ordinary and common, and
   # the server names it.

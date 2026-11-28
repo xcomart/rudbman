@@ -1440,6 +1440,114 @@ fn reference_without_columns(server: &Server) {
 
 // --- adding, dropping and renaming a column --------------------------------
 
+// --- ALTER TABLE ... ADD CONSTRAINT ------------------------------------------
+
+on_every_product!(adds_a_key_and_a_reference_to_a_table_that_exists => add_constraints);
+
+/// `plan_alter`'s constraint adds, read back out of the catalog: the clause
+/// `plan_create` writes, after an `ALTER TABLE t ADD`.
+///
+/// The parent's key is over a column the same batch makes `NOT NULL`, which
+/// is the order the generator promises — every column statement first — and
+/// on Db2 the one that needs the `REORG` in between, since the nullability
+/// change leaves the table in reorg pending and the key's index would be
+/// refused there. The child's reference is unnamed and over a column the same
+/// batch adds.
+fn add_constraints(server: &Server) {
+    let parent = server.table("addp");
+    let child = server.table("addc");
+    let (parent_pk, parent_uq) = (
+        server.constraint(&parent, "_pk"),
+        server.constraint(&parent, "_uq"),
+    );
+
+    let mut create = TableCreate::new([parent.as_str()]);
+    create.columns.push(ColumnDef::new("id", "integer"));
+    create
+        .columns
+        .push(ColumnDef::new("code", "varchar(10)").with_not_null(true));
+    server.run(&plan_create(&create, server.dialect()).expect("the parent plans"));
+    let mut create = TableCreate::new([child.as_str()]);
+    create
+        .columns
+        .push(ColumnDef::new("id", "integer").with_not_null(true));
+    server.run(&plan_create(&create, server.dialect()).expect("the child plans"));
+
+    let mut alter = TableAlter::new([parent.as_str()]);
+    alter.changes.push(ColumnChange {
+        from: ColumnDef::new("id", "integer"),
+        to: ColumnDef::new("id", "integer").with_not_null(true),
+    });
+    alter
+        .add_constraints
+        .push(TableConstraint::primary_key(["id"]).with_name(parent_pk.clone()));
+    alter
+        .add_constraints
+        .push(TableConstraint::unique(["code"]).with_name(parent_uq.clone()));
+    server.run(&plan_alter(&alter, server.dialect()).expect("the parent's keys plan"));
+
+    let mut alter = TableAlter::new([child.as_str()]);
+    alter.adds.push(ColumnDef::new("parent_id", "integer"));
+    alter.add_constraints.push(TableConstraint::foreign_key_to(
+        ["parent_id"],
+        [parent.as_str()],
+        ["id"],
+    ));
+    server.run(&plan_alter(&alter, server.dialect()).expect("the reference plans"));
+
+    assert_eq!(
+        server.columns(&parent)[0].nullable,
+        Some(false),
+        "id is NOT NULL"
+    );
+    assert_eq!(server.primary_key(&parent), ["id"]);
+    let named = server.primary_key_name(&parent);
+    match server.product {
+        // A primary key is always `PRIMARY` there, whatever it was asked to be
+        // called; see `create_with_constraints`.
+        Product::MySql | Product::MariaDb | Product::TiDb => {
+            assert_eq!(named.as_deref(), Some("PRIMARY"));
+        }
+        _ => assert_eq!(named.as_deref(), Some(parent_pk.as_str())),
+    }
+    assert!(
+        server.has_unique_index(&parent, &parent_uq),
+        "no unique index for the UNIQUE constraint: {:?}",
+        server.describe("indexes", &parent)
+    );
+    assert_eq!(
+        server.references(&child),
+        [("parent_id".to_string(), parent.clone(), "id".to_string())],
+        "{:?}",
+        server.product
+    );
+
+    // And they bite.
+    let (id, code, parent_id) = (
+        server.col("id"),
+        server.col("code"),
+        server.col("parent_id"),
+    );
+    server.exec(&format!(
+        "insert into {parent} ({id}, {code}) values (1, 'a')"
+    ));
+    server
+        .session
+        .execute(&StatementSpec::new(format!(
+            "insert into {parent} ({id}, {code}) values (2, 'a')"
+        )))
+        .expect_err("the unique constraint refuses a second 'a'");
+    server.exec(&format!(
+        "insert into {child} ({id}, {parent_id}) values (1, 1)"
+    ));
+    server
+        .session
+        .execute(&StatementSpec::new(format!(
+            "insert into {child} ({id}, {parent_id}) values (2, 999)"
+        )))
+        .expect_err("the foreign key refuses a parent that is not there");
+}
+
 on_every_product!(adds_drops_and_renames_a_column => add_drop_rename);
 
 /// One batch that adds, renames and drops, in the order §7.10 fixes.

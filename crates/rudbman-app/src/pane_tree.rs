@@ -171,6 +171,19 @@ impl PaneItem {
         }
     }
 
+    /// The object this tab shows, for the tabs that show one: a detail panel,
+    /// a data pane and a structure pane.
+    ///
+    /// What a drop closes; see the workspace's removal.
+    pub fn object(&self, cx: &App) -> Option<ObjectTarget> {
+        match self {
+            PaneItem::TableDetail(panel) => Some(panel.read(cx).target().clone()),
+            PaneItem::TableData(panel) => Some(panel.read(cx).target().clone()),
+            PaneItem::TableStruct(panel) => Some(panel.read(cx).target().clone()),
+            PaneItem::Query { .. } | PaneItem::Erd(_) | PaneItem::QueryBuilder { .. } => None,
+        }
+    }
+
     /// Whether closing this tab would throw away work the user has not sent
     /// anywhere.
     ///

@@ -663,6 +663,7 @@ struct:
   kind: Clase
   empty: no hay nada
   no_constraint_drop: "%{dialect} no tiene ningún ALTER TABLE que elimine una restricción."
+  no_constraint_add: "%{dialect} no tiene ningún ALTER TABLE que añada una restricción."
   new_constraint: Nueva restricción
   constraint_name: Nombre (opcional)
   references: Tabla referenciada

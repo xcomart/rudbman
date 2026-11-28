@@ -89,9 +89,8 @@
 //! [`plan_create`] takes a [`TableCreate`] — a name, its columns and the
 //! [`TableConstraint`]s it is born with — and answers with the one
 //! `CREATE TABLE` that creates it, across several lines because that statement
-//! is read before it is run. It is where a primary key, a unique constraint or
-//! a foreign key can be written at all: [`plan_alter`] drops constraints and
-//! never adds one.
+//! is read before it is run. The constraint clauses it writes are the ones
+//! [`plan_alter`] writes after `ALTER TABLE t ADD` for a table that exists.
 //!
 //! # Known limitations
 //!

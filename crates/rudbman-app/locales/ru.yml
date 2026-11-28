@@ -663,6 +663,7 @@ struct:
   kind: Вид
   empty: ничего нет
   no_constraint_drop: "В %{dialect} нет ALTER TABLE, удаляющего ограничение."
+  no_constraint_add: "В %{dialect} нет ALTER TABLE, добавляющего ограничение."
   new_constraint: Новое ограничение
   constraint_name: Имя (необязательно)
   references: Целевая таблица

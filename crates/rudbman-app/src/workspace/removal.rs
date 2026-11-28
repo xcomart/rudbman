@@ -640,11 +640,11 @@ impl Workspace {
         } = question;
         let running = cx
             .background_spawn(async move { apply_alter(session.session(), &statements, restore) });
-        cx.spawn(async move |workspace, cx| {
+        cx.spawn_in(window, async move |workspace, cx| {
             let outcome = running.await;
             workspace
-                .update(cx, |workspace, cx| {
-                    workspace.removed(removal, connection, &nodes, outcome, cx);
+                .update_in(cx, |workspace, window, cx| {
+                    workspace.removed(removal, connection, &nodes, outcome, window, cx);
                 })
                 .ok();
         })
@@ -657,14 +657,27 @@ impl Workspace {
     /// failed one ran. A dropped object's folder is what changed; a dropped
     /// schema or database moves the levels above the folders, so the whole
     /// connection is read again. A truncate changes nothing the tree shows.
+    ///
+    /// The tabs that show a dropped object — its description, its rows, its
+    /// structure — are closed with it, once the drop has gone through: there
+    /// is nothing left for them to show, and a structure pane left standing
+    /// would offer edits to a table that is not there. A tab holding staged
+    /// edits is left open, so that what it holds is the user's to throw away.
     fn removed(
         &mut self,
         removal: Removal,
         connection: ConnectionId,
         nodes: &[NodeId],
         outcome: Result<usize, crate::struct_pane::AlterFailure>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Every statement ran, so every object named is gone. A batch that
+        // stopped part way leaves the tabs alone: which objects went is for
+        // the reloaded tree to say.
+        if removal == Removal::Drop && outcome.is_ok() {
+            self.close_tabs_of(nodes, window, cx);
+        }
         let toast = match outcome {
             Ok(count) => rugpui_shell::Toast::info(match removal {
                 Removal::Drop => ts!("removal.dropped", count = count),
@@ -707,6 +720,41 @@ impl Workspace {
                 explorer.reload(node, cx);
             }
         });
+    }
+
+    /// Closes every tab that shows one of `nodes` and holds nothing unsent.
+    fn close_tabs_of(&mut self, nodes: &[NodeId], window: &mut Window, cx: &mut Context<Self>) {
+        let targets: Vec<ObjectTarget> = nodes.iter().filter_map(NodeId::as_target).collect();
+        if targets.is_empty() {
+            return;
+        }
+        let Some(area) = self.work_area() else {
+            return;
+        };
+        let doomed: Vec<(PaneId, Vec<usize>)> = area
+            .panes
+            .leaves()
+            .into_iter()
+            .map(|(id, pane)| {
+                let indices = pane
+                    .items()
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, item)| {
+                        !item.blocks_close(cx)
+                            && item
+                                .object(cx)
+                                .is_some_and(|object| targets.contains(&object))
+                    })
+                    .map(|(index, _)| index)
+                    .collect::<Vec<_>>();
+                (id, indices)
+            })
+            .filter(|(_, indices)| !indices.is_empty())
+            .collect();
+        for (pane, indices) in doomed {
+            self.close_tabs_now(pane, &indices, window, cx);
+        }
     }
 
     /// The question, while one is up.

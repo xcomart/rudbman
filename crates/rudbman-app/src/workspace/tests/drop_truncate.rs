@@ -128,6 +128,88 @@ fn a_table_is_dropped_only_once_its_name_is_typed_back(cx: &mut gpui::TestAppCon
         .unwrap();
 }
 
+/// A structure pane's drop button opens the explorer's own question, and once
+/// the table is gone the tabs that showed it close with it, and only those.
+#[gpui::test]
+fn a_table_dropped_from_its_structure_closes_the_tabs_that_showed_it(
+    cx: &mut gpui::TestAppContext,
+) {
+    let (window, connection) = workspace_over_h2_with(
+        "removal-drop-from-structure",
+        &[
+            "create table PUBLIC.PERSON (ID integer)",
+            "create table PUBLIC.PLACE (ID integer)",
+        ],
+        cx,
+    );
+    let mut cx = gpui::VisualTestContext::from_window(window.into(), cx);
+    cx.run_until_parked();
+    let person = table(connection, "PERSON")
+        .as_target()
+        .expect("a table node names a table");
+    let place = table(connection, "PLACE")
+        .as_target()
+        .expect("a table node names a table");
+
+    window
+        .update(&mut cx, |workspace, window, cx| {
+            workspace.open_structure(person.clone(), window, cx);
+            workspace.open_data(person.clone(), window, cx);
+            workspace.open_structure(place.clone(), window, cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    let structure = window
+        .update(&mut cx, |workspace, _window, cx| {
+            let (pane, index) = workspace
+                .struct_tab(&person, cx)
+                .expect("the structure is open");
+            match workspace
+                .work_area()
+                .and_then(|area| area.panes.get(pane))
+                .and_then(|pane| pane.get(index))
+            {
+                Some(PaneItem::TableStruct(panel)) => panel.clone(),
+                _ => panic!("the tab is a structure pane"),
+            }
+        })
+        .unwrap();
+    structure.update(&mut cx, |pane, cx| pane.request_drop(cx));
+    cx.run_until_parked();
+
+    window
+        .update(&mut cx, |workspace, _window, _cx| {
+            let question = workspace.removal.as_ref().expect("the question is open");
+            assert_eq!(question.statements, ["DROP TABLE PUBLIC.PERSON"]);
+            assert_eq!(question.phrase, "PERSON");
+        })
+        .unwrap();
+    type_phrase(window, "PERSON", &mut cx);
+    answer(window, true, &mut cx);
+
+    window
+        .update(&mut cx, |workspace, _window, cx| {
+            assert!(
+                count(workspace, connection, "select * from PUBLIC.PERSON").is_err(),
+                "the table is still there"
+            );
+            assert!(
+                workspace.struct_tab(&person, cx).is_none(),
+                "its structure stayed open"
+            );
+            assert!(
+                workspace.data_tab(&person, cx).is_none(),
+                "its rows stayed open"
+            );
+            assert!(
+                workspace.struct_tab(&place, cx).is_some(),
+                "another table's tab went with it"
+            );
+        })
+        .unwrap();
+}
+
 /// A routine is looked up before it is asked about, and dropped the way its
 /// product names one: on H2 every routine is an alias.
 #[gpui::test]

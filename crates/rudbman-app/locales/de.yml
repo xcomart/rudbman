@@ -663,6 +663,7 @@ struct:
   kind: Art
   empty: nichts vorhanden
   no_constraint_drop: "%{dialect} kennt kein ALTER TABLE, das ein Constraint löscht."
+  no_constraint_add: "%{dialect} kennt kein ALTER TABLE, das ein Constraint hinzufügt."
   new_constraint: Neues Constraint
   constraint_name: Name (optional)
   references: Referenzierte Tabelle

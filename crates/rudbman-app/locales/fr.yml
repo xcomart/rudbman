@@ -663,6 +663,7 @@ struct:
   kind: Nature
   empty: rien ici
   no_constraint_drop: "%{dialect} ne possède aucun ALTER TABLE qui supprime une contrainte."
+  no_constraint_add: "%{dialect} ne possède aucun ALTER TABLE qui ajoute une contrainte."
   new_constraint: Nouvelle contrainte
   constraint_name: Nom (facultatif)
   references: Table référencée

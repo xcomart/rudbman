@@ -383,6 +383,20 @@ pub struct ObjectTarget {
 }
 
 impl ObjectTarget {
+    /// The tree node that lists this object: [`NodeId::as_target`] the other
+    /// way round.
+    pub fn node(&self) -> NodeId {
+        NodeId::Object {
+            connection: self.connection,
+            scope: Scope {
+                catalog: self.catalog.clone(),
+                schema: self.schema.clone(),
+            },
+            folder: self.folder,
+            name: self.name.clone(),
+        }
+    }
+
     /// The name as the title bar of a panel shows it: qualified by its schema
     /// when there is one, because two schemas routinely hold a table of the
     /// same name.

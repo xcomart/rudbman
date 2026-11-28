@@ -275,6 +275,8 @@ struct YamlReasons {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     constraint_drop: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    constraint_add: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     reference_without_columns: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     table_rename: Option<String>,
@@ -455,6 +457,7 @@ fn into_spec(file: YamlProfile) -> ProfileSpec {
             (Unsupported::Nullability, reasons.nullability),
             (Unsupported::Default, reasons.default),
             (Unsupported::ConstraintDrop, reasons.constraint_drop),
+            (Unsupported::ConstraintAdd, reasons.constraint_add),
             (
                 Unsupported::ReferenceWithoutColumns,
                 reasons.reference_without_columns,
@@ -490,6 +493,7 @@ fn yaml_of(spec: &ProfileSpec) -> YamlProfile {
         nullability: reason(Unsupported::Nullability),
         default: reason(Unsupported::Default),
         constraint_drop: reason(Unsupported::ConstraintDrop),
+        constraint_add: reason(Unsupported::ConstraintAdd),
         reference_without_columns: reason(Unsupported::ReferenceWithoutColumns),
         table_rename: reason(Unsupported::TableRename),
     };

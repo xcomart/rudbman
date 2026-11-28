@@ -75,9 +75,10 @@
 //! # Order
 //!
 //! [`TableAlter`]'s fields are filled in and the generator's own order comes
-//! out: constraint drops, column adds, column changes, column drops, the table
-//! rename. Within the changes and the drops it is column order, because the
-//! staged collections are ordered by the index they are keyed with.
+//! out: constraint drops, column adds, column changes, column drops,
+//! constraint adds, the table rename. Within the changes and the drops it is
+//! column order, because the staged collections are ordered by the index they
+//! are keyed with; the constraints come in the order they were added.
 //!
 //! # A table being created is a table whose current shape is empty
 //!
@@ -90,21 +91,23 @@
 //! into [`StructEdits::set_rename`] is the table's name rather than a new one
 //! for a table that has one. Nothing is duplicated to say it twice.
 //!
-//! Three things do differ, and only three:
+//! Two things do differ, and only two:
 //!
 //! * **The name is required.** A rename left empty is [`PlanError::NoNewName`];
 //!   a create with no name is [`PlanError::NoTableName`], which is a different
 //!   sentence for a different question.
-//! * **Constraints are added rather than dropped.** [`ConstraintDraft`] is the
-//!   staging for that, and it exists only on this path: `plan_alter` drops
-//!   constraints and never adds one, so without it a table made by rudbman
-//!   could never be given a key at all (§7.10).
 //! * **Two of the refusals only say "not finished yet".**
 //!   [`PlanError::NoTableName`] and [`DdlError::NoColumns`] are what a pane
 //!   that has just been opened plans to, and [`PlanError::is_unfinished`] is
 //!   how the pane tells them from the refusals that name a row somebody got
 //!   wrong. Which of the two it shows when is the pane's business; this module
 //!   only says which is which.
+//!
+//! Constraints are added the same way on both paths: a [`ConstraintDraft`] is
+//! the staging for one, and it becomes a clause inside the `CREATE TABLE` here
+//! and an `ALTER TABLE … ADD` on the alter path, where the columns it covers
+//! are named as the batch leaves them — a column renamed in the same batch by
+//! its new name.
 //!
 //! What is *not* read on this path is [`StructEdits`]'s three snapshot-keyed
 //! collections — the changed columns, the dropped ones and the dropped
@@ -314,7 +317,7 @@ impl NewConstraintKind {
     ];
 }
 
-/// One constraint a table is being created with.
+/// One constraint a table is being created with, or given after the fact.
 ///
 /// The columns are chosen from the columns being defined, and everything on the
 /// other side of a foreign key is text the user wrote: the pane has no
@@ -421,11 +424,9 @@ pub struct StructEdits {
     added: Vec<ColumnDraft>,
     /// Indices into [`Structure::constraints`] of the constraints to drop.
     dropped_constraints: BTreeSet<usize>,
-    /// The constraints being added, in the order they were added.
-    ///
-    /// Only [`StructEdits::plan_create`] reads them: `plan_alter` has no clause
-    /// that adds a constraint, so on the alter path this stays empty because
-    /// nothing offers a way to fill it.
+    /// The constraints being added, in the order they were added: clauses of
+    /// the `CREATE` on the create path, and `ADD` statements after every
+    /// column statement on the alter path.
     added_constraints: Vec<ConstraintDraft>,
     /// The table's new bare name, if it is being renamed — or, on the create
     /// path, its name, which is the same field for the same reason: there is
@@ -457,8 +458,8 @@ impl StructEdits {
 
     /// How many things are staged, for the pane's "N pending changes" line.
     ///
-    /// One per changed column, added column, dropped column and dropped
-    /// constraint, plus one for the rename. Not one per statement: a change of
+    /// One per changed column, added column, dropped column, dropped
+    /// constraint and added constraint, plus one for the rename. Not one per statement: a change of
     /// three attributes is one row the user edited and three statements on
     /// PostgreSQL, and the line is about the former. Counted the way
     /// [`StructEdits::is_empty`] is, and with the same caveat.
@@ -582,7 +583,7 @@ impl StructEdits {
         true
     }
 
-    /// Appends a constraint to a table being created, and answers its position.
+    /// Appends a constraint to add, and answers its position.
     ///
     /// Whole rather than a field at a time, which is why there is no
     /// `set_added_constraint` beside [`StructEdits::set_added`]: a constraint
@@ -717,6 +718,14 @@ impl StructEdits {
             };
             alter.drops.push(column.name.clone());
         }
+
+        // After every column statement, which is the generator's order: a key
+        // wants its columns in their final shape, and names them that way.
+        alter.add_constraints = self
+            .added_constraints
+            .iter()
+            .map(ConstraintDraft::constraint)
+            .collect();
 
         if let Some(new_name) = &self.rename_to {
             if new_name.is_empty() {
@@ -1479,7 +1488,7 @@ mod tests {
     /// The three kinds reach the statement, named or not, and a foreign key
     /// carries the other side as the user wrote it.
     #[test]
-    fn the_three_constraints_are_born_here_and_nowhere_else() {
+    fn the_three_constraints_are_written_into_the_create() {
         let blank = blank();
         let mut edits = StructEdits::new();
         two_columns(&mut edits);
@@ -1542,6 +1551,79 @@ mod tests {
         assert!(
             !edits.remove_added_constraint(9),
             "past the end takes nothing"
+        );
+    }
+
+    /// On an existing table the same drafts become `ADD` statements, after
+    /// every column statement: the key below covers a column the batch adds
+    /// and one it renames, by the name the batch leaves it with.
+    #[test]
+    fn a_constraint_is_added_to_an_existing_table_after_its_columns() {
+        let structure = structure();
+        let mut edits = StructEdits::new();
+        edits.toggle_constraint_drop(0);
+        let added = edits.add_column();
+        edits.set_added(added, DraftValue::Name("code".to_string()));
+        edits.set_added(added, DraftValue::Type("text".to_string()));
+        edits.set_column(&structure, 1, DraftValue::Name("amount".to_string()));
+        edits.toggle_column_drop(3);
+        edits.add_constraint(ConstraintDraft {
+            kind: NewConstraintKind::PrimaryKey,
+            name: "orders_pk2".to_string(),
+            columns: vec!["id".to_string(), "amount".to_string()],
+            ..ConstraintDraft::default()
+        });
+        edits.add_constraint(ConstraintDraft {
+            kind: NewConstraintKind::ForeignKey,
+            columns: vec!["code".to_string()],
+            references: "app.codes".to_string(),
+            ..ConstraintDraft::default()
+        });
+
+        assert_eq!(
+            sql(&edits, &structure),
+            [
+                "ALTER TABLE app.orders DROP CONSTRAINT orders_pk",
+                "ALTER TABLE app.orders ADD COLUMN code text",
+                "ALTER TABLE app.orders RENAME COLUMN qty TO amount",
+                "ALTER TABLE app.orders DROP COLUMN legacy",
+                "ALTER TABLE app.orders ADD CONSTRAINT orders_pk2 PRIMARY KEY (id, amount)",
+                "ALTER TABLE app.orders ADD FOREIGN KEY (code) REFERENCES app.codes",
+            ]
+        );
+        assert_eq!(
+            edits.pending_count(),
+            6,
+            "a drop, an add, a change, a drop and two keys"
+        );
+
+        // The generator's refusals arrive as they stand: SQLite has no clause
+        // for it, and the MySQL family wants the other side's columns named.
+        assert_eq!(
+            edits.plan(&structure, &Dialect::SQLITE),
+            Err(PlanError::Ddl(DdlError::Unsupported {
+                dialect: Dialect::SQLITE,
+                what: Unsupported::ConstraintDrop,
+                column: None,
+            }))
+        );
+        let mut keys_only = StructEdits::new();
+        keys_only.add_constraint(ConstraintDraft {
+            kind: NewConstraintKind::Unique,
+            columns: vec!["note".to_string()],
+            ..ConstraintDraft::default()
+        });
+        assert_eq!(
+            keys_only.plan(&structure, &Dialect::SQLITE),
+            Err(PlanError::Ddl(DdlError::Unsupported {
+                dialect: Dialect::SQLITE,
+                what: Unsupported::ConstraintAdd,
+                column: None,
+            }))
+        );
+        assert_eq!(
+            keys_only.plan(&structure, &Dialect::MYSQL),
+            Ok(vec!["ALTER TABLE app.orders ADD UNIQUE (note)".to_string()])
         );
     }
 
