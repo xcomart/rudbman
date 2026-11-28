@@ -2,6 +2,7 @@ package comart.rudbman.bridge.meta;
 
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
+import com.google.gson.JsonNull;
 import com.google.gson.JsonObject;
 import comart.rudbman.bridge.BridgeException;
 import comart.rudbman.bridge.Json;
@@ -99,7 +100,7 @@ public final class Describe {
                 case "primary_keys":   items = primaryKeys(dbm, req); break;
                 case "imported_keys":  items = importedKeys(dbm, req); break;
                 case "exported_keys":  items = exportedKeys(dbm, req); break;
-                case "indexes":        items = indexes(dbm, req); break;
+                case "indexes":        items = indexes(session.connection(), dbm, req); break;
                 case "type_info":      items = typeInfo(dbm); break;
                 case "procedures":     items = Routines.procedures(dbm, req); break;
                 case "functions":      items = Routines.functions(dbm, req); break;
@@ -313,7 +314,15 @@ public final class Describe {
         return arr;
     }
 
-    private static JsonArray indexes(DatabaseMetaData dbm, JsonObject req) throws SQLException {
+    /**
+     * {@code getIndexInfo}'s rows, and — where the vendor can say — the
+     * constraint each index enforces as {@code constraint}: its name, or JSON
+     * {@code null} for an index that enforces none. Absent where the vendor
+     * cannot say, which is everywhere an index's name is its constraint's; see
+     * {@link Vendor#indexConstraints}.
+     */
+    private static JsonArray indexes(Connection conn, DatabaseMetaData dbm, JsonObject req)
+            throws SQLException {
         boolean uniqueOnly = Json.bool(req, "unique_only", false);
         // Approximate results skip a statistics refresh, which on a large Oracle
         // or SQL Server schema is the difference between instant and a minute.
@@ -338,6 +347,22 @@ public final class Describe {
                 v.putI64(o, "pages", "PAGES");
                 v.putStr(o, "filter", "FILTER_CONDITION");
                 arr.add(o);
+            }
+        }
+        Map<String, String> constraints = Dialect.of(dbm).vendor().indexConstraints(conn,
+                Json.str(req, "catalog"), Json.str(req, "schema"), requireTable(req));
+        if (constraints != null) {
+            for (JsonElement e : arr) {
+                JsonObject o = e.getAsJsonObject();
+                String name = Json.str(o, "name");
+                String constraint = name == null
+                        ? null
+                        : constraints.get(Vendor.indexKey(Json.str(o, "schema"), name));
+                if (constraint == null) {
+                    o.add("constraint", JsonNull.INSTANCE);
+                } else {
+                    o.addProperty("constraint", constraint);
+                }
             }
         }
         return arr;

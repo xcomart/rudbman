@@ -7,7 +7,11 @@ import java.sql.ResultSet;
 import java.math.BigDecimal;
 import java.util.Set;
 import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 /** H2, product name {@code "H2"}. */
 final class H2Vendor extends Vendor {
@@ -36,6 +40,47 @@ final class H2Vendor extends Vendor {
         Triggers.filter(sql, args, "TRIGGER_SCHEMA", schema);
         Triggers.filter(sql, args, "TRIGGER_NAME", name);
         sql.append(" ORDER BY 2, 3");
+    }
+
+    /**
+     * H2 calls a constraint's index {@code <constraint>_INDEX_<n>}, so the
+     * dictionary says which constraint each index enforces. A unique index
+     * made by {@code CREATE UNIQUE INDEX} enforces none and is not listed.
+     */
+    @Override
+    Map<String, String> indexConstraints(Connection conn, String catalog, String schema,
+                                         String table) {
+        StringBuilder sql = new StringBuilder(
+                "SELECT TABLE_SCHEMA, INDEX_NAME, CONSTRAINT_NAME"
+                        + " FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS"
+                        + " WHERE CONSTRAINT_TYPE IN ('UNIQUE', 'PRIMARY KEY')"
+                        + " AND TABLE_NAME = ?");
+        List<String> args = new ArrayList<>(List.of(table));
+        if (schema != null) {
+            sql.append(" AND TABLE_SCHEMA = ?");
+            args.add(schema);
+        }
+        if (catalog != null) {
+            sql.append(" AND TABLE_CATALOG = ?");
+            args.add(catalog);
+        }
+        return Attempt.on(conn, "H2 index constraints", c -> {
+            try (PreparedStatement ps = c.prepareStatement(sql.toString())) {
+                for (int i = 0; i < args.size(); i++) {
+                    ps.setString(i + 1, args.get(i));
+                }
+                Map<String, String> out = new HashMap<>();
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        String index = rs.getString(2);
+                        if (index != null) {
+                            out.put(indexKey(rs.getString(1), index), rs.getString(3));
+                        }
+                    }
+                }
+                return out;
+            }
+        }, null);
     }
 
     @Override

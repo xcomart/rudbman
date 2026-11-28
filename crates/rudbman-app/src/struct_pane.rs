@@ -2671,7 +2671,7 @@ fn columns_of(items: &[Item]) -> Vec<LoadedColumn> {
 /// the unique indexes — so that a reload does not reshuffle the table and the
 /// indices the staging buffer holds go on meaning what they meant.
 ///
-/// Three rules worth stating:
+/// Four rules worth stating:
 ///
 /// * **An unnamed primary key is kept.** A driver that reports no `PK_NAME`
 ///   still leaves a droppable key on MySQL, whose `DROP PRIMARY KEY` names no
@@ -2685,6 +2685,12 @@ fn columns_of(items: &[Item]) -> Vec<LoadedColumn> {
 ///   offer a `DROP CONSTRAINT` against a name the server does not know as a
 ///   constraint. Matched by name and, for the drivers that name the index and
 ///   the key differently, by covering exactly the key's columns.
+/// * **A unique index goes by the constraint it enforces, where the bridge can
+///   say.** H2 names a unique constraint's index `<constraint>_INDEX_<n>`, so
+///   its rows carry `constraint`: the name a drop has to send, or `null` for a
+///   unique index made by `CREATE UNIQUE INDEX`, which enforces no constraint,
+///   cannot be dropped as one, and is not offered. A row without the field
+///   comes from a product whose index carries its constraint's name.
 fn constraints_of(primary: &[Item], imported: &[Item], indexes: &[Item]) -> Vec<LoadedConstraint> {
     let mut constraints = Vec::new();
 
@@ -2723,8 +2729,14 @@ fn constraints_of(primary: &[Item], imported: &[Item], indexes: &[Item]) -> Vec<
 
     let mut unique: BTreeMap<&str, Vec<(i64, String)>> = BTreeMap::new();
     for row in indexes {
-        let (Some(name), Some(column)) = (text(row, "name"), text(row, "column")) else {
+        let (Some(index), Some(column)) = (text(row, "name"), text(row, "column")) else {
             continue;
+        };
+        let name = match row.get("constraint") {
+            None => index,
+            Some(serde_json::Value::String(constraint)) => constraint.as_str(),
+            // A unique index that enforces no constraint.
+            Some(_) => continue,
         };
         if flag(row, "non_unique").unwrap_or(true) || name == key_name {
             continue;
@@ -2843,8 +2855,9 @@ mod tests {
         assert_eq!(structure.columns[3].type_sql, "NUMERIC(12,2)");
         assert!(!structure.columns[2].not_null);
 
-        // One primary key, one foreign key, one unique index — and the index
-        // behind the primary key is *not* a fourth.
+        // One primary key and one foreign key. The index behind the primary
+        // key is *not* a third, and neither is `UX_PERSON_EMAIL`: it was made
+        // by `CREATE UNIQUE INDEX`, enforces no constraint, and H2 says so.
         let kinds: Vec<ConstraintKind> = structure
             .constraints
             .iter()
@@ -2852,19 +2865,13 @@ mod tests {
             .collect();
         assert_eq!(
             kinds,
-            [
-                ConstraintKind::PrimaryKey,
-                ConstraintKind::ForeignKey,
-                ConstraintKind::Unique
-            ],
+            [ConstraintKind::PrimaryKey, ConstraintKind::ForeignKey],
             "{:?}",
             structure.constraints
         );
         assert_eq!(structure.constraints[0].columns, ["ID"]);
         assert_eq!(structure.constraints[1].name, "FK_PERSON_TEAM");
         assert_eq!(structure.constraints[1].columns, ["TEAM_ID"]);
-        assert_eq!(structure.constraints[2].name, "UX_PERSON_EMAIL");
-        assert_eq!(structure.constraints[2].columns, ["EMAIL"]);
     }
 
     /// The primary key's own index is the same constraint under two names, and
@@ -2897,6 +2904,110 @@ mod tests {
         assert_eq!(constraints[0].columns, ["ID", "LINE"], "in KEY_SEQ order");
         assert_eq!(constraints[1].name, "UX_CODE");
         assert_eq!(constraints[1].kind, ConstraintKind::Unique);
+    }
+
+    /// Where the bridge says which constraint an index enforces, the unique
+    /// constraint goes by that name, and a unique index that enforces none is
+    /// not offered: `DROP CONSTRAINT` could not drop it.
+    #[test]
+    fn a_unique_index_goes_by_the_constraint_it_enforces() {
+        let primary = list(&[r#"{"column":"ID","seq":1,"name":"PK_ORDERS"}"#]);
+        let indexes = list(&[
+            r#"{"name":"PRIMARY_KEY_4","column":"ID","ordinal":1,"non_unique":false,"constraint":"PK_ORDERS"}"#,
+            r#"{"name":"UQ_CODE_INDEX_2","column":"CODE","ordinal":1,"non_unique":false,"constraint":"UQ_CODE"}"#,
+            r#"{"name":"UQ_CODE_INDEX_2","column":"REGION","ordinal":2,"non_unique":false,"constraint":"UQ_CODE"}"#,
+            r#"{"name":"UX_EMAIL","column":"EMAIL","ordinal":1,"non_unique":false,"constraint":null}"#,
+            r#"{"name":"IX_NOTE","column":"NOTE","ordinal":1,"non_unique":true,"constraint":null}"#,
+        ]);
+
+        let constraints = constraints_of(&primary, &[], &indexes);
+        assert_eq!(
+            constraints,
+            [
+                LoadedConstraint {
+                    kind: ConstraintKind::PrimaryKey,
+                    name: "PK_ORDERS".to_string(),
+                    columns: vec!["ID".to_string()],
+                },
+                LoadedConstraint {
+                    kind: ConstraintKind::Unique,
+                    name: "UQ_CODE".to_string(),
+                    columns: vec!["CODE".to_string(), "REGION".to_string()],
+                },
+            ]
+        );
+    }
+
+    /// On H2, a unique constraint is read under its own name and its drop goes
+    /// through, and a unique index that enforces no constraint is not offered.
+    #[gpui::test]
+    fn an_h2_unique_constraint_is_dropped_by_its_own_name(cx: &mut TestAppContext) {
+        let connected = crate::explorer::tests::h2_fixture("struct-h2-unique");
+        connected
+            .session()
+            .execute(&StatementSpec::new(
+                "alter table APP.TEAM add constraint UQ_TEAM_NAME unique (NAME)",
+            ))
+            .expect("the constraint is added");
+
+        let person = pane(&connected, target("PERSON"), cx);
+        person
+            .update(cx, |pane, _window, _cx| {
+                let names: Vec<String> = pane
+                    .structure()
+                    .expect("the structure arrived")
+                    .constraints
+                    .iter()
+                    .map(|constraint| constraint.name.clone())
+                    .collect();
+                assert!(
+                    !names.iter().any(|name| name == "UX_PERSON_EMAIL"),
+                    "a CREATE UNIQUE INDEX is not a constraint: {names:?}"
+                );
+            })
+            .expect("the window is open");
+
+        let window = pane(&connected, target("TEAM"), cx);
+        window
+            .update(cx, |pane, _window, cx| {
+                let structure = pane.structure().expect("the structure arrived");
+                let index = structure
+                    .constraints
+                    .iter()
+                    .position(|constraint| {
+                        constraint.kind == ConstraintKind::Unique
+                            && constraint.name == "UQ_TEAM_NAME"
+                            && constraint.columns == ["NAME"]
+                    })
+                    .unwrap_or_else(|| panic!("{:?}", structure.constraints));
+                pane.toggle_constraint_drop(index, cx);
+                assert_eq!(
+                    pane.plan(),
+                    Some(Ok(vec![
+                        "ALTER TABLE APP.TEAM DROP CONSTRAINT UQ_TEAM_NAME".to_string()
+                    ]))
+                );
+                pane.apply(cx);
+                pane.confirm_apply(cx);
+            })
+            .expect("the window is open");
+        cx.run_until_parked();
+
+        window
+            .update(cx, |pane, _window, _cx| {
+                assert!(pane.apply_error.is_none(), "the drop was refused");
+                let structure = pane.structure().expect("the reload arrived");
+                assert!(
+                    structure
+                        .constraints
+                        .iter()
+                        .all(|constraint| constraint.kind != ConstraintKind::Unique),
+                    "{:?}",
+                    structure.constraints
+                );
+            })
+            .expect("the window is open");
+        connected.close().expect("close");
     }
 
     /// A primary key a driver would not name is still a primary key: MySQL's

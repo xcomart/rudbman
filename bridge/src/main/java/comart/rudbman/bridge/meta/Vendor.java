@@ -463,6 +463,31 @@ public abstract class Vendor {
     }
 
     /**
+     * Which constraint each of a table's indexes enforces, for a product whose
+     * {@code getIndexInfo} names a constraint's index by something other than
+     * the constraint.
+     *
+     * <p>A unique or primary-key constraint is dropped by its own name, and on
+     * most products its index carries that name, so the index's name is the
+     * name to drop. Where it is not, the structure pane would offer a drop it
+     * cannot send, and this is how it learns the real one. A unique index that
+     * enforces no constraint is left out of the answer: it is an index, and
+     * {@code DROP CONSTRAINT} cannot drop it.
+     *
+     * @return constraint names keyed by {@link #indexKey}, or {@code null} when
+     *         an index's name is its constraint's; {@code null} by default
+     */
+    Map<String, String> indexConstraints(Connection conn, String catalog, String schema,
+                                         String table) {
+        return null;
+    }
+
+    /** @return the key {@link #indexConstraints} files {@code index} under */
+    static String indexKey(String schema, String index) {
+        return (schema == null ? "" : schema) + '\0' + index;
+    }
+
+    /**
      * @return statements, terminated, that set what the product keeps beside
      *         the DDL and comments; none by default
      */
