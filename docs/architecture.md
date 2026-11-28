@@ -1556,9 +1556,27 @@ clause, no bind parameters anywhere, and no undo on two of the six.
   for a named reference. An unnamed reference there gets an index named after
   its column, which nothing marks, and the server's refusal to drop it is the
   answer the user gets.
+- **A column is moved only where a statement does it**, and by as few
+  statements as there are. The batch hands the generator the order its other
+  statements leave and the order wanted; the columns of the longest run
+  already in order stay, and each of the rest is moved, in wanted order, to
+  just after the column it is wanted after — every move rewrites the table,
+  so the count matters. The MySQL family's statement is `MODIFY COLUMN
+  <definition> FIRST | AFTER p`, which **restates the whole column**, and a
+  restatement built from the four fields the pane models would drop an
+  `AUTO_INCREMENT`, a comment, a character set or a generation expression
+  from a column the user only asked to move. So the pane reads each column's
+  clause out of the server's own `SHOW CREATE TABLE` at load and a column the
+  batch does not otherwise change is restated from that; where the clauses
+  could not be read, it offers no move. Firebird's statement is
+  `ALTER COLUMN c POSITION n` and names only the place. Every other product
+  would have to rebuild the table, and a move there is refused by name. A
+  table being created is ordered on every product, since its order is just
+  the `CREATE TABLE`'s, and the staging keeps the order as a list of row
+  slots, so a moved column keeps its selection and its staged edits.
 - **Order within a batch**: constraint drops, then index drops, then column
-  adds, then column changes, then column drops, then index creates, then
-  constraint adds, then the table rename. Constraints are dropped first
+  adds, then column changes, then column drops, then column moves, then index
+  creates, then constraint adds, then the table rename. Constraints are dropped first
   because one naming a column blocks that column's drop, and an index after
   them because the MySQL family will not drop the index a reference still
   uses; SQL Server will not drop a column an index covers, which is why both

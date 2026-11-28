@@ -1028,6 +1028,10 @@ table's columns, constraints and indexes in a pane that writes `ALTER TABLE`,
   NULL**. A type or a default is your own SQL, passed through as typed.
 - **Add column** adds one; **Drop** marks an existing one to be dropped
   (**Keep** takes the mark off), and **Remove** takes back an added one.
+- **Move up** and **Move down**, under the selected column's fields, move it
+  one place. An existing table's columns can be moved on MySQL, MariaDB, TiDB
+  and Firebird; a new table's on every product. The batch moves as few
+  columns as it can.
 - **Constraints** lists the primary key, unique constraints and foreign keys,
   each of which can be dropped. A unique index made by `CREATE UNIQUE INDEX`
   is an index rather than a constraint, and is listed under **Indexes** —
@@ -1071,7 +1075,8 @@ data and detail tabs close, except one still holding unapplied changes.
 in create mode, titled "New table in *schema*":
 
 1. Give the **Table name**.
-2. **Add column** for each column, filling in the form.
+2. **Add column** for each column, filling in the form; **Move up** and
+   **Move down** put them in the order the table should have.
 3. Under **Add a constraint**, pick **PRIMARY KEY**, **UNIQUE** or **FOREIGN
    KEY**, tick the columns in the order you want them, optionally name it,
    and for a foreign key give the **Referenced table** (and its columns, or
@@ -1097,14 +1102,19 @@ rather than sent and rejected:
 - **SQL Server** keeps a default as a separately named constraint the catalog
   does not report, so an existing column's default cannot be changed here.
 - **MySQL and MariaDB** need a new foreign key's referenced columns spelled
-  out. The index they make for a foreign key goes by the key's name and is
+  out. They move a column by restating its whole definition; rudbman restates
+  the one the server itself reports, so an `AUTO_INCREMENT`, a comment or a
+  character set survives the move. If that definition cannot be read, the
+  pane offers no move. The index they make for a foreign key goes by the key's name and is
   not listed; for a key made without a name they name it after its column,
   so it is listed, and dropping it is refused while the key stands.
 - **Db2** puts a table into *reorg pending* after a changed type or
   nullability or a dropped column; rudbman ends such a batch with
   `CALL SYSPROC.ADMIN_CMD('REORG TABLE …')` so the table takes writes again.
 
-Not supported anywhere: reordering columns, and check constraints.
+An existing table's columns can be moved only on MySQL, MariaDB, TiDB and
+Firebird; anywhere else the table would have to be rebuilt. Not supported
+anywhere: check constraints.
 
 ## ERD diagrams
 
@@ -1666,8 +1676,9 @@ RUST_LOG=info rudbman
 
 - A backup is replayed with the product's own client, not in a query tab.
 - A query result can be updated and deleted from, never inserted into.
-- The structure editor cannot reorder columns or touch check constraints, and
-  makes an index only over plain columns, in ascending order.
+- The structure editor moves an existing table's columns only on MySQL,
+  MariaDB, TiDB and Firebird, cannot touch check constraints, and makes an
+  index only over plain columns, in ascending order.
 - Db2 has no explain plan.
 - A `;` inside a quoted identifier (`"a;b"`) splits a statement in the editor
   even though the database would not.
