@@ -380,6 +380,7 @@ type are the hook's; `ProfileScript.API_1` lists them.
 | | `void triggerRow(String[] r)` — rewrites a row of the query, in place |
 | | `List<String[]> tableComments(Connection conn, Map<String, String> req)` — rows of owner, table and comment |
 | | `List<String[]> columnComments(Connection conn, Map<String, String> req)` — rows of owner, table, column and comment |
+| | `Map<String, String> indexConstraints(Connection conn, Ident id, String catalog, String schema, String table)` — the constraint each index enforces, keyed by `Vendor.indexKey(schema, index)`; an index left out enforces none. `null`, which is what a profile without the hook answers whatever its base, takes each unique index's name as its constraint's |
 | Backup plan | `Set<String> extensionMembers(Connection conn, String schema)`, and `materializedViews`, `tablesNotWritten` and `indexViews` the same |
 | | `List<String> packages(Connection conn, String schema)` |
 | | `List<String[]> backupPreamble(Connection conn, Ident id, String catalog, String schema)` — each object's create and drop |

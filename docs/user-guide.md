@@ -1028,7 +1028,9 @@ table's columns and constraints in a pane that writes `ALTER TABLE` for you.
 - **Add column** adds one; **Drop** marks an existing one to be dropped
   (**Keep** takes the mark off), and **Remove** takes back an added one.
 - **Constraints** lists the primary key, unique constraints and foreign keys,
-  each of which can be dropped. Under the list, **Add a constraint** gives the
+  each of which can be dropped. A unique index made by `CREATE UNIQUE INDEX`
+  is an index rather than a constraint, and is listed only on MySQL, MariaDB,
+  TiDB and CockroachDB, which drop a unique constraint as its index anyway. Under the list, **Add a constraint** gives the
   table a new **PRIMARY KEY**, **UNIQUE** or **FOREIGN KEY**: tick its columns
   in the order you want them — a column you rename in the same batch is
   offered by its new name — optionally name it, and for a foreign key give the
@@ -1648,9 +1650,7 @@ RUST_LOG=info rudbman
 - A backup is replayed with the product's own client, not in a query tab.
 - A query result can be updated and deleted from, never inserted into.
 - The structure editor cannot add or drop an index, reorder columns, or touch
-  check constraints. On PostgreSQL, Oracle, SQL Server, Db2 and Firebird, a
-  unique index made by `CREATE UNIQUE INDEX` is listed as a unique constraint,
-  and dropping it fails.
+  check constraints.
 - Db2 has no explain plan.
 - A `;` inside a quoted identifier (`"a;b"`) splits a statement in the editor
   even though the database would not.
