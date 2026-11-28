@@ -1028,7 +1028,13 @@ table's columns and constraints in a pane that writes `ALTER TABLE` for you.
 - **Add column** adds one; **Drop** marks an existing one to be dropped
   (**Keep** takes the mark off), and **Remove** takes back an added one.
 - **Constraints** lists the primary key, unique constraints and foreign keys,
-  each of which can be dropped.
+  each of which can be dropped. Under the list, **Add a constraint** gives the
+  table a new **PRIMARY KEY**, **UNIQUE** or **FOREIGN KEY**: tick its columns
+  in the order you want them — a column you rename in the same batch is
+  offered by its new name — optionally name it, and for a foreign key give the
+  **Referenced table** (and its columns, or leave them empty for its primary
+  key). **Add constraint** stages it; it is added after every column change,
+  so a key can cover a column the same batch adds or makes NOT NULL.
 - **Rename table** gives the table a new name in the same schema.
 - **Statements** shows the batch your changes would send, recomputed as you
   type, or — in red — why a change cannot be written for this product.
@@ -1038,6 +1044,12 @@ change cannot be rolled back: several products commit at every DDL statement
 whatever the client asks, so rudbman runs the batch with auto-commit on, stops
 at the first statement that fails, and says how many before it were committed.
 Either way, the pane then reads the table again.
+
+**Drop table…** in the pane's header opens the same confirmation as the
+explorer's **Drop table…**: it shows the `DROP TABLE` statement and runs it
+only once you type the table's name back. Discard any staged changes first.
+Once the table is dropped — from the pane or the explorer — its open structure,
+data and detail tabs close, except one still holding unapplied changes.
 
 ### Creating a table
 
@@ -1052,9 +1064,7 @@ in create mode, titled "New table in *schema*":
    leave them empty for its primary key). **Add constraint** stages it.
 4. **Create table**.
 
-Creating a table is the one place a constraint is born: once the table exists,
-the pane can drop constraints but not add them. A create that fails keeps what
-you typed. One that succeeds turns the pane into the structure editor of the
+A create that fails keeps what you typed. One that succeeds turns the pane into the structure editor of the
 new table and refreshes the schema in the explorer.
 
 ### What each database cannot do
@@ -1064,7 +1074,8 @@ rather than sent and rejected:
 
 - **SQLite** can add, drop and rename columns and rename the table — nothing
   else. A changed type, nullability or default would need the table rebuilt,
-  and constraints cannot be dropped.
+  and an existing table's constraints can be neither dropped nor added (a new
+  table still takes them).
 - **SQL Server** keeps a default as a separately named constraint the catalog
   does not report, so an existing column's default cannot be changed here.
 - **MySQL and MariaDB** need a new foreign key's referenced columns spelled
@@ -1636,8 +1647,8 @@ RUST_LOG=info rudbman
 
 - A backup is replayed with the product's own client, not in a query tab.
 - A query result can be updated and deleted from, never inserted into.
-- The structure editor cannot add a constraint or an index to an existing
-  table, drop a table, reorder columns, or touch check constraints.
+- The structure editor cannot add or drop an index, reorder columns, or touch
+  check constraints.
 - Db2 has no explain plan.
 - A `;` inside a quoted identifier (`"a;b"`) splits a statement in the editor
   even though the database would not.

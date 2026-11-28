@@ -1521,11 +1521,23 @@ clause, no bind parameters anywhere, and no undo on two of the six.
   have at all before 8.0.19. Neither spelling covers both, so the difference is
   a row in the per-dialect table — MariaDB's is MySQL's with one word replaced —
   and no emitter asks which of the two it is writing for.
+- **Adding a constraint to a table that exists is the `CREATE` clause after
+  `ALTER TABLE t ADD`.** The same `TableConstraint` and the same clause writer
+  serve both paths (see "Creating a table" below), so a key, a unique
+  constraint or a reference added later is spelled exactly as one written into
+  the table's `CREATE`, including the MySQL family's refusal of a reference
+  with no column list. SQLite, whose `ALTER TABLE` has no constraint clause in
+  either direction, refuses the add by name as it refuses the drop.
 - **Order within a batch**: constraint drops, then column adds, then column
-  changes, then column drops, then the table rename. Constraints go first
-  because one naming a column blocks that column's drop; the renames go last —
-  both a column's and the table's — so that every statement before them names
-  its target the way the catalog still holds it, which is the same rule twice.
+  changes, then column drops, then constraint adds, then the table rename.
+  Constraints are dropped first because one naming a column blocks that
+  column's drop, and added once every column is in its final shape — a primary
+  key wants its columns `NOT NULL` already, and a key over a renamed column
+  names it by its new name. On Db2 the adds come after the `REORG` too, since a
+  table in reorg pending refuses the index a key is built on. The renames go
+  last — a column's inside its change, the table's at the very end — so that
+  every statement before them names its target the way the catalog still holds
+  it, which is the same rule twice.
 - **No transaction is pretended.** MySQL and Oracle commit implicitly at every
   DDL statement, so a batch cannot be rolled back there, and wrapping one in
   `setAutoCommit(false)` would produce a rollback that silently does nothing on
@@ -1575,11 +1587,10 @@ and the pane opens with nothing staged but its name field focused.
   `ColumnDef` with `plan_alter` is the whole of what they have in common: an
   `ALTER` is a batch of amendments to something that exists and has to be
   ordered against itself, and a `CREATE` is one sentence.
-- **This is where constraints are born, and the only place.** `plan_alter`
-  drops constraints and never adds one, so without table-level clauses here a
-  table made by rudbman could never be given a key or a reference at all. The
-  create path therefore carries `PRIMARY KEY`, `UNIQUE` and `FOREIGN KEY`
-  clauses. They are also the easy half of the problem: unlike `ALTER`, whose
+- **The table-level constraint clauses are written here first.** The create
+  path carries `PRIMARY KEY`, `UNIQUE` and `FOREIGN KEY` clauses, and
+  `plan_alter` reuses the same clause after `ALTER TABLE t ADD` for a table
+  that exists. They are also the easy half of the problem: unlike `ALTER`, whose
   every clause is spelled differently per product, a table-level constraint in
   a `CREATE TABLE` is standard everywhere rudbman speaks — **with one exception,
   and it was found by running it rather than by reading**. A `FOREIGN KEY` that
