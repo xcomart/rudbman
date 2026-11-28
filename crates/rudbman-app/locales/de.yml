@@ -284,6 +284,12 @@ connect:
   tunnel_passphrase: Passphrase des Schlüssels
   tunnel_remote: Datenbank
   tunnel_hint: Die Datenbank wird so benannt, wie der Bastion-Host sie sieht. rudbman bindet einen freien lokalen Port und verbindet den Treiber damit.
+  jumps: "Jump-Hosts"
+  jumps_hint: "Hosts, die vor dem Bastion-Host der Reihe nach durchlaufen werden. rudbman meldet sich nacheinander an jedem an, und der letzte öffnet die Verbindung zum Bastion-Host. Leer lassen, um den Bastion-Host direkt zu erreichen."
+  jump_host: "Jump-Host %{number}"
+  jump_password: "Passwort"
+  jump_remove: "Entfernen"
+  jump_add: "Jump-Host hinzufügen"
 
   hide_hint: "Namen, die der Explorer-Baum auslässt. Ein regulärer Ausdruck pro Zeile, verglichen mit dem ganzen Namen, ohne Groß-/Kleinschreibung. Eine Katalog- oder Schemaebene, in der nur ein Eintrag bleibt, wird übersprungen."
   hide_catalogs: "Kataloge"

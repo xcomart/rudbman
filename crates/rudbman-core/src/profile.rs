@@ -895,6 +895,7 @@ mod tests {
             remote_host: "db.internal".to_string(),
             remote_port: 5432,
             local_port: 0,
+            jumps: Vec::new(),
         }
     }
 

@@ -423,6 +423,13 @@ connect:
   tunnel_passphrase: Key passphrase
   tunnel_remote: Database
   tunnel_hint: The database is named as the bastion sees it. rudbman binds a free local port and connects the driver to that.
+  # Jump hosts before the bastion, the way OpenSSH's ProxyJump reaches it.
+  jumps: "Jump hosts"
+  jumps_hint: "Hosts reached before the bastion, in order. rudbman logs in to each in turn, and the last one opens the connection to the bastion. Leave this empty to connect to the bastion directly."
+  jump_host: "Jump host %{number}"
+  jump_password: "Password"
+  jump_remove: "Remove"
+  jump_add: "Add jump host"
 
   hide_hint: "Names the explorer tree leaves out. One regular expression a line, matched against the whole name, ignoring case. A catalog or schema level left with one member is skipped."
   hide_catalogs: "Catalogs"

@@ -284,6 +284,12 @@ connect:
   tunnel_passphrase: Phrase secrète de la clé
   tunnel_remote: Base de données
   tunnel_hint: La base de données est nommée telle que l’hôte de rebond la voit. rudbman ouvre un port local libre et y branche le pilote.
+  jumps: "Hôtes intermédiaires"
+  jumps_hint: "Hôtes traversés dans l’ordre avant l’hôte de rebond. rudbman se connecte à chacun tour à tour, et le dernier ouvre la connexion vers l’hôte de rebond. Laissez vide pour joindre l’hôte de rebond directement."
+  jump_host: "Hôte intermédiaire %{number}"
+  jump_password: "Mot de passe"
+  jump_remove: "Retirer"
+  jump_add: "Ajouter un hôte intermédiaire"
 
   hide_hint: "Noms que l’arborescence de l’explorateur laisse de côté. Une expression régulière par ligne, comparée au nom entier, sans tenir compte de la casse. Un niveau de catalogue ou de schéma qui ne garde qu’un élément est sauté."
   hide_catalogs: "Catalogues"

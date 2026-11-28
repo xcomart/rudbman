@@ -671,33 +671,24 @@ fn a_failed_tab_shows_its_reason_and_reconnects_in_place(cx: &mut gpui::TestAppC
     cx.run_until_parked();
 }
 
-/// A bastion's unknown host key is offered for trusting from the card, on
-/// the port the profile tunnels through; any other failure offers none.
+/// An unknown host key — the bastion's, or a jump host's before it — is
+/// offered for trusting from the card, on the port that host listens on; any
+/// other failure offers none.
 #[test]
 fn an_unknown_host_key_is_offered_for_trusting_from_the_card() {
-    let mut profile = unopenable_profile("bastion");
-    profile.tunnel = Some(rudbkit_core::TunnelConfig {
-        host: "bastion.example".to_string(),
-        port: 2222,
-        username: "ops".to_string(),
-        auth: rudbkit_core::TunnelAuth::Agent,
-        remote_host: "db.internal".to_string(),
-        remote_port: 5432,
-        local_port: 0,
-    });
-    let failure = Failure::of(
-        &ConnectError::HostKeyUnknown {
-            host: "bastion.example".into(),
+    for (host, port) in [("bastion.example", 2222), ("jump.example", 22)] {
+        let failure = Failure::of(&ConnectError::HostKeyUnknown {
+            host: host.into(),
+            port,
             fingerprint: "SHA256:abc".into(),
             algorithm: "ssh-ed25519".into(),
-        },
-        &profile,
-    );
-    let offer = failure.host_key.expect("the key is offered");
-    assert_eq!(offer.host, "bastion.example");
-    assert_eq!(offer.port, 2222);
-    assert_eq!(failure.hint, Some(ts!("connect.hint_host_key")));
+        });
+        let offer = failure.host_key.expect("the key is offered");
+        assert_eq!(offer.host, host);
+        assert_eq!(offer.port, port);
+        assert_eq!(failure.hint, Some(ts!("connect.hint_host_key")));
+    }
 
-    let failure = Failure::of(&ConnectError::Tunnel("refused".into()), &profile);
+    let failure = Failure::of(&ConnectError::Tunnel("refused".into()));
     assert!(failure.host_key.is_none());
 }

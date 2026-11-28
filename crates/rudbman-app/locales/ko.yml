@@ -284,6 +284,12 @@ connect:
   tunnel_passphrase: 키 암호 구절
   tunnel_remote: 데이터베이스
   tunnel_hint: 데이터베이스 주소는 배스천에서 보이는 이름으로 적습니다. rudbman이 비어 있는 로컬 포트를 잡아 드라이버를 그 포트에 연결합니다.
+  jumps: "경유 호스트"
+  jumps_hint: "배스천보다 먼저 거치는 호스트를 순서대로 적습니다. rudbman이 각 호스트에 차례로 로그인하고, 마지막 호스트가 배스천으로의 연결을 엽니다. 비워 두면 배스천에 바로 연결합니다."
+  jump_host: "경유 호스트 %{number}"
+  jump_password: "비밀번호"
+  jump_remove: "제거"
+  jump_add: "경유 호스트 추가"
 
   hide_hint: "탐색기 트리에서 뺄 이름입니다. 한 줄에 정규식 하나를 쓰며, 이름 전체와 비교하고 대소문자는 무시합니다. 숨긴 뒤 하나만 남은 카탈로그·스키마 단계는 건너뜁니다."
   hide_catalogs: "카탈로그"

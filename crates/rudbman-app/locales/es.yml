@@ -284,6 +284,12 @@ connect:
   tunnel_passphrase: Frase de contraseña de la clave
   tunnel_remote: Base de datos
   tunnel_hint: La base de datos se nombra tal como la ve el bastión. rudbman abre un puerto local libre y conecta el controlador a ese puerto.
+  jumps: "Hosts de salto"
+  jumps_hint: "Hosts que se atraviesan, en orden, antes del bastión. rudbman inicia sesión en cada uno por turno, y el último abre la conexión con el bastión. Déjalo vacío para conectar directamente con el bastión."
+  jump_host: "Host de salto %{number}"
+  jump_password: "Contraseña"
+  jump_remove: "Quitar"
+  jump_add: "Añadir host de salto"
 
   hide_hint: "Nombres que el árbol del explorador omite. Una expresión regular por línea, comparada con el nombre completo, sin distinguir mayúsculas. Un nivel de catálogo o esquema que queda con un solo elemento se omite."
   hide_catalogs: "Catálogos"

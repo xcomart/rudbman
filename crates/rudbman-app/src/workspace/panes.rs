@@ -553,8 +553,7 @@ impl Workspace {
             }
             Err(error) => {
                 log::warn!("connecting {} failed: {error}", connection.profile.name);
-                connection.state =
-                    ConnectionState::Failed(Failure::of(&error, &connection.profile));
+                connection.state = ConnectionState::Failed(Failure::of(&error));
             }
         }
         let id = connection.id;
