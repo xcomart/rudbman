@@ -48,11 +48,19 @@
 //! created can be ordered on every product — the order is the `CREATE
 //! TABLE`'s — and one that exists only where the generator has a statement for
 //! a move: the MySQL family, which restates the column, and Firebird, which
-//! names a position. The MySQL family's restatement is the server's own
-//! clause, read out of `SHOW CREATE TABLE` at load ([`load_structure`]), so a
-//! move keeps an `AUTO_INCREMENT` or a comment the four fields here do not
-//! hold; where those clauses could not be read, nothing is moved. Everywhere
-//! else the buttons give way to a line naming the product.
+//! names a position. Everywhere else the buttons give way to a line naming
+//! the product.
+//!
+//! # The MySQL family is read from its own `CREATE TABLE`
+//!
+//! The MySQL family moves, retypes and renames a column by restating all of
+//! it, so on those products [`load_structure`] reads every column out of
+//! `SHOW CREATE TABLE` as well: the type as the server spells it (an
+//! `enum('a','b')` JDBC would fold into `ENUM`, a character set), the default
+//! quoted as it has to go back, and the rest — `AUTO_INCREMENT`, a comment —
+//! carried untouched through every restatement. Where a column's clause could
+//! not be read, nothing that would restate it is sent: a move is not offered,
+//! and a retype or rename is refused by name.
 //!
 //! # The second mode: a table being created
 //!
@@ -100,7 +108,7 @@ use rudbman_core::ConnectionProfile;
 use rudbman_jdbc::{DdlSource, DescribeRequest, Error as JdbcError, Session, StatementSpec};
 use rudbman_sql::{
     ColumnDef, ColumnOrder, ConstraintDrop, ConstraintKind, Dialect, MovedColumn, TableAlter,
-    TableConstraint, column_definitions, plan_alter,
+    TableConstraint, column_clause, column_definitions, plan_alter,
 };
 use rugpui::{
     Button, ButtonVariant, Checkbox, DraggedThumb, Scrollbar, ScrollbarAxis, ScrollbarExt as _,
@@ -3148,14 +3156,21 @@ pub fn load_structure(
     })
 }
 
-/// Fills in each column's clause as the server's own `CREATE TABLE` writes it,
-/// for a product that restates a column to move it.
+/// Reads each column from the server's own `CREATE TABLE`, for a product that
+/// restates a column to move, retype or rename it.
+///
+/// The clause replaces what `DESCRIBE columns` said of the column's type,
+/// nullability and default — JDBC folds an `enum('a','b')` into `ENUM` and
+/// reports a string default without its quotes, neither of which can be sent
+/// back — and what the four fields do not hold is carried in
+/// [`LoadedColumn::extra_sql`].
 ///
 /// Not a failure when it cannot: the table is still worth showing and every
-/// other edit still works, and a column left without its clause is what makes
-/// the pane decline to move one (see [`StructPane::move_refusal`]). Matched by
-/// name as the catalog spells it, and then without regard to case, which is
-/// how the MySQL family compares column names.
+/// other edit still works, and a column left without its clause is one the
+/// pane will not restate — it declines to move it ([`StructPane::move_refusal`])
+/// and refuses to retype or rename it ([`PlanError::NoServerDefinition`]).
+/// Matched by name as the catalog spells it, and then without regard to case,
+/// which is how the MySQL family compares column names.
 fn read_definitions(session: &Session, target: &ObjectTarget, columns: &mut [LoadedColumn]) {
     let ddl = match session.describe_ddl(
         target.catalog.as_deref(),
@@ -3174,7 +3189,7 @@ fn read_definitions(session: &Session, target: &ObjectTarget, columns: &mut [Loa
     };
     let clauses = column_definitions(&ddl);
     for column in columns {
-        column.definition = clauses
+        let Some((_, clause)) = clauses
             .iter()
             .find(|(name, _)| *name == column.name)
             .or_else(|| {
@@ -3182,7 +3197,21 @@ fn read_definitions(session: &Session, target: &ObjectTarget, columns: &mut [Loa
                     .iter()
                     .find(|(name, _)| name.eq_ignore_ascii_case(&column.name))
             })
-            .map(|(_, clause)| clause.clone());
+        else {
+            continue;
+        };
+        // The clause is the column, where it can be read as one: its type as
+        // the server spells it — `enum('a','b')`, a character set — its
+        // default quoted as it has to be sent back, and the rest carried.
+        // One that cannot is left unread, and the column is not restated.
+        let Some(parts) = column_clause(clause) else {
+            continue;
+        };
+        column.type_sql = parts.type_sql;
+        column.not_null = parts.not_null;
+        column.default_sql = parts.default_sql;
+        column.extra_sql = parts.extra_sql;
+        column.definition = Some(clause.clone());
     }
 }
 
@@ -3211,7 +3240,8 @@ fn columns_of(items: &[Item]) -> Vec<LoadedColumn> {
                     // empty string.
                     default_sql: text(column, "default").map(str::to_owned),
                     // Read from the server's own DDL afterwards, on the products
-                    // that restate a column to move it.
+                    // that restate a column to move, retype or rename it.
+                    extra_sql: None,
                     definition: None,
                 },
             )

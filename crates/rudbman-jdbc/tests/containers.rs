@@ -127,7 +127,7 @@ use rudbman_jdbc::{
 // string than the one the application sends.
 use rudbman_sql::{
     ColumnChange, ColumnDef, ColumnOrder, ConstraintDrop, ConstraintKind, Dialect, InsertCell,
-    MovedColumn, TableAlter, TableConstraint, TableCreate, TableEdits, TableIndex,
+    MovedColumn, TableAlter, TableConstraint, TableCreate, TableEdits, TableIndex, column_clause,
     column_definitions, format_ddl, plan_alter, plan_create, plan_edits,
 };
 
@@ -1831,6 +1831,126 @@ fn move_columns(server: &Server) {
         // And the key still numbers itself.
         server.exec(&format!("insert into {table} (num) values (7)"));
     }
+}
+
+on_products!(restates_a_column_with_everything_it_is => restate_whole:
+    mysql MySql,
+    mariadb MariaDb,
+    tidb TiDb;
+    mariadb_profile MariaDb mariadb_on_mysql,
+);
+
+/// The server's `SHOW CREATE TABLE` clause of each column, by name.
+fn server_clauses(server: &Server, table: &str) -> Vec<(String, String)> {
+    let ddl = server
+        .session
+        .describe_ddl(
+            server.catalog.as_deref(),
+            server.schema.as_deref(),
+            table,
+            rudbman_jdbc::DdlSource::Native,
+        )
+        .unwrap_or_else(|error| panic!("{:?}: SHOW CREATE TABLE: {error}", server.product))
+        .ddl;
+    column_definitions(&ddl)
+}
+
+/// A retype and a rename on the MySQL family restate the whole column, and a
+/// column read from its own clause keeps everything it is through both: an
+/// `AUTO_INCREMENT` key retyped, an `ENUM` with a quoted default and a
+/// comment renamed, and a `varchar` with its own character set and collation
+/// widened — the edits the structure pane makes, from the clauses it reads.
+fn restate_whole(server: &Server) {
+    let table = server.table("rst");
+    server.exec(&format!(
+        "create table {table} (id int NOT NULL AUTO_INCREMENT, \
+         kind enum('a','b') NOT NULL DEFAULT 'a' COMMENT 'kind', \
+         note varchar(10) CHARACTER SET latin1 COLLATE latin1_bin DEFAULT 'x y' COMMENT 'kept', \
+         PRIMARY KEY (id))"
+    ));
+    let clauses = server_clauses(server, &table);
+    let read = |name: &str| {
+        let (_, clause) = clauses
+            .iter()
+            .find(|(held, _)| held == name)
+            .unwrap_or_else(|| panic!("{:?}: no clause for {name}: {clauses:?}", server.product));
+        column_clause(clause)
+            .unwrap_or_else(|| panic!("{:?}: unreadable {clause}", server.product))
+            .def()
+    };
+
+    let mut alter = TableAlter::new(server.parts(&table));
+    let id = read("id");
+    alter.changes.push(ColumnChange {
+        to: ColumnDef {
+            type_sql: "bigint".to_string(),
+            ..id.clone()
+        },
+        from: id,
+    });
+    let kind = read("kind");
+    assert!(
+        kind.type_sql.contains("'b'"),
+        "{:?}: {kind:?}",
+        server.product
+    );
+    alter.changes.push(ColumnChange {
+        to: ColumnDef {
+            name: "category".to_string(),
+            ..kind.clone()
+        },
+        from: kind,
+    });
+    let note = read("note");
+    assert!(
+        note.type_sql.contains("latin1"),
+        "{:?}: {note:?}",
+        server.product
+    );
+    alter.changes.push(ColumnChange {
+        to: ColumnDef {
+            type_sql: note.type_sql.replace("varchar(10)", "varchar(20)"),
+            ..note.clone()
+        },
+        from: note,
+    });
+    server.run(&plan_alter(&alter, server.dialect()).expect("the changes plan"));
+
+    let after = server_clauses(server, &table);
+    let clause = |name: &str| {
+        after
+            .iter()
+            .find(|(held, _)| held == name)
+            .map(|(_, clause)| clause.to_lowercase())
+            .unwrap_or_else(|| panic!("{:?}: no {name} after: {after:?}", server.product))
+    };
+    for (name, kept) in [
+        ("id", &["bigint", "auto_increment"][..]),
+        (
+            "category",
+            &["enum('a','b')", "default 'a'", "comment 'kind'"][..],
+        ),
+        (
+            "note",
+            &[
+                "varchar(20)",
+                "latin1_bin",
+                "default 'x y'",
+                "comment 'kept'",
+            ][..],
+        ),
+    ] {
+        let text = clause(name);
+        for part in kept {
+            assert!(
+                text.contains(part),
+                "{:?}: {name} lost {part}: {text}",
+                server.product
+            );
+        }
+    }
+    // And the key still numbers itself.
+    server.exec(&format!("insert into {table} (note) values ('z')"));
 }
 
 // --- ALTER TABLE ... ADD CONSTRAINT ------------------------------------------

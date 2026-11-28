@@ -158,6 +158,7 @@ use std::fmt;
 use rudbman_sql::{
     ColumnChange, ColumnDef, ColumnOrder, ConstraintDrop, ConstraintKind, DdlError, Dialect,
     MovedColumn, TableAlter, TableConstraint, TableCreate, TableIndex, plan_alter, plan_create,
+    restates_column,
 };
 
 /// One column as the catalog reported it.
@@ -175,10 +176,14 @@ pub struct LoadedColumn {
     pub not_null: bool,
     /// The default expression, as SQL. `None` is "no default".
     pub default_sql: Option<String>,
+    /// What else the column is, as the server writes it — `AUTO_INCREMENT`,
+    /// `COMMENT '...'` — carried into every restatement of it; see
+    /// [`ColumnDef::extra_sql`]. Read where [`LoadedColumn::definition`] is.
+    pub extra_sql: Option<String>,
     /// The whole column clause as the server's own DDL writes it, where it was
-    /// read: on the MySQL family, which restates a column to move it, so that
-    /// a move keeps what the four fields above do not hold. See
-    /// [`MovedColumn::definition`].
+    /// read: on the MySQL family, which restates a column to move, retype or
+    /// rename it, so that those keep what the four fields above do not hold.
+    /// See [`MovedColumn::definition`].
     pub definition: Option<String>,
 }
 
@@ -278,6 +283,9 @@ pub struct ColumnDraft {
     pub not_null: bool,
     /// The default expression, as SQL. `None` is "no default".
     pub default_sql: Option<String>,
+    /// What else the column is, carried from the snapshot and never edited
+    /// here; see [`LoadedColumn::extra_sql`].
+    pub extra_sql: Option<String>,
 }
 
 impl From<&LoadedColumn> for ColumnDraft {
@@ -287,6 +295,7 @@ impl From<&LoadedColumn> for ColumnDraft {
             type_sql: column.type_sql.clone(),
             not_null: column.not_null,
             default_sql: column.default_sql.clone(),
+            extra_sql: column.extra_sql.clone(),
         }
     }
 }
@@ -962,6 +971,13 @@ impl StructEdits {
             if change.from == change.to {
                 continue;
             }
+            // A restatement made without the server's own clause would take
+            // off the column what the four fields do not hold, and say nothing.
+            if column.definition.is_none() && restates_column(&change, dialect) {
+                return Err(PlanError::NoServerDefinition {
+                    column: column.name.clone(),
+                });
+            }
             alter.changes.push(change);
         }
 
@@ -1124,6 +1140,7 @@ impl LoadedColumn {
             type_sql: self.type_sql.clone(),
             not_null: self.not_null,
             default_sql: self.default_sql.clone(),
+            extra_sql: self.extra_sql.clone(),
         }
     }
 }
@@ -1136,14 +1153,15 @@ impl ColumnDraft {
             type_sql: self.type_sql.clone(),
             not_null: self.not_null,
             default_sql: self.default_sql.clone(),
+            extra_sql: self.extra_sql.clone(),
         }
     }
 }
 
 /// Why a staged structure could not be turned into statements.
 ///
-/// The first four are about one row the user can go and look at, and each
-/// carries what points at it. The fifth is `rudbman-sql`'s own refusal, kept
+/// All but the last are about one row the user can go and look at, and each
+/// carries what points at it. The last is `rudbman-sql`'s own refusal, kept
 /// whole: [`DdlError::Unsupported`] already names the product and the reason it
 /// cannot do this, which is more than anything written here would have said.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1168,6 +1186,14 @@ pub enum PlanError {
     },
     /// The table's new name is the empty string.
     NoNewName,
+    /// An existing column would be restated — the MySQL family's way to
+    /// retype or rename one — and its clause could not be read from the
+    /// server, so the restatement would drop what the pane does not show: an
+    /// `AUTO_INCREMENT`, a comment, a character set.
+    NoServerDefinition {
+        /// The column, by the name the catalog gave it.
+        column: String,
+    },
     /// A table being created has not been given a name.
     ///
     /// Separate from [`PlanError::NoNewName`] because it is a different
@@ -1218,6 +1244,12 @@ impl fmt::Display for PlanError {
                 write!(f, "column `{column}` has been left without a name")
             }
             PlanError::NoNewName => f.write_str("the table's new name is empty"),
+            PlanError::NoServerDefinition { column } => write!(
+                f,
+                "column `{column}` cannot be changed this way: the product restates the whole \
+                 column to do it, and its definition could not be read from the server, so \
+                 what this pane does not show would be lost"
+            ),
             PlanError::NoTableName => {
                 f.write_str("the table being created has not been given a name")
             }
@@ -1249,6 +1281,7 @@ mod tests {
                     type_sql: "integer".to_string(),
                     not_null: true,
                     default_sql: None,
+                    extra_sql: None,
                     definition: None,
                 },
                 LoadedColumn {
@@ -1256,6 +1289,7 @@ mod tests {
                     type_sql: "integer".to_string(),
                     not_null: false,
                     default_sql: Some("0".to_string()),
+                    extra_sql: None,
                     definition: None,
                 },
                 LoadedColumn {
@@ -1263,6 +1297,7 @@ mod tests {
                     type_sql: "varchar(80)".to_string(),
                     not_null: false,
                     default_sql: None,
+                    extra_sql: None,
                     definition: None,
                 },
                 LoadedColumn {
@@ -1270,6 +1305,7 @@ mod tests {
                     type_sql: "integer".to_string(),
                     not_null: false,
                     default_sql: None,
+                    extra_sql: None,
                     definition: None,
                 },
             ],
@@ -1300,6 +1336,15 @@ mod tests {
         }
     }
 
+    /// `structure` as it reads on the MySQL family: every column with a clause
+    /// of the server's own, made up here from its fields.
+    fn read_back(mut structure: Structure) -> Structure {
+        for column in &mut structure.columns {
+            column.definition = Some(format!("`{}` {}", column.name, column.type_sql));
+        }
+        structure
+    }
+
     /// The statements on `dialect`, or a panic carrying the refusal.
     fn sql_on(edits: &StructEdits, structure: &Structure, dialect: &Dialect) -> Vec<String> {
         edits
@@ -1328,6 +1373,7 @@ mod tests {
                 type_sql: "integer".to_string(),
                 not_null: false,
                 default_sql: Some("0".to_string()),
+                extra_sql: None,
             },
             "nothing staged reads through to the snapshot"
         );
@@ -1341,6 +1387,7 @@ mod tests {
                 type_sql: "bigint".to_string(),
                 not_null: false,
                 default_sql: Some("0".to_string()),
+                extra_sql: None,
             },
             "the untouched fields came from the snapshot"
         );
@@ -1512,6 +1559,7 @@ mod tests {
                 type_sql: "timestamp".to_string(),
                 not_null: true,
                 default_sql: Some("now()".to_string()),
+                extra_sql: None,
             }
         );
         assert_eq!(
@@ -1647,7 +1695,8 @@ mod tests {
     /// type, and its answer names the column.
     #[test]
     fn an_emptied_type_is_left_to_the_generator() {
-        let structure = structure();
+        // Read as the pane reads a MySQL table, with each column's own clause.
+        let structure = read_back(structure());
         let mut edits = StructEdits::new();
         edits.set_column(&structure, 1, DraftValue::Type(String::new()));
 
@@ -2247,6 +2296,53 @@ mod tests {
                 ")"
             ]
             .join("\n")
+        );
+    }
+
+    /// On the MySQL family a retype or a rename restates the column, so it
+    /// carries what the server's clause held beyond the four fields — and
+    /// without that clause it is refused rather than written short. A default
+    /// changed alone restates nothing, and no other product restates at all.
+    #[test]
+    fn a_mysql_column_is_restated_whole_or_not_at_all() {
+        let mut structure = read_back(structure());
+        structure.columns[0].extra_sql = Some("AUTO_INCREMENT COMMENT 'key'".to_string());
+        let mut edits = StructEdits::new();
+        edits.set_column(&structure, 0, DraftValue::Name("order_id".to_string()));
+        assert_eq!(
+            sql_on(&edits, &structure, &Dialect::MYSQL),
+            [
+                "ALTER TABLE app.orders CHANGE COLUMN id order_id integer NOT NULL \
+                 AUTO_INCREMENT COMMENT 'key'"
+            ]
+        );
+
+        // Unread, the same edit is refused by name — and on PostgreSQL, which
+        // restates nothing, it is the rename it always was.
+        structure.columns[0].definition = None;
+        assert_eq!(
+            edits.plan(&structure, &Dialect::MYSQL),
+            Err(PlanError::NoServerDefinition {
+                column: "id".to_string()
+            })
+        );
+        assert!(
+            PlanError::NoServerDefinition {
+                column: "id".to_string()
+            }
+            .to_string()
+            .contains("`id`")
+        );
+        assert_eq!(
+            sql_on(&edits, &structure, &Dialect::POSTGRES),
+            ["ALTER TABLE app.orders RENAME COLUMN id TO order_id"]
+        );
+
+        let mut edits = StructEdits::new();
+        edits.set_column(&structure, 0, DraftValue::Default(Some("'7'".to_string())));
+        assert_eq!(
+            sql_on(&edits, &structure, &Dialect::MYSQL),
+            ["ALTER TABLE app.orders ALTER COLUMN id SET DEFAULT '7'"]
         );
     }
 

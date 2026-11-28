@@ -61,6 +61,14 @@
 //! on MySQL, which is the form that works before 8.0 as well as after, since
 //! the client cannot see the server's version.
 //!
+//! Restating means restating *everything*, and a column is more than the four
+//! fields a [`ColumnDef`] edits: an `AUTO_INCREMENT`, an `ON UPDATE`, a comment
+//! go too unless they are written again. [`ColumnDef::extra_sql`] carries them,
+//! unread, after the rest of every definition this module writes, and
+//! [`column_clause`] splits the server's own clause into the four fields and
+//! that rest; [`restates_column`] says which changes need it, so that a caller
+//! without the server's clause can refuse them rather than send one short.
+//!
 //! # Statement order
 //!
 //! Constraint drops, then index drops, then column adds, then column changes,
@@ -286,6 +294,15 @@ pub struct ColumnDef {
     /// `Some(x)` against `None` is a default being set or dropped rather than
     /// being changed to nothing.
     pub default_sql: Option<String>,
+    /// What else the column is, as the server writes it — `AUTO_INCREMENT`,
+    /// `ON UPDATE CURRENT_TIMESTAMP`, `COMMENT 'x'` — or `None` for nothing.
+    ///
+    /// Written after the rest wherever a whole definition is, which on the
+    /// MySQL family includes every change of type, nullability or name: those
+    /// restate the column, and a restatement that left these out would take
+    /// them off it. [`column_clause`] reads them out of the server's own
+    /// clause. Passed through unread, as a type is.
+    pub extra_sql: Option<String>,
 }
 
 impl ColumnDef {
@@ -303,12 +320,20 @@ impl ColumnDef {
             type_sql: type_sql.into(),
             not_null: false,
             default_sql: None,
+            extra_sql: None,
         }
     }
 
     /// Sets whether the column refuses NULL.
     pub fn with_not_null(mut self, not_null: bool) -> Self {
         self.not_null = not_null;
+        self
+    }
+
+    /// Sets what else the column is, written after its definition; see
+    /// [`ColumnDef::extra_sql`].
+    pub fn with_extra(mut self, extra_sql: impl Into<String>) -> Self {
+        self.extra_sql = Some(extra_sql.into());
         self
     }
 
@@ -1542,6 +1567,12 @@ fn column_def(
         out.push_str(not_null);
         out.push_str(&default);
     }
+    if let Some(extra) = column.extra_sql.as_deref().map(str::trim)
+        && !extra.is_empty()
+    {
+        out.push(' ');
+        out.push_str(extra);
+    }
     Ok(out)
 }
 
@@ -1976,6 +2007,205 @@ pub fn column_definitions(create_table: &str) -> Vec<(String, String)> {
         out.push((name, definition.to_string()));
     }
     out
+}
+
+/// One MySQL-family column clause, split into the parts the structure pane
+/// edits and the rest, which it carries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColumnClause {
+    /// The column's name, unquoted.
+    pub name: String,
+    /// The type as the server writes it, with what belongs to the type:
+    /// `varchar(10) CHARACTER SET latin1 COLLATE latin1_bin`,
+    /// `enum('a','b')`, `int unsigned`, and a generated column's
+    /// `GENERATED ALWAYS AS (...) VIRTUAL`.
+    pub type_sql: String,
+    /// `NOT NULL`.
+    pub not_null: bool,
+    /// The default as the server writes it — `'abc'`, `'0'`,
+    /// `CURRENT_TIMESTAMP` — or `None` for none, which `DEFAULT NULL` is too.
+    pub default_sql: Option<String>,
+    /// Everything else, in the server's order: `AUTO_INCREMENT`,
+    /// `ON UPDATE ...`, `COMMENT '...'`, `/*!80023 INVISIBLE */` and its
+    /// kin. `None` when there is nothing.
+    pub extra_sql: Option<String>,
+}
+
+impl ColumnClause {
+    /// This clause as a column definition, extras and all.
+    pub fn def(&self) -> ColumnDef {
+        ColumnDef {
+            name: self.name.clone(),
+            type_sql: self.type_sql.clone(),
+            not_null: self.not_null,
+            default_sql: self.default_sql.clone(),
+            extra_sql: self.extra_sql.clone(),
+        }
+    }
+}
+
+/// Splits one of [`column_definitions`]' clauses into a [`ColumnClause`], or
+/// `None` when it does not start with a quoted name and a type.
+///
+/// The server writes a clause in one order — name, type, `NOT NULL`,
+/// `DEFAULT`, then the rest — so this reads it as words, where a quoted string,
+/// a backquoted name, a parenthesized group and a `/* */` comment are each one
+/// word however many spaces are in them. The type runs until the first word
+/// that starts an attribute; `NOT NULL` and `DEFAULT <word>` are taken out;
+/// a bare `NULL` is the nullability the absence of `NOT NULL` already says;
+/// and the rest is kept as it stands.
+///
+/// ```
+/// use rudbman_sql::column_clause;
+///
+/// let clause = column_clause("`id` int unsigned NOT NULL AUTO_INCREMENT COMMENT 'the key'").unwrap();
+/// assert_eq!(clause.type_sql, "int unsigned");
+/// assert!(clause.not_null);
+/// assert_eq!(clause.default_sql, None);
+/// assert_eq!(clause.extra_sql.as_deref(), Some("AUTO_INCREMENT COMMENT 'the key'"));
+/// ```
+pub fn column_clause(clause: &str) -> Option<ColumnClause> {
+    /// The words an attribute starts with, which end the type.
+    const ATTRIBUTES: [&str; 17] = [
+        "NOT",
+        "NULL",
+        "DEFAULT",
+        "ON",
+        "AUTO_INCREMENT",
+        "COMMENT",
+        "INVISIBLE",
+        "VISIBLE",
+        "COLUMN_FORMAT",
+        "STORAGE",
+        "SRID",
+        "PRIMARY",
+        "UNIQUE",
+        "KEY",
+        "CHECK",
+        "ENGINE_ATTRIBUTE",
+        "SECONDARY_ENGINE_ATTRIBUTE",
+    ];
+    let words = clause_words(clause);
+    let (first, rest) = words.split_first()?;
+    let name = first
+        .strip_prefix('`')?
+        .strip_suffix('`')?
+        .replace("``", "`");
+    let starts_attribute = |word: &str| {
+        word.starts_with("/*") || ATTRIBUTES.iter().any(|a| word.eq_ignore_ascii_case(a))
+    };
+    let typed = rest
+        .iter()
+        .position(|word| starts_attribute(word))
+        .unwrap_or(rest.len());
+    if typed == 0 {
+        return None;
+    }
+    let type_sql = rest[..typed].join(" ");
+
+    let mut not_null = false;
+    let mut default_sql = None;
+    let mut extra = Vec::new();
+    let mut at = typed;
+    while at < rest.len() {
+        let word = rest[at];
+        let next = rest.get(at + 1).copied();
+        if word.eq_ignore_ascii_case("NOT") && next.is_some_and(|n| n.eq_ignore_ascii_case("NULL"))
+        {
+            not_null = true;
+            at += 2;
+        } else if word.eq_ignore_ascii_case("NULL") {
+            at += 1;
+        } else if word.eq_ignore_ascii_case("DEFAULT")
+            && let Some(value) = next
+        {
+            default_sql = (!value.eq_ignore_ascii_case("NULL")).then(|| value.to_string());
+            at += 2;
+        } else {
+            extra.push(word);
+            at += 1;
+        }
+    }
+    Some(ColumnClause {
+        name,
+        type_sql,
+        not_null,
+        default_sql,
+        extra_sql: (!extra.is_empty()).then(|| extra.join(" ")),
+    })
+}
+
+/// A clause as words: whitespace apart, except inside quotes, backquotes,
+/// parentheses and comments, which a word swallows whole.
+fn clause_words(clause: &str) -> Vec<&str> {
+    let bytes = clause.as_bytes();
+    let mut words = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at].is_ascii_whitespace() {
+            at += 1;
+            continue;
+        }
+        let start = at;
+        let mut depth = 0usize;
+        while at < bytes.len() {
+            match bytes[at] {
+                b'\'' | b'"' | b'`' => {
+                    let quote = bytes[at];
+                    at += 1;
+                    while at < bytes.len() {
+                        if bytes[at] == b'\\' && quote != b'`' {
+                            at += 2;
+                            continue;
+                        }
+                        if bytes[at] == quote {
+                            // A doubled quote is one quote of the text.
+                            if bytes.get(at + 1) == Some(&quote) {
+                                at += 2;
+                                continue;
+                            }
+                            break;
+                        }
+                        at += 1;
+                    }
+                    at += 1;
+                }
+                b'/' if bytes.get(at + 1) == Some(&b'*') => {
+                    at = clause[at + 2..]
+                        .find("*/")
+                        .map_or(bytes.len(), |end| at + 2 + end + 2);
+                }
+                b'(' => {
+                    depth += 1;
+                    at += 1;
+                }
+                b')' => {
+                    depth = depth.saturating_sub(1);
+                    at += 1;
+                }
+                byte if byte.is_ascii_whitespace() && depth == 0 => break,
+                _ => at += 1,
+            }
+        }
+        words.push(&clause[start..at.min(bytes.len())]);
+    }
+    words
+}
+
+/// Whether `change` is written, on this dialect, by restating the whole
+/// column — and so needs everything the column is in [`ColumnChange::to`],
+/// [`ColumnDef::extra_sql`] included, or loses what is left out.
+///
+/// The MySQL family's, for a change of type, nullability or name; a change of
+/// the default alone is `ALTER COLUMN ... SET DEFAULT` there and restates
+/// nothing. Every other product changes an attribute by a clause of its own.
+pub fn restates_column(change: &ColumnChange, dialect: &Dialect) -> bool {
+    let style = dialect.vendor().alter_style();
+    let (from, to) = (&change.from, &change.to);
+    let renamed = from.name != to.name && style.column_rename == ColumnRename::Change;
+    let rewritten = style.attrs == AttrStyle::Restate
+        && (from.type_sql != to.type_sql || from.not_null != to.not_null);
+    renamed || rewritten
 }
 
 /// One `CREATE [UNIQUE] INDEX`, on the table whose name parts are `table`.
@@ -3188,6 +3418,139 @@ mod tests {
             ]
         );
         assert!(column_definitions("").is_empty());
+    }
+
+    /// A clause splits into the four parts the pane edits and the rest, with
+    /// quoted text, parentheses and comments kept whole however many spaces
+    /// are in them.
+    #[test]
+    fn a_column_clause_splits_into_what_is_edited_and_what_is_carried() {
+        let clause = |text: &str| column_clause(text).unwrap_or_else(|| panic!("{text}"));
+
+        let key = clause("`id` int unsigned NOT NULL AUTO_INCREMENT");
+        assert_eq!(
+            (key.name.as_str(), key.type_sql.as_str(), key.not_null),
+            ("id", "int unsigned", true)
+        );
+        assert_eq!(key.default_sql, None);
+        assert_eq!(key.extra_sql.as_deref(), Some("AUTO_INCREMENT"));
+
+        let note = clause(
+            "`no te` varchar(10) CHARACTER SET latin1 COLLATE latin1_bin \
+             DEFAULT 'a b' COMMENT 'it''s, (kept)'",
+        );
+        assert_eq!(note.name, "no te");
+        assert_eq!(
+            note.type_sql,
+            "varchar(10) CHARACTER SET latin1 COLLATE latin1_bin"
+        );
+        assert!(!note.not_null);
+        assert_eq!(note.default_sql.as_deref(), Some("'a b'"));
+        assert_eq!(note.extra_sql.as_deref(), Some("COMMENT 'it''s, (kept)'"));
+
+        let kind = clause("`kind` enum('a b','c') DEFAULT NULL");
+        assert_eq!(kind.type_sql, "enum('a b','c')");
+        assert_eq!(kind.default_sql, None, "DEFAULT NULL is no default");
+        assert_eq!(kind.extra_sql, None);
+
+        let stamp = clause(
+            "`at` timestamp(3) NULL DEFAULT CURRENT_TIMESTAMP(3) \
+             ON UPDATE CURRENT_TIMESTAMP(3) /*!80023 INVISIBLE */",
+        );
+        assert_eq!(stamp.type_sql, "timestamp(3)");
+        assert!(!stamp.not_null, "an explicit NULL is the nullable default");
+        assert_eq!(stamp.default_sql.as_deref(), Some("CURRENT_TIMESTAMP(3)"));
+        assert_eq!(
+            stamp.extra_sql.as_deref(),
+            Some("ON UPDATE CURRENT_TIMESTAMP(3) /*!80023 INVISIBLE */")
+        );
+
+        let total = clause("`total` int GENERATED ALWAYS AS ((`a` + `b`)) VIRTUAL NOT NULL");
+        assert_eq!(
+            total.type_sql,
+            "int GENERATED ALWAYS AS ((`a` + `b`)) VIRTUAL"
+        );
+        assert!(total.not_null);
+
+        let escaped = clause("`we``ird` text DEFAULT (_utf8mb4'x y')");
+        assert_eq!(escaped.name, "we`ird");
+        assert_eq!(escaped.default_sql.as_deref(), Some("(_utf8mb4'x y')"));
+
+        assert_eq!(column_clause("PRIMARY KEY (`id`)"), None);
+        assert_eq!(column_clause("`bare`"), None, "no type");
+        assert_eq!(column_clause("`id` NOT NULL"), None);
+    }
+
+    /// The MySQL family restates a column to retype or rename it, and what
+    /// the clause carries goes with it; a default alone is not a restatement.
+    #[test]
+    fn a_restated_column_keeps_what_it_carries() {
+        let from = ColumnDef::new("id", "int")
+            .with_not_null(true)
+            .with_extra("AUTO_INCREMENT COMMENT 'key'");
+        let retyped = ColumnChange {
+            from: from.clone(),
+            to: ColumnDef {
+                type_sql: "bigint".to_string(),
+                ..from.clone()
+            },
+        };
+        let renamed = ColumnChange {
+            from: from.clone(),
+            to: ColumnDef {
+                name: "order_id".to_string(),
+                ..from.clone()
+            },
+        };
+        let redefaulted = ColumnChange {
+            from: from.clone(),
+            to: from.clone().with_default("'0'"),
+        };
+        let batch = |change: &ColumnChange| {
+            let mut alter = orders();
+            alter.changes.push(change.clone());
+            sql(&alter, &Dialect::MYSQL)
+        };
+        assert_eq!(
+            batch(&retyped),
+            ["ALTER TABLE orders MODIFY COLUMN id bigint NOT NULL AUTO_INCREMENT COMMENT 'key'"]
+        );
+        assert_eq!(
+            batch(&renamed),
+            [
+                "ALTER TABLE orders CHANGE COLUMN id order_id int NOT NULL AUTO_INCREMENT \
+                 COMMENT 'key'"
+            ]
+        );
+        assert_eq!(
+            batch(&redefaulted),
+            ["ALTER TABLE orders ALTER COLUMN id SET DEFAULT '0'"]
+        );
+
+        for dialect in [Dialect::MYSQL, Dialect::MARIADB] {
+            assert!(restates_column(&retyped, &dialect));
+            assert!(restates_column(&renamed, &dialect));
+            assert!(!restates_column(&redefaulted, &dialect));
+        }
+        for dialect in [
+            Dialect::POSTGRES,
+            Dialect::ORACLE,
+            Dialect::MSSQL,
+            Dialect::H2,
+        ] {
+            assert!(!restates_column(&retyped, &dialect), "{}", dialect.name());
+            assert!(!restates_column(&renamed, &dialect), "{}", dialect.name());
+        }
+
+        // An added column writes them too, which is what a create would.
+        let mut alter = orders();
+        alter
+            .adds
+            .push(ColumnDef::new("n", "int").with_extra("COMMENT 'x'"));
+        assert_eq!(
+            sql(&alter, &Dialect::MYSQL),
+            ["ALTER TABLE orders ADD COLUMN n int COMMENT 'x'"]
+        );
     }
 
     /// An index is a statement of its own, and the products disagree about two
