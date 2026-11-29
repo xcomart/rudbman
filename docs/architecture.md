@@ -1538,6 +1538,25 @@ clause, no bind parameters anywhere, and no undo on two of the six.
   the table's `CREATE`, including the MySQL family's refusal of a reference
   with no column list. SQLite, whose `ALTER TABLE` has no constraint clause in
   either direction, refuses the add by name as it refuses the drop.
+- **A constraint or an index that exists is edited as a drop and an add**,
+  since no product alters one in place, and the edit starts from everything
+  the catalog said of it. For a foreign key that includes its `ON DELETE`
+  and `ON UPDATE` actions, read from `imported_keys`' rules: an edit that
+  started without them would silently take a `CASCADE` off. The actions are
+  part of the generator's foreign key, and each product takes a different
+  set — Oracle has `ON DELETE CASCADE` and `SET NULL` and no `ON UPDATE` at
+  all, SQL Server has no `RESTRICT`, Db2's `ON UPDATE` can only refuse,
+  InnoDB refuses `SET DEFAULT`, Firebird has no `RESTRICT` — so a row of the
+  per-dialect table lists them, a profile's `alter.on_delete` and
+  `alter.on_update` replace them, the dialog offers only those, and the
+  generator refuses any other by name. `NO ACTION` is read as writing
+  nothing, and so is a `RESTRICT` the product has no word for, which is how
+  Oracle and SQL Server report their only refusal.
+- **The pane edits keys the way DDL tools do**: a list per kind, a selected
+  row, a toolbar with Add…, Edit… and Drop, and a dialog that is a working
+  copy until OK. The dialog shows a key's columns as a numbered list in key
+  order, with the arrows that reorder them, because the order is half of
+  what a key or an index is and a set of ticked boxes cannot show it.
 - **An index is a statement of its own**, `CREATE [UNIQUE] INDEX` or
   `DROP INDEX`, never a clause of an `ALTER` — so SQLite, which can add no
   constraint to a table that exists, makes and drops indexes like every other

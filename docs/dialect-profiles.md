@@ -152,6 +152,8 @@ sql:
     unique_drop: null           # or a template; holes: table, constraint
     table_rename: rename_to     # rename_to | rename_table | sp_rename | none
     column_move: restate        # none | restate | position
+    on_delete: [no_action, restrict, cascade, set_null]   # the actions a foreign key takes
+    on_update: [no_action, restrict, cascade, set_null]   # [] for no ON UPDATE at all
     index_create: bare          # bare | qualified | qualified_on_bare
     index_drop: on_table        # qualified | on_table
     reorg: false
@@ -185,7 +187,11 @@ the session's current schema), and `qualified_on_bare` is SQLite's
 another place: `restate` is the MySQL family's `MODIFY COLUMN <definition>
 FIRST | AFTER p`, `position` is Firebird's `ALTER COLUMN c POSITION n`, and
 `none` refuses a move as `Unsupported::ColumnOrder`, with the sentence of
-`unsupported_reasons.column_order` where there is one.
+`unsupported_reasons.column_order` where there is one. `on_delete` and
+`on_update` list the referential actions (`no_action`, `restrict`,
+`cascade`, `set_null`, `set_default`) the product takes after each; the
+structure pane offers only those, and any other is refused as
+`Unsupported::ReferentialAction`. Left out, they are the base's.
 
 The enumerated values (`blocks`, `routine_layout`, `client`, the `alter` and
 `drops` spellings) select behaviour that is code in rudbman-sql.
@@ -776,7 +782,7 @@ code (§1).
 | --- | --- | --- | --- |
 | `tidb` | `mysql` | MySQL Connector/J | its words; `triggers: null`; sequences from `information_schema.SEQUENCES` and their text from `SHOW CREATE SEQUENCE`; `tidb.groovy`: a sequence's value from `SHOW TABLE ... NEXT_ROW_ID`, set back with `SETVAL` |
 | `cockroachdb` | `postgres` | PostgreSQL JDBC | its words; `alter.unique_drop`; the text of a sequence from `SHOW CREATE SEQUENCE` and of a trigger from `crdb_internal.create_trigger_statements` |
-| `firebird` | `generic` | Jaybird (`?encoding=UTF8`) | the whole `sql` half, `alter.column_move: position` among it; the catalog from the `RDB$` tables; `firebird.groovy`: a trigger's type code read as its timing and events, a sequence's value and `RESTART`, a routine's header rebuilt from `RDB$FIELDS`, and the constraint behind each index |
+| `firebird` | `generic` | Jaybird (`?encoding=UTF8`) | the whole `sql` half, `alter.column_move: position` and the four actions without `RESTRICT` among it; the catalog from the `RDB$` tables; `firebird.groovy`: a trigger's type code read as its timing and events, a sequence's value and `RESTART`, a routine's header rebuilt from `RDB$FIELDS`, and the constraint behind each index |
 
 What the products themselves do not do, which their profiles report rather
 than paper over:

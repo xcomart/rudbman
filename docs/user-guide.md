@@ -1033,26 +1033,33 @@ table's columns, constraints and indexes in a pane that writes `ALTER TABLE`,
   and Firebird; a new table's on every product. The batch moves as few
   columns as it can.
 - **Constraints** lists the primary key, unique constraints and foreign keys,
-  each of which can be dropped. A unique index made by `CREATE UNIQUE INDEX`
-  is an index rather than a constraint, and is listed under **Indexes** —
-  except on MySQL, MariaDB, TiDB and CockroachDB, which drop a unique
-  constraint as its index anyway and list every unique index here. Under the
-  list, **Add a constraint** gives the
-  table a new **PRIMARY KEY**, **UNIQUE** or **FOREIGN KEY**: tick its columns
-  in the order you want them — a column you rename in the same batch is
-  offered by its new name — optionally name it, and for a foreign key give the
-  **Referenced table** (and its columns, or leave them empty for its primary
-  key). **Add constraint** stages it; it is added after every column change,
-  so a key can cover a column the same batch adds or makes NOT NULL.
-- **Indexes** lists the indexes no constraint is built on, each of which can
-  be dropped. The index behind a primary key, a unique constraint or a
-  foreign key goes with its constraint and is not listed. Under the list,
-  **Add an index** makes one: tick its columns in the order you want them,
-  give it a **Name** (required), tick **UNIQUE** if it should refuse
-  duplicates, and **Add index**. Indexes are dropped before any column change
-  and made after every one, so an index can cover a column the same batch adds
-  or renames. An index over an expression, in descending order or with a
-  `WHERE` is not offered; write it in a query tab.
+  and **Indexes** the indexes no constraint is built on — the index behind a
+  key or a foreign key goes with it. A unique index made by
+  `CREATE UNIQUE INDEX` is listed under **Indexes**, except on MySQL, MariaDB,
+  TiDB and CockroachDB, which drop a unique constraint as its index anyway and
+  list every unique index under **Constraints**.
+- Pick a row and use the toolbar under the list: **Add…** and **Edit…** (or a
+  double click) open the constraint or index dialog, and **Drop** marks the
+  row to be dropped (**Keep** takes the mark off; on a row you added,
+  **Remove** takes it back). The last column says what is staged: *new*,
+  *changed* or *to drop*.
+- The dialog has a **Name** — optional for a constraint, required for an
+  index — and, for a new constraint, its kind: **PRIMARY KEY**, **UNIQUE** or
+  **FOREIGN KEY**. **Key columns** lists the key's columns numbered in key
+  order: **Add a column…** appends one, and **Move up**, **Move down** and
+  **Remove** beside each put them in order. A column you rename in the same
+  batch is offered by its new name. An index has **UNIQUE**; a foreign key
+  has the **Referenced table**, its **Referenced columns** (or leave them
+  empty for its primary key), and **ON DELETE** and **ON UPDATE**, which offer
+  only the actions the database takes. **OK** stages it, once it has a column
+  — and an index a name, a foreign key a table.
+- Editing a constraint or an index that exists stages its drop and its
+  creation again, since no database alters one in place; the dialog starts
+  from all of it, a foreign key's actions included. Drops come before any
+  column change and creations after every one, so a key or an index can
+  cover a column the same batch adds, renames or makes NOT NULL. An index
+  over an expression, in descending order or with a `WHERE` is not offered;
+  write it in a query tab.
 - **Rename table** gives the table a new name in the same schema.
 - **Statements** shows the batch your changes would send, recomputed as you
   type, or — in red — why a change cannot be written for this product.
@@ -1077,13 +1084,10 @@ in create mode, titled "New table in *schema*":
 1. Give the **Table name**.
 2. **Add column** for each column, filling in the form; **Move up** and
    **Move down** put them in the order the table should have.
-3. Under **Add a constraint**, pick **PRIMARY KEY**, **UNIQUE** or **FOREIGN
-   KEY**, tick the columns in the order you want them, optionally name it,
-   and for a foreign key give the **Referenced table** (and its columns, or
-   leave them empty for its primary key). **Add constraint** stages it.
-4. Under **Add an index**, tick its columns, name it, and **Add index**. Each
-   index is a `CREATE INDEX` of its own, sent right after the `CREATE TABLE`.
-5. **Create table**.
+3. **Add…** under **Constraints** for a key or a foreign key, and under
+   **Indexes** for an index, filling in the dialog as above. Each index is a
+   `CREATE INDEX` of its own, sent right after the `CREATE TABLE`.
+4. **Create table**.
 
 A create whose `CREATE TABLE` fails keeps what you typed. Once the table is
 made — the whole batch ran, or an index after it was refused — the pane turns
