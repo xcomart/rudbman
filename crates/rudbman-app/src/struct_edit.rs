@@ -134,6 +134,16 @@
 //! `CREATE INDEX` of its own either way: after the `CREATE TABLE` here, and
 //! after every column statement there.
 //!
+//! On the alter path a constraint or an index the catalog reported can also
+//! be *edited*, and an edit is a drop and an add: no product alters one in
+//! place. It is staged as the draft that replaces the one read —
+//! [`StructEdits::replace_constraint`], [`StructEdits::replace_index`] — in a
+//! map beside the drop marks and disjoint from them, as a column's draft is
+//! from its drop, and an edit back to what was read stages nothing. The draft
+//! it starts from is everything the catalog said ([`ConstraintDraft::of`]):
+//! for a foreign key, its other side and its actions, which an edit that
+//! started without them would silently take off.
+//!
 //! What is *not* read on this path is [`StructEdits`]'s four snapshot-keyed
 //! collections — the changed columns, the dropped ones, the dropped
 //! constraints and the dropped indexes. There is no snapshot to change or drop against, and an empty
@@ -157,8 +167,8 @@ use std::fmt;
 
 use rudbman_sql::{
     ColumnChange, ColumnDef, ColumnOrder, ConstraintDrop, ConstraintKind, DdlError, Dialect,
-    MovedColumn, TableAlter, TableConstraint, TableCreate, TableIndex, plan_alter, plan_create,
-    restates_column,
+    MovedColumn, ReferentialAction, TableAlter, TableConstraint, TableCreate, TableIndex,
+    plan_alter, plan_create, restates_column,
 };
 
 /// One column as the catalog reported it.
@@ -199,10 +209,28 @@ pub struct LoadedConstraint {
     pub name: String,
     /// The columns it covers, in key order.
     ///
-    /// Nothing in a plan reads this — a drop names the constraint and not its
-    /// columns — but the pane lists it, and it is the whole of why a user can
-    /// tell two foreign keys apart.
+    /// Nothing in a drop reads this — a drop names the constraint and not its
+    /// columns — but the pane lists it, it is the whole of why a user can tell
+    /// two foreign keys apart, and an edit starts from it.
     pub columns: Vec<String>,
+    /// What a foreign key points at, as `imported_keys` reported it, so that
+    /// an edit of one starts from all of it — its actions included, which an
+    /// edit that started without them would silently take off. `None` on the
+    /// other kinds.
+    pub reference: Option<LoadedReference>,
+}
+
+/// The other side of a foreign key the catalog reported.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LoadedReference {
+    /// The referenced table's name parts, as the batch would qualify them.
+    pub table: Vec<String>,
+    /// The referenced columns, in key order.
+    pub columns: Vec<String>,
+    /// What deleting a referenced row does; `None` for the server's default.
+    pub on_delete: Option<ReferentialAction>,
+    /// What updating a referenced key does; `None` for the default.
+    pub on_update: Option<ReferentialAction>,
 }
 
 /// One index the catalog reported that no constraint owns, and that a
@@ -432,9 +460,35 @@ pub struct ConstraintDraft {
     /// accepts as an omitted list and which stays correct when that key is
     /// later re-ordered.
     pub referenced_columns: String,
+    /// A foreign key's `ON DELETE` action, or `None` for the server's default.
+    pub on_delete: Option<ReferentialAction>,
+    /// Its `ON UPDATE` action, or `None` for the default.
+    pub on_update: Option<ReferentialAction>,
 }
 
 impl ConstraintDraft {
+    /// The draft an edit of `loaded` starts from: everything the catalog said
+    /// of it, in the fields the dialog shows. `None` for a check constraint,
+    /// which is not one of the three a dialog makes.
+    pub fn of(loaded: &LoadedConstraint) -> Option<Self> {
+        let kind = match loaded.kind {
+            ConstraintKind::PrimaryKey => NewConstraintKind::PrimaryKey,
+            ConstraintKind::Unique => NewConstraintKind::Unique,
+            ConstraintKind::ForeignKey => NewConstraintKind::ForeignKey,
+            ConstraintKind::Check => return None,
+        };
+        let reference = loaded.reference.clone().unwrap_or_default();
+        Some(ConstraintDraft {
+            kind,
+            name: loaded.name.clone(),
+            columns: loaded.columns.clone(),
+            references: reference.table.join("."),
+            referenced_columns: reference.columns.join(", "),
+            on_delete: reference.on_delete,
+            on_update: reference.on_update,
+        })
+    }
+
     /// This draft as the generator's own record of a table-level constraint.
     fn constraint(&self) -> TableConstraint {
         let columns = self.columns.clone();
@@ -445,7 +499,8 @@ impl ConstraintDraft {
                 columns,
                 name_parts(&self.references),
                 comma_list(&self.referenced_columns),
-            ),
+            )
+            .with_actions(self.on_delete, self.on_update),
         };
         match self.name.is_empty() {
             true => made,
@@ -471,6 +526,15 @@ pub struct IndexDraft {
 }
 
 impl IndexDraft {
+    /// The draft an edit of `loaded` starts from.
+    pub fn of(loaded: &LoadedIndex) -> Self {
+        IndexDraft {
+            name: loaded.name.clone(),
+            columns: loaded.columns.clone(),
+            unique: loaded.unique,
+        }
+    }
+
     /// This draft as the generator's own record of an index.
     fn index(&self) -> TableIndex {
         TableIndex::new(self.name.clone(), self.columns.clone()).with_unique(self.unique)
@@ -533,8 +597,16 @@ pub struct StructEdits {
     /// the `CREATE` on the create path, and `ADD` statements after every
     /// column statement on the alter path.
     added_constraints: Vec<ConstraintDraft>,
+    /// Constraints read from the catalog that are being edited, by index into
+    /// [`Structure::constraints`]: each one a drop of the old and an add of
+    /// the new, since no product alters a constraint in place. Disjoint from
+    /// `dropped_constraints`, as a column's draft is from its drop.
+    replaced_constraints: BTreeMap<usize, ConstraintDraft>,
     /// Indices into [`Structure::indexes`] of the indexes to drop.
     dropped_indexes: BTreeSet<usize>,
+    /// Indexes read from the catalog that are being edited: a drop and a
+    /// create each, and disjoint from `dropped_indexes`.
+    replaced_indexes: BTreeMap<usize, IndexDraft>,
     /// The indexes being made, in the order they were added: one
     /// `CREATE INDEX` each, after the `CREATE TABLE` or after every column
     /// statement.
@@ -570,8 +642,10 @@ impl StructEdits {
             && self.added.is_empty()
             && self.dropped_constraints.is_empty()
             && self.added_constraints.is_empty()
+            && self.replaced_constraints.is_empty()
             && self.dropped_indexes.is_empty()
             && self.added_indexes.is_empty()
+            && self.replaced_indexes.is_empty()
             && self.order.is_none()
             && self.rename_to.is_none()
     }
@@ -590,8 +664,10 @@ impl StructEdits {
             + self.added.len()
             + self.dropped_constraints.len()
             + self.added_constraints.len()
+            + self.replaced_constraints.len()
             + self.dropped_indexes.len()
             + self.added_indexes.len()
+            + self.replaced_indexes.len()
             + usize::from(self.order.is_some())
             + usize::from(self.rename_to.is_some())
     }
@@ -607,8 +683,10 @@ impl StructEdits {
         self.added.clear();
         self.dropped_constraints.clear();
         self.added_constraints.clear();
+        self.replaced_constraints.clear();
         self.dropped_indexes.clear();
         self.added_indexes.clear();
+        self.replaced_indexes.clear();
         self.order = None;
         self.rename_to = None;
     }
@@ -787,12 +865,62 @@ impl StructEdits {
 
     /// Marks a constraint to be dropped, or takes the mark off, and says which
     /// it did.
+    ///
+    /// Marking one discards an edit staged against it, as a column's drop
+    /// discards its draft: the drop is the later intent.
     pub fn toggle_constraint_drop(&mut self, index: usize) -> bool {
         if self.dropped_constraints.remove(&index) {
             return false;
         }
+        self.replaced_constraints.remove(&index);
         self.dropped_constraints.insert(index);
         true
+    }
+
+    /// The constraint as the pane shows it and an edit starts from: the edit
+    /// staged against it, or what the catalog read. `None` for an index the
+    /// structure does not have, and for a check constraint.
+    pub fn constraint_draft(&self, structure: &Structure, index: usize) -> Option<ConstraintDraft> {
+        if let Some(draft) = self.replaced_constraints.get(&index) {
+            return Some(draft.clone());
+        }
+        structure
+            .constraints
+            .get(index)
+            .and_then(ConstraintDraft::of)
+    }
+
+    /// Stages an edit of a constraint the catalog reported — a drop of it and
+    /// an add of `draft` — or takes the edit back when `draft` is what was
+    /// read. An edit takes a drop mark off: the edit is the later intent.
+    pub fn replace_constraint(
+        &mut self,
+        structure: &Structure,
+        index: usize,
+        draft: ConstraintDraft,
+    ) {
+        let Some(loaded) = structure.constraints.get(index) else {
+            return;
+        };
+        self.dropped_constraints.remove(&index);
+        if ConstraintDraft::of(loaded).as_ref() == Some(&draft) {
+            self.replaced_constraints.remove(&index);
+        } else {
+            self.replaced_constraints.insert(index, draft);
+        }
+    }
+
+    /// Whether an edit is staged against a constraint the catalog reported.
+    pub fn is_constraint_replaced(&self, index: usize) -> bool {
+        self.replaced_constraints.contains_key(&index)
+    }
+
+    /// Puts `draft` in place of a constraint being added. A position past the
+    /// end is ignored, as in [`StructEdits::set_added`].
+    pub fn set_added_constraint(&mut self, position: usize, draft: ConstraintDraft) {
+        if let Some(held) = self.added_constraints.get_mut(position) {
+            *held = draft;
+        }
     }
 
     /// Appends a constraint to add, and answers its position.
@@ -828,19 +956,56 @@ impl StructEdits {
 
     /// Marks an index to be dropped, or takes the mark off, and says which it
     /// did.
+    ///
+    /// Marking one discards an edit staged against it.
     pub fn toggle_index_drop(&mut self, index: usize) -> bool {
         if self.dropped_indexes.remove(&index) {
             return false;
         }
+        self.replaced_indexes.remove(&index);
         self.dropped_indexes.insert(index);
         true
+    }
+
+    /// The index as the pane shows it and an edit starts from.
+    pub fn index_draft(&self, structure: &Structure, index: usize) -> Option<IndexDraft> {
+        if let Some(draft) = self.replaced_indexes.get(&index) {
+            return Some(draft.clone());
+        }
+        structure.indexes.get(index).map(IndexDraft::of)
+    }
+
+    /// Stages an edit of an index the catalog reported — a drop and a create
+    /// — or takes it back when `draft` is what was read.
+    pub fn replace_index(&mut self, structure: &Structure, index: usize, draft: IndexDraft) {
+        let Some(loaded) = structure.indexes.get(index) else {
+            return;
+        };
+        self.dropped_indexes.remove(&index);
+        if IndexDraft::of(loaded) == draft {
+            self.replaced_indexes.remove(&index);
+        } else {
+            self.replaced_indexes.insert(index, draft);
+        }
+    }
+
+    /// Whether an edit is staged against an index the catalog reported.
+    pub fn is_index_replaced(&self, index: usize) -> bool {
+        self.replaced_indexes.contains_key(&index)
+    }
+
+    /// Puts `draft` in place of an index being added.
+    pub fn set_added_index(&mut self, position: usize, draft: IndexDraft) {
+        if let Some(held) = self.added_indexes.get_mut(position) {
+            *held = draft;
+        }
     }
 
     /// Appends an index to make, and answers its position.
     ///
     /// Whole, as a constraint is added, and for the same reason: it is filled
     /// in on a form and added when it is finished. A name left empty or no
-    /// column ticked is the generator's to refuse, in a sentence that says
+    /// column chosen is the generator's to refuse, in a sentence that says
     /// which.
     pub fn add_index(&mut self, draft: IndexDraft) -> usize {
         self.added_indexes.push(draft);
@@ -918,7 +1083,14 @@ impl StructEdits {
         // A constraint naming a column blocks that column's drop, so these go
         // first — which is `plan_alter`'s own order, and all this has to do is
         // fill the fields in.
-        for index in &self.dropped_constraints {
+        // An edited constraint or index is the old one dropped here and the new
+        // one made with the others, after every column statement.
+        let dropped_constraints = self
+            .dropped_constraints
+            .iter()
+            .chain(self.replaced_constraints.keys())
+            .collect::<BTreeSet<_>>();
+        for index in dropped_constraints {
             let Some(constraint) = structure.constraints.get(*index) else {
                 continue;
             };
@@ -927,7 +1099,12 @@ impl StructEdits {
                 name: constraint.name.clone(),
             });
         }
-        for index in &self.dropped_indexes {
+        let dropped_indexes = self
+            .dropped_indexes
+            .iter()
+            .chain(self.replaced_indexes.keys())
+            .collect::<BTreeSet<_>>();
+        for index in dropped_indexes {
             let Some(loaded) = structure.indexes.get(*index) else {
                 continue;
             };
@@ -995,10 +1172,16 @@ impl StructEdits {
         // After every column statement, which is the generator's order: a key
         // and an index want their columns in their final shape, and name them
         // that way.
-        alter.add_indexes = self.added_indexes.iter().map(IndexDraft::index).collect();
+        alter.add_indexes = self
+            .replaced_indexes
+            .values()
+            .chain(&self.added_indexes)
+            .map(IndexDraft::index)
+            .collect();
         alter.add_constraints = self
-            .added_constraints
-            .iter()
+            .replaced_constraints
+            .values()
+            .chain(&self.added_constraints)
             .map(ConstraintDraft::constraint)
             .collect();
 
@@ -1314,11 +1497,13 @@ mod tests {
                     kind: ConstraintKind::PrimaryKey,
                     name: "orders_pk".to_string(),
                     columns: vec!["id".to_string()],
+                    reference: None,
                 },
                 LoadedConstraint {
                     kind: ConstraintKind::ForeignKey,
                     name: "orders_note_fk".to_string(),
                     columns: vec!["note".to_string()],
+                    reference: None,
                 },
             ],
             indexes: vec![
@@ -2344,6 +2529,88 @@ mod tests {
             sql_on(&edits, &structure, &Dialect::MYSQL),
             ["ALTER TABLE app.orders ALTER COLUMN id SET DEFAULT '7'"]
         );
+    }
+
+    /// An edit of a constraint or an index the catalog reported is its drop
+    /// and the add of the edit, each in the batch's own place for it; an edit
+    /// back to what was read is nothing, and a drop mark discards an edit.
+    #[test]
+    fn an_edited_key_is_dropped_and_made_again() {
+        let mut structure = structure();
+        structure.constraints[1].reference = Some(LoadedReference {
+            table: vec!["app".to_string(), "notes".to_string()],
+            columns: vec!["body".to_string()],
+            on_delete: Some(ReferentialAction::Cascade),
+            on_update: None,
+        });
+        let mut edits = StructEdits::new();
+
+        // The foreign key as an edit starts from it: its other side and its
+        // action included.
+        let mut reference = edits
+            .constraint_draft(&structure, 1)
+            .expect("a foreign key");
+        assert_eq!(reference.references, "app.notes");
+        assert_eq!(reference.referenced_columns, "body");
+        assert_eq!(reference.on_delete, Some(ReferentialAction::Cascade));
+        reference.name = "orders_note_fk2".to_string();
+        edits.replace_constraint(&structure, 1, reference);
+
+        let mut index = edits.index_draft(&structure, 0).expect("an index");
+        index.columns.reverse();
+        edits.replace_index(&structure, 0, index);
+
+        assert!(edits.is_constraint_replaced(1));
+        assert!(edits.is_index_replaced(0));
+        assert_eq!(edits.pending_count(), 2);
+        assert_eq!(
+            sql(&edits, &structure),
+            [
+                "ALTER TABLE app.orders DROP CONSTRAINT orders_note_fk",
+                "DROP INDEX app.orders_by_note",
+                "CREATE INDEX orders_by_note ON app.orders (id, note)",
+                "ALTER TABLE app.orders ADD CONSTRAINT orders_note_fk2 FOREIGN KEY (note) \
+                 REFERENCES app.notes (body) ON DELETE CASCADE",
+            ]
+        );
+
+        // Edited back to what was read, it is no edit.
+        let read = ConstraintDraft::of(&structure.constraints[1]).expect("a foreign key");
+        edits.replace_constraint(&structure, 1, read);
+        assert!(!edits.is_constraint_replaced(1));
+
+        // A drop is the later intent, and an edit after it takes the mark off.
+        edits.toggle_index_drop(0);
+        assert!(!edits.is_index_replaced(0));
+        assert_eq!(sql(&edits, &structure), ["DROP INDEX app.orders_by_note"]);
+        let mut unique = edits.index_draft(&structure, 0).expect("an index");
+        unique.unique = true;
+        edits.replace_index(&structure, 0, unique);
+        assert!(!edits.is_index_dropped(0));
+        assert_eq!(
+            sql(&edits, &structure)[1],
+            "CREATE UNIQUE INDEX orders_by_note ON app.orders (note, id)"
+        );
+
+        // A row being added is edited in place.
+        let position = edits.add_index(IndexDraft {
+            name: "ix".to_string(),
+            columns: vec!["qty".to_string()],
+            unique: false,
+        });
+        edits.set_added_index(
+            position,
+            IndexDraft {
+                name: "ix2".to_string(),
+                columns: vec!["qty".to_string()],
+                unique: false,
+            },
+        );
+        assert_eq!(edits.added_indexes()[0].name, "ix2");
+
+        edits.clear();
+        assert!(edits.is_empty());
+        assert!(!edits.is_index_replaced(0));
     }
 
     /// A table being created is followed by its indexes, one statement each,

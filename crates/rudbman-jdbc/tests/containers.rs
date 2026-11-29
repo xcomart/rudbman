@@ -127,8 +127,9 @@ use rudbman_jdbc::{
 // string than the one the application sends.
 use rudbman_sql::{
     ColumnChange, ColumnDef, ColumnOrder, ConstraintDrop, ConstraintKind, Dialect, InsertCell,
-    MovedColumn, TableAlter, TableConstraint, TableCreate, TableEdits, TableIndex, column_clause,
-    column_definitions, format_ddl, plan_alter, plan_create, plan_edits,
+    MovedColumn, ReferentialAction, TableAlter, TableConstraint, TableCreate, TableEdits,
+    TableIndex, column_clause, column_definitions, format_ddl, plan_alter, plan_create, plan_edits,
+    referential_actions,
 };
 
 /// The process-wide JVM, started by whichever test needs it first.
@@ -1951,6 +1952,91 @@ fn restate_whole(server: &Server) {
     }
     // And the key still numbers itself.
     server.exec(&format!("insert into {table} (note) values ('z')"));
+}
+
+on_every_product!(takes_every_referential_action_it_offers => referential_actions_taken);
+
+/// Every `ON DELETE` and `ON UPDATE` action the generator's table says a
+/// product takes, sent to that product: a foreign key made with it, read back
+/// through `imported_keys` as that action, and dropped again.
+///
+/// Read back up to the one ambiguity JDBC has, which is not this file's to
+/// settle: several drivers report `NO ACTION` as `importedKeyRestrict`, and
+/// a product's `RESTRICT` as `NO ACTION`, so the two are taken as one.
+fn referential_actions_taken(server: &Server) {
+    let parent = server.table("rap");
+    let child = server.table("rac");
+    for (table, extra) in [(&parent, None), (&child, Some("pid"))] {
+        let mut create = TableCreate::new(server.parts(table));
+        create
+            .columns
+            .push(ColumnDef::new("id", "integer").with_not_null(true));
+        if let Some(column) = extra {
+            create.columns.push(ColumnDef::new(column, "integer"));
+        }
+        create
+            .constraints
+            .push(TableConstraint::primary_key(["id"]));
+        server.run(&plan_create(&create, server.dialect()).expect("the table plans"));
+    }
+
+    let refuses = |action: ReferentialAction| {
+        matches!(
+            action,
+            ReferentialAction::NoAction | ReferentialAction::Restrict
+        )
+    };
+    let taken = referential_actions(server.dialect());
+    for (event, actions) in [("d", taken.on_delete), ("u", taken.on_update)] {
+        for (at, action) in actions.iter().enumerate() {
+            let name = server.constraint(&child, &format!("_{event}{at}"));
+            let (delete, update) = match event {
+                "d" => (Some(*action), None),
+                _ => (None, Some(*action)),
+            };
+            let mut alter = TableAlter::new(server.parts(&child));
+            alter.add_constraints.push(
+                TableConstraint::foreign_key_to(["pid"], server.parts(&parent), ["id"])
+                    .with_name(name.clone())
+                    .with_actions(delete, update),
+            );
+            let batch = plan_alter(&alter, server.dialect()).expect("the reference plans");
+            server
+                .session
+                .execute(&StatementSpec::new(batch[0].clone()))
+                .unwrap_or_else(|error| {
+                    panic!("{:?} refused {}: {error}", server.product, batch[0])
+                });
+
+            let rows = server.describe("imported_keys", &child);
+            let row = rows
+                .iter()
+                .find(|row| row.get("fk_name").and_then(serde_json::Value::as_str) == Some(&name))
+                .unwrap_or_else(|| panic!("{:?}: no {name} in {rows:?}", server.product));
+            let rule = match event {
+                "d" => "delete_rule",
+                _ => "update_rule",
+            };
+            let read = row
+                .get(rule)
+                .and_then(serde_json::Value::as_i64)
+                .and_then(ReferentialAction::from_jdbc)
+                .unwrap_or_else(|| panic!("{:?}: no {rule} in {row:?}", server.product));
+            assert!(
+                read == *action || (refuses(read) && refuses(*action)),
+                "{:?}: {} read back as {read:?}",
+                server.product,
+                batch[0]
+            );
+
+            let mut alter = TableAlter::new(server.parts(&child));
+            alter.drop_constraints.push(ConstraintDrop {
+                kind: ConstraintKind::ForeignKey,
+                name,
+            });
+            server.run(&plan_alter(&alter, server.dialect()).expect("the drop plans"));
+        }
+    }
 }
 
 // --- ALTER TABLE ... ADD CONSTRAINT ------------------------------------------

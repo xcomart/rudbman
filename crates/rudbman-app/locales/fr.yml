@@ -668,14 +668,22 @@ struct:
   empty: rien ici
   no_constraint_drop: "%{dialect} ne possède aucun ALTER TABLE qui supprime une contrainte."
   no_constraint_add: "%{dialect} ne possède aucun ALTER TABLE qui ajoute une contrainte."
-  new_constraint: Nouvelle contrainte
+  add_key: "Ajouter…"
+  edit_key: "Modifier…"
+  add_constraint_title: "Ajouter une contrainte"
+  edit_constraint_title: "Modifier la contrainte"
+  add_index_title: "Ajouter un index"
+  edit_index_title: "Modifier l’index"
+  key_ok: "OK"
+  key_columns: "Colonnes de la clé"
+  no_key_columns: "Aucune colonne pour l’instant : ajoutez-les dans l’ordre de la clé."
+  add_key_column: "Ajouter une colonne…"
+  action_default: "Par défaut"
+  no_action_clause: "%{dialect} n’a pas cette clause."
   constraint_name: Nom (facultatif)
   references: Table référencée
   referenced_columns: Colonnes référencées (facultatif)
-  add_constraint: Ajouter la contrainte
   indexes: Index
-  new_index: Nouvel index
-  add_index: "Ajouter l'index"
   rename_table: Renommer la table
   new_name: Nouveau nom
   new_table: Nouvelle table

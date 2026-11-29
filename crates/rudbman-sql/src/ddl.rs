@@ -263,10 +263,11 @@
 //!   nothing about how the caller runs one. The batch is a list, it stops at
 //!   the first failure, and how many statements were committed before it
 //!   stopped is a fact the caller reports rather than a promise made here.
-//! * **A foreign key's actions.** [`TableConstraint`] has no `ON DELETE`,
-//!   `ON UPDATE` or match rule, in a `CREATE` or an `ADD` alike: each is a
-//!   per-event choice the products spell and default differently, and leaving
-//!   them out writes the standard's `NO ACTION`, which every product takes.
+//! * **A foreign key's match rule and deferral.** A foreign key carries its
+//!   `ON DELETE` and `ON UPDATE` actions — each product takes a different set,
+//!   a row of `AlterStyle` lists them, and [`referential_actions`] answers
+//!   from it — but not `MATCH FULL` or `DEFERRABLE`, which half the products
+//!   have no word for.
 //! * **A position for an added column.** No `ADD ... FIRST`/`AFTER`: an added
 //!   column goes at the end, and one wanted elsewhere is moved there by the
 //!   column order below, the one way to say it that the products which can
@@ -567,6 +568,80 @@ impl TableAlter {
     }
 }
 
+/// What a foreign key does to the rows that reference a row when that row is
+/// deleted or its key updated: `ON DELETE CASCADE` and its kin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ReferentialAction {
+    /// `NO ACTION`: refuse, at the end of the statement.
+    NoAction,
+    /// `RESTRICT`: refuse, at once.
+    Restrict,
+    /// `CASCADE`: delete the referencing rows, or update their keys.
+    Cascade,
+    /// `SET NULL`: set the referencing columns to NULL.
+    SetNull,
+    /// `SET DEFAULT`: set the referencing columns to their defaults.
+    SetDefault,
+}
+
+impl ReferentialAction {
+    /// Every action, in the order they are offered.
+    pub const ALL: [Self; 5] = [
+        Self::NoAction,
+        Self::Restrict,
+        Self::Cascade,
+        Self::SetNull,
+        Self::SetDefault,
+    ];
+
+    /// The action as SQL spells it after `ON DELETE` or `ON UPDATE`.
+    pub fn keyword(self) -> &'static str {
+        match self {
+            Self::NoAction => "NO ACTION",
+            Self::Restrict => "RESTRICT",
+            Self::Cascade => "CASCADE",
+            Self::SetNull => "SET NULL",
+            Self::SetDefault => "SET DEFAULT",
+        }
+    }
+
+    /// The action a JDBC `DatabaseMetaData` rule code means: `importedKeyCascade`
+    /// is 0, `Restrict` 1, `SetNull` 2, `NoAction` 3 and `SetDefault` 4.
+    pub fn from_jdbc(code: i64) -> Option<Self> {
+        match code {
+            0 => Some(Self::Cascade),
+            1 => Some(Self::Restrict),
+            2 => Some(Self::SetNull),
+            3 => Some(Self::NoAction),
+            4 => Some(Self::SetDefault),
+            _ => None,
+        }
+    }
+}
+
+/// The referential actions a product takes, after `ON DELETE` and after
+/// `ON UPDATE`; see [`referential_actions`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActionsTaken {
+    /// The actions `ON DELETE` takes.
+    pub on_delete: &'static [ReferentialAction],
+    /// The actions `ON UPDATE` takes. Empty on a product with no `ON UPDATE`
+    /// clause at all: Oracle.
+    pub on_update: &'static [ReferentialAction],
+}
+
+/// The referential actions this dialect writes, for a surface that should
+/// offer no others.
+///
+/// The same table the generator refuses by, so the two cannot disagree.
+pub fn referential_actions(dialect: &Dialect) -> ActionsTaken {
+    let style = dialect.vendor().alter_style();
+    ActionsTaken {
+        on_delete: style.on_delete,
+        on_update: style.on_update,
+    }
+}
+
 /// A table-level constraint, written into the `CREATE` that gives it life or
 /// added to a table that exists.
 ///
@@ -603,6 +678,11 @@ pub enum TableConstraint {
     },
     /// A reference to another table.
     ForeignKey {
+        /// What deleting a referenced row does, or `None` for the server's own
+        /// default, which writes no clause.
+        on_delete: Option<ReferentialAction>,
+        /// What updating a referenced key does, or `None` for the default.
+        on_update: Option<ReferentialAction>,
         /// The constraint's name, or `None` to let the server choose one.
         name: Option<String>,
         /// This table's columns that make up the reference.
@@ -667,11 +747,32 @@ impl TableConstraint {
         referenced_columns: impl IntoIterator<Item = impl Into<String>>,
     ) -> Self {
         TableConstraint::ForeignKey {
+            on_delete: None,
+            on_update: None,
             name: None,
             columns: columns.into_iter().map(Into::into).collect(),
             references: references.into_iter().map(Into::into).collect(),
             referenced_columns: referenced_columns.into_iter().map(Into::into).collect(),
         }
+    }
+
+    /// This foreign key with `on_delete` and `on_update` as its actions;
+    /// `None` leaves either to the server. Nothing on the other two kinds.
+    pub fn with_actions(
+        mut self,
+        delete: Option<ReferentialAction>,
+        update: Option<ReferentialAction>,
+    ) -> Self {
+        if let TableConstraint::ForeignKey {
+            on_delete,
+            on_update,
+            ..
+        } = &mut self
+        {
+            *on_delete = delete;
+            *on_update = update;
+        }
+        self
     }
 
     /// Gives the constraint a name, which is the name it will be dropped by.
@@ -870,11 +971,15 @@ pub enum Unsupported {
     /// Moving a column to another place in the table, which only the MySQL
     /// family and Firebird have a statement for.
     ColumnOrder,
+    /// A foreign key's `ON DELETE` or `ON UPDATE` action that the product does
+    /// not take: Oracle has no `ON UPDATE` at all, and no product but
+    /// PostgreSQL, H2, SQLite and CockroachDB takes all five.
+    ReferentialAction,
 }
 
 impl Unsupported {
     /// Every kind, in declaration order.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::ColumnType,
         Self::Nullability,
         Self::Default,
@@ -883,6 +988,7 @@ impl Unsupported {
         Self::ReferenceWithoutColumns,
         Self::TableRename,
         Self::ColumnOrder,
+        Self::ReferentialAction,
     ];
 }
 
@@ -1043,6 +1149,9 @@ impl fmt::Display for DdlError {
                     }
                     Unsupported::TableRename => "rename a table",
                     Unsupported::ColumnOrder => "move a column",
+                    Unsupported::ReferentialAction => {
+                        "write a foreign key with that ON DELETE or ON UPDATE action"
+                    }
                 };
                 let vendor = dialect.vendor();
                 let reason = vendor
@@ -1240,6 +1349,10 @@ pub(crate) struct AlterStyle {
     pub(crate) table_rename: TableRename,
     /// How a column is moved to another place.
     pub(crate) column_move: ColumnMove,
+    /// The actions a foreign key's `ON DELETE` takes here.
+    pub(crate) on_delete: &'static [ReferentialAction],
+    /// The actions its `ON UPDATE` takes here; empty for none at all.
+    pub(crate) on_update: &'static [ReferentialAction],
     /// How a `CREATE INDEX` names the index and its table.
     pub(crate) index_create: IndexCreate,
     /// How an index is dropped.
@@ -1274,6 +1387,8 @@ impl AlterStyle {
         constraints: DropStyle::Named,
         table_rename: TableRename::RenameTo,
         column_move: ColumnMove::None,
+        on_delete: &ReferentialAction::ALL,
+        on_update: &ReferentialAction::ALL,
         index_create: IndexCreate::Bare,
         index_drop: IndexDrop::Qualified,
         reorg: false,
@@ -1488,6 +1603,8 @@ fn table_constraint(
         TableConstraint::ForeignKey {
             references,
             referenced_columns,
+            on_delete,
+            on_update,
             ..
         } => {
             if references.is_empty() || references.iter().any(|part| part.is_empty()) {
@@ -1523,7 +1640,24 @@ fn table_constraint(
             } else {
                 format!(" ({})", column_list(referenced_columns, dialect)?)
             };
-            format!("{prefix}{keyword} ({columns}) REFERENCES {target}{referenced}")
+            let mut actions = String::new();
+            for (event, action, taken) in [
+                ("DELETE", on_delete, style.on_delete),
+                ("UPDATE", on_update, style.on_update),
+            ] {
+                let Some(action) = action else {
+                    continue;
+                };
+                if !taken.contains(action) {
+                    return Err(DdlError::Unsupported {
+                        dialect: *dialect,
+                        what: Unsupported::ReferentialAction,
+                        column: None,
+                    });
+                }
+                actions.push_str(&format!(" ON {event} {}", action.keyword()));
+            }
+            format!("{prefix}{keyword} ({columns}) REFERENCES {target}{referenced}{actions}")
         }
     })
 }
@@ -3550,6 +3684,99 @@ mod tests {
         assert_eq!(
             sql(&alter, &Dialect::MYSQL),
             ["ALTER TABLE orders ADD COLUMN n int COMMENT 'x'"]
+        );
+    }
+
+    /// A foreign key's actions follow its `REFERENCES`, `ON DELETE` first, and a
+    /// product that does not take one refuses it by name.
+    #[test]
+    fn a_foreign_key_writes_the_actions_its_product_takes() {
+        let reference = |delete, update| {
+            let mut alter = orders();
+            alter.add_constraints.push(
+                TableConstraint::foreign_key_to(["cust"], ["customers"], ["id"])
+                    .with_actions(delete, update),
+            );
+            alter
+        };
+        use ReferentialAction::{Cascade, NoAction, Restrict, SetDefault, SetNull};
+        assert_eq!(
+            sql(&reference(Some(Cascade), Some(SetNull)), &Dialect::POSTGRES),
+            [
+                "ALTER TABLE orders ADD FOREIGN KEY (cust) REFERENCES customers (id) \
+                 ON DELETE CASCADE ON UPDATE SET NULL"
+            ]
+        );
+        assert_eq!(
+            sql(&reference(None, Some(Restrict)), &Dialect::MYSQL),
+            [
+                "ALTER TABLE orders ADD FOREIGN KEY (cust) REFERENCES customers (id) ON UPDATE RESTRICT"
+            ]
+        );
+        assert_eq!(
+            sql(&reference(Some(SetNull), None), &Dialect::ORACLE),
+            [
+                r#"ALTER TABLE "orders" ADD FOREIGN KEY ("cust") REFERENCES "customers" ("id") ON DELETE SET NULL"#
+            ]
+        );
+        for (delete, update, dialect) in [
+            (None, Some(Cascade), Dialect::ORACLE),
+            (Some(NoAction), None, Dialect::ORACLE),
+            (Some(SetDefault), None, Dialect::MYSQL),
+            (Some(Restrict), None, Dialect::MSSQL),
+            (None, Some(SetNull), Dialect::DB2),
+        ] {
+            assert_eq!(
+                plan_alter(&reference(delete, update), &dialect),
+                Err(DdlError::Unsupported {
+                    dialect,
+                    what: Unsupported::ReferentialAction,
+                    column: None,
+                }),
+                "{} {delete:?} {update:?}",
+                dialect.name()
+            );
+        }
+
+        // What a surface offers is the same table.
+        assert_eq!(
+            referential_actions(&Dialect::POSTGRES).on_delete,
+            ReferentialAction::ALL
+        );
+        assert!(referential_actions(&Dialect::ORACLE).on_update.is_empty());
+        assert!(
+            !referential_actions(&Dialect::MYSQL)
+                .on_delete
+                .contains(&SetDefault)
+        );
+
+        // And a create writes them in the same place.
+        let mut create = new_orders();
+        create.columns.push(ColumnDef::new("cust", "integer"));
+        create.constraints.push(
+            TableConstraint::foreign_key_to(["cust"], ["customers"], ["id"])
+                .with_actions(Some(Cascade), None),
+        );
+        assert!(
+            create_sql(&create, &Dialect::POSTGRES)
+                .contains("FOREIGN KEY (cust) REFERENCES customers (id) ON DELETE CASCADE")
+        );
+    }
+
+    /// JDBC's rule codes are the five actions, and nothing else is one.
+    #[test]
+    fn a_jdbc_rule_code_is_an_action() {
+        let codes: Vec<_> = (0..=5).map(ReferentialAction::from_jdbc).collect();
+        assert_eq!(
+            codes,
+            [
+                Some(ReferentialAction::Cascade),
+                Some(ReferentialAction::Restrict),
+                Some(ReferentialAction::SetNull),
+                Some(ReferentialAction::NoAction),
+                Some(ReferentialAction::SetDefault),
+                None,
+            ]
         );
     }
 

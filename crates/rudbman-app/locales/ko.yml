@@ -668,14 +668,22 @@ struct:
   empty: 없음
   no_constraint_drop: "%{dialect}에는 제약 조건을 삭제하는 ALTER TABLE이 없습니다."
   no_constraint_add: "%{dialect}에는 제약 조건을 추가하는 ALTER TABLE이 없습니다."
-  new_constraint: 새 제약 조건
+  add_key: "추가…"
+  edit_key: "수정…"
+  add_constraint_title: "제약 조건 추가"
+  edit_constraint_title: "제약 조건 수정"
+  add_index_title: "인덱스 추가"
+  edit_index_title: "인덱스 수정"
+  key_ok: "확인"
+  key_columns: "키 열"
+  no_key_columns: "아직 열이 없습니다. 키 순서대로 추가하세요."
+  add_key_column: "열 추가…"
+  action_default: "기본값"
+  no_action_clause: "%{dialect}에는 이 절이 없습니다."
   constraint_name: 이름(선택)
   references: 참조할 테이블
   referenced_columns: 참조할 열(선택)
-  add_constraint: 제약 조건 추가
   indexes: 인덱스
-  new_index: 새 인덱스
-  add_index: 인덱스 추가
   rename_table: 테이블 이름 변경
   new_name: 새 이름
   new_table: 새 테이블

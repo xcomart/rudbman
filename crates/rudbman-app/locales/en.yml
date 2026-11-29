@@ -1050,30 +1050,43 @@ struct:
   # place of the form, for the reason the toggles above are drawn disabled.
   no_constraint_add: "%{dialect} has no ALTER TABLE that adds a constraint."
 
-  # The form that gives a table a key or a reference: a clause of the CREATE
-  # for a table being created, and an ALTER TABLE … ADD for one that exists.
-  # The three kinds themselves — PRIMARY KEY, UNIQUE, FOREIGN KEY — are the SQL
-  # keywords and carry no keys of their own, exactly as NOT NULL does above.
-  new_constraint: Add a constraint
+  # The toolbar under the constraint list and the index list, and the dialog
+  # its first two buttons open: a key or a reference written into the CREATE
+  # for a table being created, an ALTER TABLE … ADD or a CREATE INDEX for one
+  # that exists, and an edit of one that exists staged as its drop and its
+  # add. The kinds themselves — PRIMARY KEY, UNIQUE, FOREIGN KEY, INDEX,
+  # UNIQUE INDEX — and ON DELETE, ON UPDATE and the actions after them are SQL
+  # and carry no keys, exactly as NOT NULL does above.
+  add_key: Add…
+  edit_key: Edit…
+  add_constraint_title: Add constraint
+  edit_constraint_title: Edit constraint
+  add_index_title: Add index
+  edit_index_title: Edit index
+  key_ok: OK
   # Optional, and it says so: an unnamed constraint is ordinary and common, and
-  # the server names it.
+  # the server names it. An index's name is `name`, since it is required.
   constraint_name: Name (optional)
+  # The key's columns, numbered in key order, each with the move and remove
+  # buttons above, and the dropdown that adds one.
+  key_columns: Key columns
+  no_key_columns: No column yet — add them in key order.
+  add_key_column: Add a column…
   # The other side of a foreign key. Both are free text — the pane has no
   # catalog browser — and both reach the server as they were typed.
   references: Referenced table
   # Left empty means the referenced table's own primary key, which every
   # product accepts as an omitted list.
   referenced_columns: Referenced columns (optional)
-  add_constraint: Add constraint
+  # The first row of the ON DELETE and ON UPDATE dropdowns: no clause, which is
+  # the server's own default. The second line stands in for a dropdown on a
+  # product with no such clause at all — Oracle's ON UPDATE.
+  action_default: Default
+  no_action_clause: "%{dialect} has no such clause."
 
-  # The index table and the form under it. Each index is a CREATE INDEX or a
-  # DROP INDEX of its own. INDEX, UNIQUE INDEX and the UNIQUE checkbox are SQL
-  # keywords and carry no keys, as NOT NULL does above; the name field reuses
-  # `name`, since an index's is required where a constraint's is optional.
+  # The index list. Each index is a CREATE INDEX or a DROP INDEX of its own.
   # Indexes a constraint is built on are listed with the constraint.
   indexes: Indexes
-  new_index: Add an index
-  add_index: Add index
 
   # A bare name: a rename moves a table within its schema, and no product takes
   # a qualified target.

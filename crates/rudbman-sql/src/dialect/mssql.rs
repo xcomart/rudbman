@@ -2,7 +2,9 @@
 
 use super::{DialectId, Syntax, Vendor};
 use crate::block::Family as Block;
-use crate::ddl::{AlterStyle, AttrStyle, ColumnRename, IndexDrop, TableRename, Unsupported};
+use crate::ddl::{
+    AlterStyle, AttrStyle, ColumnRename, IndexDrop, ReferentialAction, TableRename, Unsupported,
+};
 use crate::explain::Explain;
 use crate::format::ddl::Family as Layout;
 use crate::ident::Folding;
@@ -128,8 +130,19 @@ const ALTER: AlterStyle = AlterStyle {
     // An index is named within its table, and a schema-qualified one is not a
     // name SQL Server reads.
     index_drop: IndexDrop::OnTable,
+    // Every action but `RESTRICT`, which T-SQL has no word for.
+    on_delete: &ACTIONS,
+    on_update: &ACTIONS,
     ..AlterStyle::STANDARD
 };
+
+/// The referential actions SQL Server takes, either way.
+const ACTIONS: [ReferentialAction; 4] = [
+    ReferentialAction::NoAction,
+    ReferentialAction::Cascade,
+    ReferentialAction::SetNull,
+    ReferentialAction::SetDefault,
+];
 
 /// A database can be dropped, and every drop says which database its object
 /// sits in.

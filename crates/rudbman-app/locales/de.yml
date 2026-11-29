@@ -668,14 +668,22 @@ struct:
   empty: nichts vorhanden
   no_constraint_drop: "%{dialect} kennt kein ALTER TABLE, das ein Constraint löscht."
   no_constraint_add: "%{dialect} kennt kein ALTER TABLE, das ein Constraint hinzufügt."
-  new_constraint: Neues Constraint
+  add_key: "Hinzufügen…"
+  edit_key: "Bearbeiten…"
+  add_constraint_title: "Constraint hinzufügen"
+  edit_constraint_title: "Constraint bearbeiten"
+  add_index_title: "Index hinzufügen"
+  edit_index_title: "Index bearbeiten"
+  key_ok: "OK"
+  key_columns: "Schlüsselspalten"
+  no_key_columns: "Noch keine Spalte – in Schlüsselreihenfolge hinzufügen."
+  add_key_column: "Spalte hinzufügen…"
+  action_default: "Standard"
+  no_action_clause: "%{dialect} kennt diese Klausel nicht."
   constraint_name: Name (optional)
   references: Referenzierte Tabelle
   referenced_columns: Referenzierte Spalten (optional)
-  add_constraint: Constraint hinzufügen
   indexes: Indizes
-  new_index: Neuer Index
-  add_index: Index hinzufügen
   rename_table: Tabelle umbenennen
   new_name: Neuer Name
   new_table: Neue Tabelle

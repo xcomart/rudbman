@@ -6,7 +6,8 @@
 use super::{DialectId, Syntax, Vendor};
 use crate::block::{BeginRule, Family as Block, Routines};
 use crate::ddl::{
-    AlterStyle, AttrStyle, ColumnMove, ColumnRename, DropStyle, IndexDrop, Unsupported,
+    AlterStyle, AttrStyle, ColumnMove, ColumnRename, DropStyle, IndexDrop, ReferentialAction,
+    Unsupported,
 };
 use crate::explain::Explain;
 use crate::format::ddl::Family as Layout;
@@ -149,8 +150,19 @@ pub(super) const ALTER: AlterStyle = AlterStyle {
     index_drop: IndexDrop::OnTable,
     // `MODIFY COLUMN ... FIRST | AFTER p`, which restates the column.
     column_move: ColumnMove::Restate,
+    // InnoDB parses `SET DEFAULT` and refuses the table that has one.
+    on_delete: &ACTIONS,
+    on_update: &ACTIONS,
     ..AlterStyle::STANDARD
 };
+
+/// The referential actions InnoDB takes, either way.
+const ACTIONS: [ReferentialAction; 4] = [
+    ReferentialAction::NoAction,
+    ReferentialAction::Restrict,
+    ReferentialAction::Cascade,
+    ReferentialAction::SetNull,
+];
 
 /// The schema level is the database, and the server's databases can be
 /// dropped.

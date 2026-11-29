@@ -668,14 +668,22 @@ struct:
   empty: ничего нет
   no_constraint_drop: "В %{dialect} нет ALTER TABLE, удаляющего ограничение."
   no_constraint_add: "В %{dialect} нет ALTER TABLE, добавляющего ограничение."
-  new_constraint: Новое ограничение
+  add_key: "Добавить…"
+  edit_key: "Изменить…"
+  add_constraint_title: "Добавить ограничение"
+  edit_constraint_title: "Изменить ограничение"
+  add_index_title: "Добавить индекс"
+  edit_index_title: "Изменить индекс"
+  key_ok: "ОК"
+  key_columns: "Столбцы ключа"
+  no_key_columns: "Столбцов пока нет — добавьте их в порядке ключа."
+  add_key_column: "Добавить столбец…"
+  action_default: "По умолчанию"
+  no_action_clause: "В %{dialect} нет такого предложения."
   constraint_name: Имя (необязательно)
   references: Целевая таблица
   referenced_columns: Целевые столбцы (необязательно)
-  add_constraint: Добавить ограничение
   indexes: Индексы
-  new_index: Новый индекс
-  add_index: Добавить индекс
   rename_table: Переименовать таблицу
   new_name: Новое имя
   new_table: Новая таблица

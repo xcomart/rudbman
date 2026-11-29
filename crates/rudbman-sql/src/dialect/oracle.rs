@@ -2,7 +2,7 @@
 
 use super::{DialectId, Syntax, Vendor};
 use crate::block::Family as Block;
-use crate::ddl::{AlterStyle, AttrStyle, IndexCreate};
+use crate::ddl::{AlterStyle, AttrStyle, IndexCreate, ReferentialAction};
 use crate::explain::Explain;
 use crate::format::ddl::Family as Layout;
 use crate::ident::Folding;
@@ -120,6 +120,10 @@ const ALTER: AlterStyle = AlterStyle {
     // A bare name puts the index in the session's own schema, which is the
     // table's only when the table is the session user's.
     index_create: IndexCreate::Qualified,
+    // `ON DELETE CASCADE` and `ON DELETE SET NULL`, and no `ON UPDATE` at all:
+    // leaving the clause out is Oracle's one way to say NO ACTION.
+    on_delete: &[ReferentialAction::Cascade, ReferentialAction::SetNull],
+    on_update: &[],
     ..AlterStyle::STANDARD
 };
 

@@ -668,14 +668,22 @@ struct:
   empty: no hay nada
   no_constraint_drop: "%{dialect} no tiene ningún ALTER TABLE que elimine una restricción."
   no_constraint_add: "%{dialect} no tiene ningún ALTER TABLE que añada una restricción."
-  new_constraint: Nueva restricción
+  add_key: "Añadir…"
+  edit_key: "Editar…"
+  add_constraint_title: "Añadir restricción"
+  edit_constraint_title: "Editar restricción"
+  add_index_title: "Añadir índice"
+  edit_index_title: "Editar índice"
+  key_ok: "Aceptar"
+  key_columns: "Columnas de la clave"
+  no_key_columns: "Aún no hay columnas: añádalas en el orden de la clave."
+  add_key_column: "Añadir una columna…"
+  action_default: "Predeterminado"
+  no_action_clause: "%{dialect} no tiene esta cláusula."
   constraint_name: Nombre (opcional)
   references: Tabla referenciada
   referenced_columns: Columnas referenciadas (opcional)
-  add_constraint: Añadir restricción
   indexes: Índices
-  new_index: Nuevo índice
-  add_index: Añadir índice
   rename_table: Cambiar el nombre de la tabla
   new_name: Nuevo nombre
   new_table: Nueva tabla

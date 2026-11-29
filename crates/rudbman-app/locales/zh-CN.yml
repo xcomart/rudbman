@@ -668,14 +668,22 @@ struct:
   empty: 无
   no_constraint_drop: "%{dialect} 没有可删除约束的 ALTER TABLE。"
   no_constraint_add: "%{dialect} 没有可添加约束的 ALTER TABLE。"
-  new_constraint: 添加约束
+  add_key: "添加…"
+  edit_key: "编辑…"
+  add_constraint_title: "添加约束"
+  edit_constraint_title: "编辑约束"
+  add_index_title: "添加索引"
+  edit_index_title: "编辑索引"
+  key_ok: "确定"
+  key_columns: "键列"
+  no_key_columns: "还没有列——请按键的顺序添加。"
+  add_key_column: "添加列…"
+  action_default: "默认"
+  no_action_clause: "%{dialect} 没有此子句。"
   constraint_name: 名称（可选）
   references: 引用的表
   referenced_columns: 引用的列（可选）
-  add_constraint: 添加约束
   indexes: 索引
-  new_index: 添加索引
-  add_index: 添加索引
   rename_table: 重命名表
   new_name: 新名称
   new_table: 新建表

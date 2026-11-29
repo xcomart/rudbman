@@ -6,7 +6,7 @@
 
 use super::{DialectId, Syntax, Vendor};
 use crate::block::{BeginRule, Family as Block, Routines};
-use crate::ddl::{AlterStyle, IndexCreate, TableRename};
+use crate::ddl::{AlterStyle, IndexCreate, ReferentialAction, TableRename};
 use crate::explain::Explain;
 use crate::format::ddl::Family as Layout;
 use crate::ident::Folding;
@@ -133,6 +133,14 @@ const ALTER: AlterStyle = AlterStyle {
     reorg: true,
     // A bare name is qualified by `CURRENT SCHEMA`, not by the table's.
     index_create: IndexCreate::Qualified,
+    // No `SET DEFAULT`, and an `ON UPDATE` that can only refuse.
+    on_delete: &[
+        ReferentialAction::NoAction,
+        ReferentialAction::Restrict,
+        ReferentialAction::Cascade,
+        ReferentialAction::SetNull,
+    ],
+    on_update: &[ReferentialAction::NoAction, ReferentialAction::Restrict],
     ..AlterStyle::STANDARD
 };
 

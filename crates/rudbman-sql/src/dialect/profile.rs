@@ -22,7 +22,7 @@ use super::{Dialect, DialectId, Syntax, Vendor};
 use crate::block::{BeginRule, Family as Block, Routines};
 use crate::ddl::{
     AlterStyle, AttrStyle, ColumnMove, ColumnRename, DropStyle, IndexCreate, IndexDrop,
-    TableRename, Unsupported,
+    ReferentialAction, TableRename, Unsupported,
 };
 use crate::explain::Explain;
 use crate::format::ddl::Family as Layout;
@@ -252,6 +252,8 @@ pub struct AlterSpec {
     pub check_drop: Option<String>,
     pub table_rename: Option<TableRenameSpec>,
     pub column_move: Option<ColumnMoveSpec>,
+    pub on_delete: Option<Vec<ReferentialActionSpec>>,
+    pub on_update: Option<Vec<ReferentialActionSpec>>,
     pub index_create: Option<IndexCreateSpec>,
     pub index_drop: Option<IndexDropSpec>,
     pub reorg: Option<bool>,
@@ -286,6 +288,49 @@ pub enum ConstraintDrops {
     Named,
     PerKind,
     Rebuild,
+}
+
+/// A foreign key's referential action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(missing_docs)]
+pub enum ReferentialActionSpec {
+    NoAction,
+    Restrict,
+    Cascade,
+    SetNull,
+    SetDefault,
+}
+
+impl ReferentialActionSpec {
+    fn action(self) -> ReferentialAction {
+        match self {
+            Self::NoAction => ReferentialAction::NoAction,
+            Self::Restrict => ReferentialAction::Restrict,
+            Self::Cascade => ReferentialAction::Cascade,
+            Self::SetNull => ReferentialAction::SetNull,
+            Self::SetDefault => ReferentialAction::SetDefault,
+        }
+    }
+
+    fn of(action: ReferentialAction) -> Self {
+        match action {
+            ReferentialAction::NoAction => Self::NoAction,
+            ReferentialAction::Restrict => Self::Restrict,
+            ReferentialAction::Cascade => Self::Cascade,
+            ReferentialAction::SetNull => Self::SetNull,
+            ReferentialAction::SetDefault => Self::SetDefault,
+        }
+    }
+}
+
+/// A profile's list of actions, as the `'static` slice a style row holds.
+fn actions(spec: &[ReferentialActionSpec]) -> &'static [ReferentialAction] {
+    Box::leak(
+        spec.iter()
+            .map(|action| action.action())
+            .collect::<Vec<_>>()
+            .into_boxed_slice(),
+    )
 }
 
 /// How a column is moved to another place in its table.
@@ -900,6 +945,12 @@ fn alter_over(id: &str, spec: &AlterSpec, base: &AlterStyle) -> Result<AlterStyl
             TableRenameSpec::None => TableRename::None,
         };
     }
+    if let Some(list) = &spec.on_delete {
+        out.on_delete = actions(list);
+    }
+    if let Some(list) = &spec.on_update {
+        out.on_update = actions(list);
+    }
     if let Some(value) = spec.column_move {
         out.column_move = match value {
             ColumnMoveSpec::None => ColumnMove::None,
@@ -1436,6 +1487,20 @@ impl ProfileSpec {
                         TableRename::SpRename => TableRenameSpec::SpRename,
                         TableRename::None => TableRenameSpec::None,
                     }),
+                    on_delete: Some(
+                        alter
+                            .on_delete
+                            .iter()
+                            .map(|a| ReferentialActionSpec::of(*a))
+                            .collect(),
+                    ),
+                    on_update: Some(
+                        alter
+                            .on_update
+                            .iter()
+                            .map(|a| ReferentialActionSpec::of(*a))
+                            .collect(),
+                    ),
                     column_move: Some(match alter.column_move {
                         ColumnMove::None => ColumnMoveSpec::None,
                         ColumnMove::Restate => ColumnMoveSpec::Restate,
