@@ -166,17 +166,26 @@ bastion host can see.
 | **Key file** | For **Private key**: an OpenSSH or PKCS#8 PEM key. A leading `~` is the home directory of whoever runs rudbman. |
 | **Key passphrase** / **Bastion password** | Masked, and kept in the keychain like the database password. |
 | **Database** | The database's host and port *as the bastion sees them*, for example `db.internal` and `5432`. |
+| **Jump hosts** | Optional. SSH hosts to pass through before the bastion, in order, as OpenSSH's `ProxyJump` does. **Add jump host** adds a row of host, port, user and **Authentication** — the same three methods as the bastion, each with its own key file and secret — and **Remove** takes one out. |
 
 rudbman binds a free port on `127.0.0.1` — never on every interface — and
 points the driver there, so the database host and port in the URL are replaced
 with the tunnel's. A URL with no host and port to replace, such as an SQLite
 file, cannot go through a tunnel. The bastion is asked for no terminal, so a
-jump host whose login shell is `nologin` works. A single bastion is supported;
-chains of jump hosts are not.
+jump host whose login shell is `nologin` works.
+
+With jump hosts, rudbman connects to the first one, logs in to each in turn
+through the one before it, and the last one opens the connection to the
+bastion. Each jump host is named as the host before it sees it, and the
+bastion as the last jump host sees it. Up to eight jump hosts fit in a profile.
+Two connections whose bastion, jump hosts and database are the same — and that
+log in to each of them the same way — share one tunnel.
 
 Host keys are trusted on first use and kept in rudbman's own `known_hosts`
-file, not in `~/.ssh/known_hosts`. An unknown key is refused with its full
-fingerprint shown, and **Trust this key** (after **Test**) or **Trust the key
+file, not in `~/.ssh/known_hosts`. Every jump host's key is checked as the
+bastion's is, under its own host and port, one host at a time in the order they
+are reached. An unknown key is refused with its full fingerprint and the host
+it came from shown, and **Trust this key** (after **Test**) or **Trust the key
 and reconnect** (on a failed tab) adds it. A key that *changed* is refused with
 no button to accept it: if the change is expected, remove the old line from
 `known_hosts` by hand.
@@ -226,21 +235,32 @@ beside it — asks **Keep editing**, **Discard** or **Save**.
 
 **Drivers…** turns the connection dialog into the driver manager. A driver
 definition is a name, the driver class, a URL template, a default port, a SQL
-dialect, a Maven coordinate and the JAR files.
+dialect, a Maven coordinate and the JAR files. Each driver is drawn with its
+product's logo, in the manager's list and in the connection dialog's
+**Driver** picker.
 
 Eight products are defined out of the box, each with the dialect rudbman uses
 for its highlighting, quoting, paging and DDL:
 
 | Driver | Maven coordinate | URL template | Port |
 | --- | --- | --- | --- |
-| H2 | `com.h2database:h2:2.3.232` | `jdbc:h2:tcp://{host}:{port}/{database}` | 9092 |
-| PostgreSQL | `org.postgresql:postgresql:42.7.4` | `jdbc:postgresql://{host}:{port}/{database}` | 5432 |
-| MySQL | `com.mysql:mysql-connector-j:9.1.0` | `jdbc:mysql://{host}:{port}/{database}` | 3306 |
-| MariaDB | `org.mariadb.jdbc:mariadb-java-client:3.5.1` | `jdbc:mariadb://{host}:{port}/{database}` | 3306 |
-| SQLite | `org.xerial:sqlite-jdbc:3.47.1.0` | `jdbc:sqlite:{file}` | — |
-| Oracle Thin | `com.oracle.database.jdbc:ojdbc11:23.6.0.24.10` | `jdbc:oracle:thin:@//{host}:{port}/{service}` | 1521 |
-| Microsoft SQL Server | `com.microsoft.sqlserver:mssql-jdbc:12.8.1.jre11` | `jdbc:sqlserver://{host}:{port};databaseName={database}` | 1433 |
+| H2 | `com.h2database:h2:2.5.252` | `jdbc:h2:tcp://{host}:{port}/{database}` | 9092 |
+| PostgreSQL | `org.postgresql:postgresql:42.7.15` | `jdbc:postgresql://{host}:{port}/{database}` | 5432 |
+| MySQL | `com.mysql:mysql-connector-j:26.10.0` | `jdbc:mysql://{host}:{port}/{database}` | 3306 |
+| MariaDB | `org.mariadb.jdbc:mariadb-java-client:4.0.0` | `jdbc:mariadb://{host}:{port}/{database}` | 3306 |
+| SQLite | `org.xerial:sqlite-jdbc:3.54.1.0` | `jdbc:sqlite:{file}` | — |
+| Oracle Thin | `com.oracle.database.jdbc:ojdbc11:23.26.4.0.0` | `jdbc:oracle:thin:@//{host}:{port}/{service}` | 1521 |
+| Microsoft SQL Server | `com.microsoft.sqlserver:mssql-jdbc:13.6.2.jre11` | `jdbc:sqlserver://{host}:{port};databaseName={database}` | 1433 |
 | IBM Db2 | `com.ibm.db2:jcc:12.1.5.0` | `jdbc:db2://{host}:{port}/{database}` | 50000 |
+
+Three more come as [dialect profiles](#dialect-profiles), and join the list the
+first time rudbman starts with them:
+
+| Driver | Maven coordinate | URL template | Port |
+| --- | --- | --- | --- |
+| TiDB | `com.mysql:mysql-connector-j:26.10.0` | `jdbc:mysql://{host}:{port}/{database}` | 4000 |
+| CockroachDB | `org.postgresql:postgresql:42.7.15` | `jdbc:postgresql://{host}:{port}/{database}` | 26257 |
+| Firebird | `org.firebirdsql.jdbc:jaybird:6.0.7` | `jdbc:firebird://{host}:{port}/{database}?encoding=UTF8` | 3050 |
 
 None of them comes with its JAR. To give a driver one:
 
@@ -272,6 +292,88 @@ leaves without saving them.
 > **H2 embedded.** The H2 template reaches an H2 server. For a database file,
 > edit the profile's **URL** to `jdbc:h2:file:/path/to/db`.
 
+### Dialect profiles
+
+A dialect profile describes a database product rudbman has no built-in support
+for, on top of one it has: a YAML file, `<id>.yml`, in the `dialects` folder
+of the [configuration directory](#the-configuration-directory). It says how the
+product's SQL differs from its base — keywords, paging, `ALTER TABLE`
+spellings — how its catalog is read, and the driver definition it brings.
+rudbgen reads the same files.
+
+rudbman ships three: **TiDB** on MySQL, **CockroachDB** on PostgreSQL and
+**Firebird** on generic SQL. Some things their products cannot do: TiDB has no
+triggers or stored routines, CockroachDB will not drop a primary key on its
+own, and Firebird cannot rename a table. rudbman refuses the last with a
+sentence that says so, as it does for the
+[built-in products](#what-each-database-cannot-do); the server refuses the
+others.
+
+In the driver manager, the **Dialect** picker lists the built-in dialects, then
+every profile as "*name* — profile *file*". Under it a line says what the
+chosen profile stands on and where it was read from; one that did not load
+says why, and its drivers use generic SQL until it is fixed — the list marks
+such a driver *profile did not load*. **Open folder** opens the `dialects`
+folder, and **Export…** writes the chosen dialect out as a profile, to start a
+product like it from. The folder is read again whenever the driver manager
+opens.
+
+A new release may carry a newer version of a shipped profile. A file you have
+not changed is replaced by it; one you have changed is kept, and the newer
+version is written beside it as `<file>.new`, which the picker points out —
+take what you want of it, then delete it. A shipped file you delete stays
+deleted.
+
+#### Writing a profile
+
+Save a file like this as `acme.yml` in the `dialects` folder, and open the
+driver manager:
+
+```yaml
+api: 1
+name: Acme DB
+base: postgres                 # the dialect it stands on, or another profile
+sql:
+  page_clause: "LIMIT {limit} OFFSET {offset}"
+bridge:
+  detect: [acme]               # words of the server's product name
+driver:
+  class: com.acme.jdbc.Driver
+  maven: com.acme:acme-jdbc:1.2.3
+  url_template: "jdbc:acme://{host}:{port}/{database}"
+  default_port: 5555
+  icon: acme.svg               # an image beside the profile, or a logo's name
+```
+
+A key the format does not have, or a value of the wrong kind, keeps the
+profile from loading, and the line under the picker gives the file and the
+line. Everything a profile can say is in the
+[profile format](dialect-profiles.md#4-the-profile-format).
+
+#### Scripts
+
+What a profile cannot say as data, a Groovy script beside it can
+(`bridge.script`). A script runs with rudbman's rights — it can read your
+files and see every open connection — so it runs only once you allow it. The
+line under the picker says whether the chosen profile's script runs.
+**Allow script…** shows the script's path and asks; **Allow and run it** allows
+that version of the file, and **Keep it off** leaves it off. **Turn off** stops
+an allowed one. A script that changes asks again, and until it is allowed the
+profile's sessions use the rest of the profile without it. The scripts rudbman
+ships are allowed as shipped.
+
+The first session that runs a script downloads the Groovy runtime from Maven
+Central into the `drivers` folder.
+
+#### Logos
+
+`icon` names a logo rudbman ships — `mysql`, `postgresql`, `tidb`,
+`cockroachdb`, `firebird`, `db2` and the rest — or an image file: PNG, JPEG,
+WebP, GIF, BMP, ICO or SVG, by an absolute path or one relative to the
+`dialects` folder. A file is read again when it changes. One that cannot be
+read as an image gives way to the definition's own icon or the dialect's logo,
+and the driver manager says so.
+
 ### Connecting, and when it fails
 
 **Connect** opens a tab at once, in front, and its work area says
@@ -299,8 +401,8 @@ says why in its work area: the whole message, a one-line hint, and
   fix made with **Edit connection…** is picked up;
 - **Edit connection…** — opens the connection dialog on the profile;
 - **Copy message** — puts the error on the clipboard;
-- **Trust the key and reconnect** — only when the bastion's host key is not
-  trusted yet.
+- **Trust the key and reconnect** — only when the host key of the bastion, or
+  of a jump host before it, is not trusted yet.
 
 When the tab still has work tabs open, the same message is a band above them,
 so nothing you had open is closed. The dot in front of the tab's name is green
@@ -308,8 +410,8 @@ while connected and red when it failed or ended.
 
 ### Passwords and the keychain
 
-Passwords and the tunnel's password or key passphrase are kept in the
-operating system's keychain — Windows Credential Manager, the macOS Keychain,
+Passwords and the tunnel's passwords or key passphrases — the bastion's and
+each jump host's — are kept in the operating system's keychain — Windows Credential Manager, the macOS Keychain,
 or the Secret Service (GNOME Keyring, KWallet) on Linux — under the service
 name `rudbman`. They are never written to disk by rudbman. If no keychain is
 available, a notice says so at start-up: saved passwords cannot be read, and
@@ -917,7 +1019,8 @@ selects all) and right-click:
 ### Editing a table's structure
 
 **Edit structure** — from the explorer's menu or the detail panel — opens a
-table's columns and constraints in a pane that writes `ALTER TABLE` for you.
+table's columns, constraints and indexes in a pane that writes `ALTER TABLE`,
+`CREATE INDEX` and `DROP INDEX` for you.
 
 - **Columns** lists every column with its type, nullability, default and
   state. Pick one and change it in the **Selected column** form under the
@@ -925,8 +1028,38 @@ table's columns and constraints in a pane that writes `ALTER TABLE` for you.
   NULL**. A type or a default is your own SQL, passed through as typed.
 - **Add column** adds one; **Drop** marks an existing one to be dropped
   (**Keep** takes the mark off), and **Remove** takes back an added one.
+- **Move up** and **Move down**, under the selected column's fields, move it
+  one place. An existing table's columns can be moved on MySQL, MariaDB, TiDB
+  and Firebird; a new table's on every product. The batch moves as few
+  columns as it can.
 - **Constraints** lists the primary key, unique constraints and foreign keys,
-  each of which can be dropped.
+  and **Indexes** the indexes no constraint is built on — the index behind a
+  key or a foreign key goes with it. A unique index made by
+  `CREATE UNIQUE INDEX` is listed under **Indexes**, except on MySQL, MariaDB,
+  TiDB and CockroachDB, which drop a unique constraint as its index anyway and
+  list every unique index under **Constraints**.
+- Pick a row and use the toolbar under the list: **Add…** and **Edit…** (or a
+  double click) open the constraint or index dialog, and **Drop** marks the
+  row to be dropped (**Keep** takes the mark off; on a row you added,
+  **Remove** takes it back). The last column says what is staged: *new*,
+  *changed* or *to drop*.
+- The dialog has a **Name** — optional for a constraint, required for an
+  index — and, for a new constraint, its kind: **PRIMARY KEY**, **UNIQUE** or
+  **FOREIGN KEY**. **Key columns** lists the key's columns numbered in key
+  order: **Add a column…** appends one, and **Move up**, **Move down** and
+  **Remove** beside each put them in order. A column you rename in the same
+  batch is offered by its new name. An index has **UNIQUE**; a foreign key
+  has the **Referenced table**, its **Referenced columns** (or leave them
+  empty for its primary key), and **ON DELETE** and **ON UPDATE**, which offer
+  only the actions the database takes. **OK** stages it, once it has a column
+  — and an index a name, a foreign key a table.
+- Editing a constraint or an index that exists stages its drop and its
+  creation again, since no database alters one in place; the dialog starts
+  from all of it, a foreign key's actions included. Drops come before any
+  column change and creations after every one, so a key or an index can
+  cover a column the same batch adds, renames or makes NOT NULL. An index
+  over an expression, in descending order or with a `WHERE` is not offered;
+  write it in a query tab.
 - **Rename table** gives the table a new name in the same schema.
 - **Statements** shows the batch your changes would send, recomputed as you
   type, or — in red — why a change cannot be written for this product.
@@ -937,23 +1070,29 @@ whatever the client asks, so rudbman runs the batch with auto-commit on, stops
 at the first statement that fails, and says how many before it were committed.
 Either way, the pane then reads the table again.
 
+**Drop table…** in the pane's header opens the same confirmation as the
+explorer's **Drop table…**: it shows the `DROP TABLE` statement and runs it
+only once you type the table's name back. Discard any staged changes first.
+Once the table is dropped — from the pane or the explorer — its open structure,
+data and detail tabs close, except one still holding unapplied changes.
+
 ### Creating a table
 
 **New table** — on a schema, a catalog or a Tables folder — opens the same pane
 in create mode, titled "New table in *schema*":
 
 1. Give the **Table name**.
-2. **Add column** for each column, filling in the form.
-3. Under **Add a constraint**, pick **PRIMARY KEY**, **UNIQUE** or **FOREIGN
-   KEY**, tick the columns in the order you want them, optionally name it,
-   and for a foreign key give the **Referenced table** (and its columns, or
-   leave them empty for its primary key). **Add constraint** stages it.
+2. **Add column** for each column, filling in the form; **Move up** and
+   **Move down** put them in the order the table should have.
+3. **Add…** under **Constraints** for a key or a foreign key, and under
+   **Indexes** for an index, filling in the dialog as above. Each index is a
+   `CREATE INDEX` of its own, sent right after the `CREATE TABLE`.
 4. **Create table**.
 
-Creating a table is the one place a constraint is born: once the table exists,
-the pane can drop constraints but not add them. A create that fails keeps what
-you typed. One that succeeds turns the pane into the structure editor of the
-new table and refreshes the schema in the explorer.
+A create whose `CREATE TABLE` fails keeps what you typed. Once the table is
+made — the whole batch ran, or an index after it was refused — the pane turns
+into the structure editor of the new table and the explorer refreshes the
+schema.
 
 ### What each database cannot do
 
@@ -962,17 +1101,28 @@ rather than sent and rejected:
 
 - **SQLite** can add, drop and rename columns and rename the table — nothing
   else. A changed type, nullability or default would need the table rebuilt,
-  and constraints cannot be dropped.
+  and an existing table's constraints can be neither dropped nor added (a new
+  table still takes them).
 - **SQL Server** keeps a default as a separately named constraint the catalog
   does not report, so an existing column's default cannot be changed here.
 - **MySQL and MariaDB** need a new foreign key's referenced columns spelled
-  out.
+  out. They move, retype and rename a column by restating its whole
+  definition, so rudbman reads each column from the server's own
+  `SHOW CREATE TABLE`: **Type** shows the type as the server writes it (an
+  `enum('a','b')`, a character set and collation), and what the form has no
+  field for — `AUTO_INCREMENT`, a comment, `ON UPDATE` — goes with the column
+  through every change. If that definition cannot be read, moving, retyping or
+  renaming the column is refused; changing only its default still works. The
+  index they make for a foreign key goes by the key's name and is
+  not listed; for a key made without a name they name it after its column,
+  so it is listed, and dropping it is refused while the key stands.
 - **Db2** puts a table into *reorg pending* after a changed type or
   nullability or a dropped column; rudbman ends such a batch with
   `CALL SYSPROC.ADMIN_CMD('REORG TABLE …')` so the table takes writes again.
 
-Not supported anywhere: adding a constraint or an index to an existing table,
-dropping a table, reordering columns, and check constraints.
+An existing table's columns can be moved only on MySQL, MariaDB, TiDB and
+Firebird; anywhere else the table would have to be rebuilt. Not supported
+anywhere: check constraints.
 
 ## ERD diagrams
 
@@ -1448,8 +1598,9 @@ typing and <kbd>Ctrl</kbd>+<kbd>V</kbd> work as in a data tab.
 | `settings.json` | The [settings](#settingsjson) |
 | `connections.json` | The connection profiles — never a password |
 | `drivers.json` | The driver definitions |
-| `drivers/` | Driver JARs downloaded from Maven Central |
-| `known_hosts` | The SSH bastions' host keys |
+| `drivers/` | Driver JARs downloaded from Maven Central, and the Groovy runtime profile scripts run on |
+| `dialects/` | [Dialect profiles](#dialect-profiles), their scripts and images; `shipped.json` records what rudbman wrote there, and `allowed.json` the scripts you allowed |
+| `known_hosts` | The host keys of the SSH bastions and jump hosts |
 | `themes/`, `editor-themes/` | Themes of your own |
 | `workspaces/<profile-id>.json` | Each profile's tabs, layout and SQL drafts |
 | `history/<profile-id>.json` | Each profile's query history |
@@ -1533,9 +1684,9 @@ RUST_LOG=info rudbman
 
 - A backup is replayed with the product's own client, not in a query tab.
 - A query result can be updated and deleted from, never inserted into.
-- The structure editor cannot add a constraint or an index to an existing
-  table, drop a table, reorder columns, or touch check constraints.
-- One SSH bastion per connection; no chains of jump hosts.
+- The structure editor moves an existing table's columns only on MySQL,
+  MariaDB, TiDB and Firebird, cannot touch check constraints, and makes an
+  index only over plain columns, in ascending order.
 - Db2 has no explain plan.
 - A `;` inside a quoted identifier (`"a;b"`) splits a statement in the editor
   even though the database would not.

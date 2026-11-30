@@ -284,6 +284,12 @@ connect:
   tunnel_passphrase: Passphrase des Schlüssels
   tunnel_remote: Datenbank
   tunnel_hint: Die Datenbank wird so benannt, wie der Bastion-Host sie sieht. rudbman bindet einen freien lokalen Port und verbindet den Treiber damit.
+  jumps: "Jump-Hosts"
+  jumps_hint: "Hosts, die vor dem Bastion-Host der Reihe nach durchlaufen werden. rudbman meldet sich nacheinander an jedem an, und der letzte öffnet die Verbindung zum Bastion-Host. Leer lassen, um den Bastion-Host direkt zu erreichen."
+  jump_host: "Jump-Host %{number}"
+  jump_password: "Passwort"
+  jump_remove: "Entfernen"
+  jump_add: "Jump-Host hinzufügen"
 
   hide_hint: "Namen, die der Explorer-Baum auslässt. Ein regulärer Ausdruck pro Zeile, verglichen mit dem ganzen Namen, ohne Groß-/Kleinschreibung. Eine Katalog- oder Schemaebene, in der nur ein Eintrag bleibt, wird übersprungen."
   hide_catalogs: "Kataloge"
@@ -355,6 +361,36 @@ driver:
   url_template: URL-Vorlage
   default_port: Standardport
   dialect: Dialekt
+  dialect_generic: "Generisches SQL"
+  dialect_profile: "%{name} — Profil %{file}"
+  dialect_profile_failed: "%{file} — Profil, das nicht geladen wurde"
+  dialect_unknown: "%{name} — unbekannt"
+  dialect_profile_hint: "Ein Profil auf Basis von %{base}, gelesen aus %{path}."
+  dialect_profile_failed_hint: "%{path} wurde nicht geladen, daher verwendet dieser Treiber generisches SQL: %{error}"
+  dialect_profile_pending: "Eine neuere Version dieses Profils wurde mit rudbman ausgeliefert und liegt daneben als %{files}. Übernehmen Sie daraus, was Sie brauchen, und löschen Sie sie dann."
+  dialect_unknown_hint: "Es gibt keinen Dialekt und kein Profil namens „%{name}“, daher verwendet dieser Treiber generisches SQL."
+  dialect_profiles_problem: "Die Dialektprofile konnten nicht alle gelesen werden: %{error}"
+  icon_unreadable: "Das Symbol %{path} konnte nicht als Bild gelesen werden; an seiner Stelle wird ein anderes gezeigt."
+  dialect_export: "Exportieren…"
+  dialect_folder: "Ordner öffnen"
+  dialect_exported: "Der Dialekt wurde nach %{path} geschrieben."
+  dialect_export_failed: "Der Dialekt konnte nicht exportiert werden: %{error}"
+  dialect_folder_failed: "Der Profilordner konnte nicht geöffnet werden: %{error}"
+  dialect_failed_row: "Profil nicht geladen"
+  dialect_script_on: "Sein Skript %{file} ist erlaubt und läuft in den Sitzungen dieses Treibers."
+  dialect_script_off: "Sein Skript %{file} ist aus: Es ist neu oder hat sich geändert, seit es erlaubt wurde. Sitzungen nutzen den Rest des Profils ohne das Skript."
+  dialect_script_allow: "Skript erlauben…"
+  dialect_script_disallow: "Ausschalten"
+  dialect_script_trust_title: "Das Skript von %{name} erlauben?"
+  dialect_script_trust_file: "Skript: %{file}"
+  dialect_script_trust_path: "Pfad: %{path}"
+  dialect_script_trust_warning: "Ein Skript läuft mit den Rechten von rudbman: Es kann Ihre Dateien lesen und ändern, auf das Netzwerk zugreifen und jede offene Verbindung samt Passwort sehen. Erlauben Sie es nur, wenn Sie seiner Herkunft vertrauen."
+  dialect_script_trust_version: "Erlaubt wird diese Version der Datei; ändert sie sich, fragt rudbman erneut."
+  dialect_script_trust_refuse: "Ausgeschaltet lassen"
+  dialect_script_trust_confirm: "Erlauben und ausführen"
+  dialect_script_allowed: "Das Skript %{file} ist erlaubt; ab jetzt geöffnete Sitzungen führen es aus."
+  dialect_script_turned_off: "Das Skript %{file} ist aus; ab jetzt geöffnete Sitzungen laufen ohne es."
+  dialect_script_failed: "Die Liste der erlaubten Skripte konnte nicht gespeichert werden: %{error}"
   maven: Maven-Koordinate
   jars: JAR-Dateien
   add_jar: JAR hinzufügen…
@@ -623,15 +659,31 @@ struct:
   no_selection: Wählen Sie oben eine Spalte, um sie zu bearbeiten.
   name: Name
   has_default: Hat eine Vorgabe
+  move_up: "Nach oben"
+  move_down: "Nach unten"
+  no_column_move: "%{dialect} hat kein ALTER TABLE, das eine Spalte verschiebt."
+  no_column_definition: "Die Definition dieser Tabelle konnte nicht vom Server gelesen werden; ihre Spalten lassen sich daher nicht verschieben, ohne zu verlieren, was dieser Bereich nicht zeigt."
   constraints: Constraints
   kind: Art
   empty: nichts vorhanden
   no_constraint_drop: "%{dialect} kennt kein ALTER TABLE, das ein Constraint löscht."
-  new_constraint: Neues Constraint
+  no_constraint_add: "%{dialect} kennt kein ALTER TABLE, das ein Constraint hinzufügt."
+  add_key: "Hinzufügen…"
+  edit_key: "Bearbeiten…"
+  add_constraint_title: "Constraint hinzufügen"
+  edit_constraint_title: "Constraint bearbeiten"
+  add_index_title: "Index hinzufügen"
+  edit_index_title: "Index bearbeiten"
+  key_ok: "OK"
+  key_columns: "Schlüsselspalten"
+  no_key_columns: "Noch keine Spalte – in Schlüsselreihenfolge hinzufügen."
+  add_key_column: "Spalte hinzufügen…"
+  action_default: "Standard"
+  no_action_clause: "%{dialect} kennt diese Klausel nicht."
   constraint_name: Name (optional)
   references: Referenzierte Tabelle
   referenced_columns: Referenzierte Spalten (optional)
-  add_constraint: Constraint hinzufügen
+  indexes: Indizes
   rename_table: Tabelle umbenennen
   new_name: Neuer Name
   new_table: Neue Tabelle

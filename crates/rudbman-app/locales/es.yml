@@ -284,6 +284,12 @@ connect:
   tunnel_passphrase: Frase de contraseña de la clave
   tunnel_remote: Base de datos
   tunnel_hint: La base de datos se nombra tal como la ve el bastión. rudbman abre un puerto local libre y conecta el controlador a ese puerto.
+  jumps: "Hosts de salto"
+  jumps_hint: "Hosts que se atraviesan, en orden, antes del bastión. rudbman inicia sesión en cada uno por turno, y el último abre la conexión con el bastión. Déjalo vacío para conectar directamente con el bastión."
+  jump_host: "Host de salto %{number}"
+  jump_password: "Contraseña"
+  jump_remove: "Quitar"
+  jump_add: "Añadir host de salto"
 
   hide_hint: "Nombres que el árbol del explorador omite. Una expresión regular por línea, comparada con el nombre completo, sin distinguir mayúsculas. Un nivel de catálogo o esquema que queda con un solo elemento se omite."
   hide_catalogs: "Catálogos"
@@ -355,6 +361,36 @@ driver:
   url_template: Plantilla de URL
   default_port: Puerto predeterminado
   dialect: Dialecto
+  dialect_generic: "SQL genérico"
+  dialect_profile: "%{name} — perfil %{file}"
+  dialect_profile_failed: "%{file} — perfil que no se cargó"
+  dialect_unknown: "%{name} — desconocido"
+  dialect_profile_hint: "Un perfil basado en %{base}, leído de %{path}."
+  dialect_profile_failed_hint: "%{path} no se cargó, así que este controlador usa SQL genérico: %{error}"
+  dialect_profile_pending: "Una versión más reciente de este perfil llegó con rudbman y espera a su lado como %{files}. Incorpore al perfil lo que necesite y luego elimínela."
+  dialect_unknown_hint: "No hay ningún dialecto ni perfil llamado «%{name}», así que este controlador usa SQL genérico."
+  dialect_profiles_problem: "No se pudieron leer todos los perfiles de dialecto: %{error}"
+  icon_unreadable: "No se pudo leer el icono %{path} como imagen; se muestra otro en su lugar."
+  dialect_export: "Exportar…"
+  dialect_folder: "Abrir carpeta"
+  dialect_exported: "El dialecto se escribió en %{path}."
+  dialect_export_failed: "No se pudo exportar el dialecto: %{error}"
+  dialect_folder_failed: "No se pudo abrir la carpeta de perfiles: %{error}"
+  dialect_failed_row: "el perfil no se cargó"
+  dialect_script_on: "Su script %{file} está permitido y se ejecuta en las sesiones de este controlador."
+  dialect_script_off: "Su script %{file} está desactivado: es nuevo o ha cambiado desde que se permitió. Las sesiones usan el resto del perfil sin él."
+  dialect_script_allow: "Permitir script…"
+  dialect_script_disallow: "Desactivar"
+  dialect_script_trust_title: "¿Permitir el script de %{name}?"
+  dialect_script_trust_file: "Script: %{file}"
+  dialect_script_trust_path: "Ruta: %{path}"
+  dialect_script_trust_warning: "Un script se ejecuta con los permisos de rudbman: puede leer y modificar sus archivos, acceder a la red y ver cada conexión abierta y su contraseña. Permítalo solo si confía en su procedencia."
+  dialect_script_trust_version: "Lo que se permite es esta versión del archivo; si cambia, rudbman vuelve a preguntar."
+  dialect_script_trust_refuse: "Dejarlo desactivado"
+  dialect_script_trust_confirm: "Permitir y ejecutar"
+  dialect_script_allowed: "El script %{file} está permitido; las sesiones que se abran a partir de ahora lo ejecutan."
+  dialect_script_turned_off: "El script %{file} está desactivado; las sesiones que se abran a partir de ahora no lo ejecutan."
+  dialect_script_failed: "No se pudo guardar la lista de scripts permitidos: %{error}"
   maven: Coordenada Maven
   jars: Archivos JAR
   add_jar: Añadir un JAR…
@@ -623,15 +659,31 @@ struct:
   no_selection: Elige arriba una columna para editarla.
   name: Nombre
   has_default: Tiene un valor predeterminado
+  move_up: "Subir"
+  move_down: "Bajar"
+  no_column_move: "%{dialect} no tiene un ALTER TABLE que mueva una columna."
+  no_column_definition: "No se pudo leer del servidor la definición de esta tabla, así que sus columnas no se pueden mover sin perder lo que este panel no muestra."
   constraints: Restricciones
   kind: Clase
   empty: no hay nada
   no_constraint_drop: "%{dialect} no tiene ningún ALTER TABLE que elimine una restricción."
-  new_constraint: Nueva restricción
+  no_constraint_add: "%{dialect} no tiene ningún ALTER TABLE que añada una restricción."
+  add_key: "Añadir…"
+  edit_key: "Editar…"
+  add_constraint_title: "Añadir restricción"
+  edit_constraint_title: "Editar restricción"
+  add_index_title: "Añadir índice"
+  edit_index_title: "Editar índice"
+  key_ok: "Aceptar"
+  key_columns: "Columnas de la clave"
+  no_key_columns: "Aún no hay columnas: añádalas en el orden de la clave."
+  add_key_column: "Añadir una columna…"
+  action_default: "Predeterminado"
+  no_action_clause: "%{dialect} no tiene esta cláusula."
   constraint_name: Nombre (opcional)
   references: Tabla referenciada
   referenced_columns: Columnas referenciadas (opcional)
-  add_constraint: Añadir restricción
+  indexes: Índices
   rename_table: Cambiar el nombre de la tabla
   new_name: Nuevo nombre
   new_table: Nueva tabla

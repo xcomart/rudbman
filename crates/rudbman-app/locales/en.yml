@@ -423,6 +423,13 @@ connect:
   tunnel_passphrase: Key passphrase
   tunnel_remote: Database
   tunnel_hint: The database is named as the bastion sees it. rudbman binds a free local port and connects the driver to that.
+  # Jump hosts before the bastion, the way OpenSSH's ProxyJump reaches it.
+  jumps: "Jump hosts"
+  jumps_hint: "Hosts reached before the bastion, in order. rudbman logs in to each in turn, and the last one opens the connection to the bastion. Leave this empty to connect to the bastion directly."
+  jump_host: "Jump host %{number}"
+  jump_password: "Password"
+  jump_remove: "Remove"
+  jump_add: "Add jump host"
 
   hide_hint: "Names the explorer tree leaves out. One regular expression a line, matched against the whole name, ignoring case. A catalog or schema level left with one member is skipped."
   hide_catalogs: "Catalogs"
@@ -524,6 +531,49 @@ driver:
   url_template: URL template
   default_port: Default port
   dialect: Dialect
+  # The dialect picker: the built-in dialects, then every profile of
+  # <config>/dialects. A profile is a YAML file that describes a database
+  # product on top of another dialect; %{file} is its file name, never
+  # translated. The product names of the built-ins are not translated either.
+  dialect_generic: "Generic SQL"
+  dialect_profile: "%{name} — profile %{file}"
+  dialect_profile_failed: "%{file} — profile that did not load"
+  dialect_unknown: "%{name} — unknown"
+  dialect_profile_hint: "A profile on %{base}, read from %{path}."
+  dialect_profile_failed_hint: "%{path} did not load, so this driver uses generic SQL: %{error}"
+  dialect_profile_pending: "A newer version of this profile came with rudbman and waits beside it as %{files}. Take what you want of it into the profile, then delete it."
+  dialect_unknown_hint: "No dialect or profile is called “%{name}”, so this driver uses generic SQL."
+  dialect_profiles_problem: "The dialect profiles could not all be read: %{error}"
+  # A driver's icon names an image file that cannot be read; %{path} is the
+  # file, and the driver is drawn with its dialect's mark or the generic one.
+  icon_unreadable: "The icon %{path} could not be read as an image; another mark is shown in its place."
+  dialect_export: "Export…"
+  dialect_folder: "Open folder"
+  dialect_exported: "The dialect was written to %{path}."
+  dialect_export_failed: "The dialect could not be exported: %{error}"
+  dialect_folder_failed: "The profiles folder could not be opened: %{error}"
+  dialect_failed_row: "profile did not load"
+  # A profile may name a Groovy script (bridge.script) whose methods replace
+  # what the bridge does for its product. A script runs with rudbman's own
+  # rights, so it runs only once the user has allowed that version of the
+  # file: one that is new, or has changed since, is off until then, and the
+  # rest of the profile still applies. %{file} is the script's file name.
+  dialect_script_on: "Its script %{file} is allowed and runs in this driver's sessions."
+  dialect_script_off: "Its script %{file} is off: it is new, or has changed since it was allowed. Sessions use the rest of the profile without it."
+  dialect_script_allow: "Allow script…"
+  dialect_script_disallow: "Turn off"
+  # The question asked before a script is allowed. %{name} is the profile's
+  # name, %{path} the script's full path.
+  dialect_script_trust_title: "Allow the script of %{name}?"
+  dialect_script_trust_file: "Script: %{file}"
+  dialect_script_trust_path: "Path: %{path}"
+  dialect_script_trust_warning: "A script runs with rudbman's rights: it can read and change your files, reach the network, and see every open connection and its password. Allow it only if you trust where it came from."
+  dialect_script_trust_version: "What is allowed is this version of the file; if it changes, rudbman asks again."
+  dialect_script_trust_refuse: "Keep it off"
+  dialect_script_trust_confirm: "Allow and run it"
+  dialect_script_allowed: "The script %{file} is allowed; sessions opened from now on run it."
+  dialect_script_turned_off: "The script %{file} is off; sessions opened from now on run without it."
+  dialect_script_failed: "The list of allowed scripts could not be saved: %{error}"
   maven: Maven coordinate
   jars: JAR files
   add_jar: Add a JAR…
@@ -941,8 +991,8 @@ struct:
   # key is pressed.
   read_only: This connection is read-only, so this table's structure can be read but not changed.
   # What is staged but not yet sent, in the pane's header. One per column,
-  # constraint or rename the user touched — not one per statement, because a
-  # column with three attributes changed is one row they edited.
+  # constraint, index or rename the user touched — not one per statement,
+  # because a column with three attributes changed is one row they edited.
   pending: "%{count} pending changes"
 
   # The column table, and its headings.
@@ -975,6 +1025,17 @@ struct:
   # are two states the server tells apart and one field cannot say both.
   has_default: Has a default
 
+  # Under the selected column's fields: they move it one place, and are drawn
+  # for a table being created on every product and for one that exists only
+  # where the product has a statement for it — the MySQL family and Firebird.
+  # Elsewhere `no_column_move` is drawn in their place, and
+  # `no_column_definition` where the MySQL family's own column clauses, which a
+  # move restates, could not be read.
+  move_up: "Move up"
+  move_down: "Move down"
+  no_column_move: "%{dialect} has no ALTER TABLE that moves a column."
+  no_column_definition: "This table's definition could not be read from the server, so its columns cannot be moved without losing what this pane does not show."
+
   # The constraint table. The kinds themselves — PRIMARY KEY, FOREIGN KEY,
   # UNIQUE, CHECK — are SQL keywords and stay as they are.
   constraints: Constraints
@@ -985,23 +1046,47 @@ struct:
   # The product has no ALTER that drops one, so the toggles are drawn disabled
   # rather than left out: a surface says what it cannot do.
   no_constraint_drop: "%{dialect} has no ALTER TABLE that drops a constraint."
+  # The same, for the form that adds one to a table that exists: drawn in
+  # place of the form, for the reason the toggles above are drawn disabled.
+  no_constraint_add: "%{dialect} has no ALTER TABLE that adds a constraint."
 
-  # The form that gives a table being created a key or a reference, and drawn
-  # only there: ALTER TABLE drops constraints and never adds one, so this is
-  # the only place a table made by rudbman can be given either. The three kinds
-  # themselves — PRIMARY KEY, UNIQUE, FOREIGN KEY — are the SQL keywords and
-  # carry no keys of their own, exactly as NOT NULL does above.
-  new_constraint: Add a constraint
+  # The toolbar under the constraint list and the index list, and the dialog
+  # its first two buttons open: a key or a reference written into the CREATE
+  # for a table being created, an ALTER TABLE … ADD or a CREATE INDEX for one
+  # that exists, and an edit of one that exists staged as its drop and its
+  # add. The kinds themselves — PRIMARY KEY, UNIQUE, FOREIGN KEY, INDEX,
+  # UNIQUE INDEX — and ON DELETE, ON UPDATE and the actions after them are SQL
+  # and carry no keys, exactly as NOT NULL does above.
+  add_key: Add…
+  edit_key: Edit…
+  add_constraint_title: Add constraint
+  edit_constraint_title: Edit constraint
+  add_index_title: Add index
+  edit_index_title: Edit index
+  key_ok: OK
   # Optional, and it says so: an unnamed constraint is ordinary and common, and
-  # the server names it.
+  # the server names it. An index's name is `name`, since it is required.
   constraint_name: Name (optional)
+  # The key's columns, numbered in key order, each with the move and remove
+  # buttons above, and the dropdown that adds one.
+  key_columns: Key columns
+  no_key_columns: No column yet — add them in key order.
+  add_key_column: Add a column…
   # The other side of a foreign key. Both are free text — the pane has no
   # catalog browser — and both reach the server as they were typed.
   references: Referenced table
   # Left empty means the referenced table's own primary key, which every
   # product accepts as an omitted list.
   referenced_columns: Referenced columns (optional)
-  add_constraint: Add constraint
+  # The first row of the ON DELETE and ON UPDATE dropdowns: no clause, which is
+  # the server's own default. The second line stands in for a dropdown on a
+  # product with no such clause at all — Oracle's ON UPDATE.
+  action_default: Default
+  no_action_clause: "%{dialect} has no such clause."
+
+  # The index list. Each index is a CREATE INDEX or a DROP INDEX of its own.
+  # Indexes a constraint is built on are listed with the constraint.
+  indexes: Indexes
 
   # A bare name: a rename moves a table within its schema, and no product takes
   # a qualified target.

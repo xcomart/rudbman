@@ -30,6 +30,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use rudbkit_core::TunnelConfig;
+use rudbkit_core::builtins::{self, App};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use uuid::Uuid;
@@ -627,139 +628,13 @@ impl Default for DriverDef {
 /// Dialect id for a database the SQL layer has no special knowledge of.
 const DIALECT_GENERIC: &str = "generic";
 
-/// One built-in driver definition, in the shape the table below is written in.
-///
-/// A struct rather than a tuple so that eight string columns cannot be
-/// transposed by accident.
-struct BuiltinDriver {
-    /// Value of [`DriverDef::id`].
-    id: &'static str,
-    /// Value of [`DriverDef::name`].
-    name: &'static str,
-    /// Value of [`DriverDef::icon`]; every built-in has one.
-    icon: &'static str,
-    /// Value of [`DriverDef::class`].
-    class: &'static str,
-    /// Value of [`DriverDef::maven`]; every built-in is downloadable.
-    maven: &'static str,
-    /// Value of [`DriverDef::url_template`].
-    url_template: &'static str,
-    /// Value of [`DriverDef::default_port`].
-    default_port: Option<u16>,
-    /// Value of [`DriverDef::dialect`].
-    dialect: &'static str,
-}
-
-/// Built-in driver definitions, in the order the picker shows them.
-///
-/// The Maven coordinates pin a version that was current when this list was
-/// written; they are a starting point for the downloader, not a requirement.
-/// Users edit `drivers.json` to move to another version or to add a driver that
-/// is not here.
-const BUILTIN_DRIVERS: &[BuiltinDriver] = &[
-    BuiltinDriver {
-        id: "h2",
-        name: "H2",
-        icon: "h2",
-        class: "org.h2.Driver",
-        maven: "com.h2database:h2:2.3.232",
-        // The server URL: an embedded H2 file is opened by editing this into
-        // `jdbc:h2:file:/path/to/db`, which the connection editor allows.
-        url_template: "jdbc:h2:tcp://{host}:{port}/{database}",
-        default_port: Some(9092),
-        dialect: "h2",
-    },
-    BuiltinDriver {
-        id: "postgresql",
-        name: "PostgreSQL",
-        icon: "postgresql",
-        class: "org.postgresql.Driver",
-        maven: "org.postgresql:postgresql:42.7.4",
-        url_template: "jdbc:postgresql://{host}:{port}/{database}",
-        default_port: Some(5432),
-        dialect: "postgres",
-    },
-    BuiltinDriver {
-        id: "mysql",
-        name: "MySQL",
-        icon: "mysql",
-        class: "com.mysql.cj.jdbc.Driver",
-        maven: "com.mysql:mysql-connector-j:9.1.0",
-        url_template: "jdbc:mysql://{host}:{port}/{database}",
-        default_port: Some(3306),
-        dialect: "mysql",
-    },
-    BuiltinDriver {
-        id: "mariadb",
-        name: "MariaDB",
-        icon: "mariadb",
-        class: "org.mariadb.jdbc.Driver",
-        maven: "org.mariadb.jdbc:mariadb-java-client:3.5.1",
-        url_template: "jdbc:mariadb://{host}:{port}/{database}",
-        default_port: Some(3306),
-        // MariaDB read as `mysql` until a server disagreed: the fork spells a
-        // check-constraint drop `DROP CONSTRAINT` where MySQL spells it
-        // `DROP CHECK`, and answers a syntax error for MySQL's. It has a
-        // dialect of its own now, which is MySQL's in every other spelling.
-        dialect: "mariadb",
-    },
-    BuiltinDriver {
-        id: "sqlite",
-        name: "SQLite",
-        icon: "sqlite",
-        class: "org.sqlite.JDBC",
-        maven: "org.xerial:sqlite-jdbc:3.47.1.0",
-        // SQLite is a file, not a service: no host, no port.
-        url_template: "jdbc:sqlite:{file}",
-        default_port: None,
-        dialect: "sqlite",
-    },
-    BuiltinDriver {
-        id: "oracle-thin",
-        name: "Oracle Thin",
-        icon: "oracle",
-        class: "oracle.jdbc.OracleDriver",
-        maven: "com.oracle.database.jdbc:ojdbc11:23.6.0.24.10",
-        // The service-name form; the older SID form is `@//{host}:{port}:{sid}`.
-        url_template: "jdbc:oracle:thin:@//{host}:{port}/{service}",
-        default_port: Some(1521),
-        dialect: "oracle",
-    },
-    BuiltinDriver {
-        id: "mssql",
-        name: "Microsoft SQL Server",
-        icon: "mssql",
-        class: "com.microsoft.sqlserver.jdbc.SQLServerDriver",
-        maven: "com.microsoft.sqlserver:mssql-jdbc:12.8.1.jre11",
-        // Semicolon-separated properties, not a path: that is this driver's URL
-        // grammar, not a typo.
-        url_template: "jdbc:sqlserver://{host}:{port};databaseName={database}",
-        default_port: Some(1433),
-        dialect: "mssql",
-    },
-    BuiltinDriver {
-        id: "db2",
-        name: "IBM Db2",
-        icon: "db2",
-        class: "com.ibm.db2.jcc.DB2Driver",
-        // IBM's JCC, the type 4 driver: the one Maven Central carries, and the
-        // same JAR for Db2 on Linux, UNIX and Windows, z/OS and IBM i.
-        maven: "com.ibm.db2:jcc:12.1.5.0",
-        // The database is the one the server catalogs, not a schema: a schema
-        // is picked in the explorer after connecting, like everywhere else.
-        url_template: "jdbc:db2://{host}:{port}/{database}",
-        default_port: Some(50000),
-        dialect: "db2",
-    },
-];
-
-/// The ids [`BUILTIN_DRIVERS`] held before `drivers.json` began recording
+/// The ids the built-ins held before `drivers.json` began recording
 /// which built-ins it had been offered — see [`DriverStore::offered_builtins`].
 ///
 /// Frozen: this is what a file written before then is read as having been
 /// offered, so a built-in added since appears in it once, and a built-in its
-/// user deleted from it stays deleted. A built-in added later belongs in the
-/// table above and never here.
+/// user deleted from it stays deleted. A built-in added later belongs in
+/// rudbkit's `drivers.yml` and never here.
 const FIRST_BUILTINS: &[&str] = &[
     "h2",
     "postgresql",
@@ -777,20 +652,20 @@ impl DriverDef {
     /// empty [`DriverDef::jars`]: the definition says what a driver *is*, the
     /// user still has to supply the JAR.
     pub fn builtins() -> Vec<Self> {
-        BUILTIN_DRIVERS
-            .iter()
+        builtins::builtins(App::Rudbman)
+            .into_iter()
             .map(|builtin| Self {
-                id: builtin.id.to_string(),
-                name: builtin.name.to_string(),
-                icon: Some(builtin.icon.to_string()),
-                class: builtin.class.to_string(),
+                id: builtin.id,
+                name: builtin.name,
+                icon: Some(builtin.icon),
+                class: builtin.class,
                 jars: Vec::new(),
-                maven: Some(builtin.maven.to_string()),
-                url_template: builtin.url_template.to_string(),
+                maven: Some(builtin.maven),
+                url_template: builtin.url_template,
                 default_port: builtin.default_port,
-                dialect: builtin.dialect.to_string(),
-                // The custom comment queries stay off: every product in this
-                // table has a driver that answers `REMARKS` or a vendor query
+                dialect: builtin.dialect,
+                // The custom comment queries stay off: every product in the
+                // list has a driver that answers `REMARKS` or a vendor query
                 // the bridge already knows, so a built-in that shipped one
                 // would be second-guessing the bridge.
                 ..Self::default()
@@ -829,7 +704,8 @@ pub struct DriverStore {
     #[serde(default)]
     drivers: Vec<DriverDef>,
     /// Ids of the built-in definitions this file has already been offered,
-    /// whether or not it still holds them.
+    /// whether or not it still holds them — and of the definitions dialect
+    /// profiles bring (`docs/dialect-profiles.md`, §12), by the same rule.
     ///
     /// The difference between a built-in the user deleted and one released
     /// after the file was written: both are absent from
@@ -846,10 +722,15 @@ fn first_builtins() -> Vec<String> {
 }
 
 impl Default for DriverStore {
-    /// The built-in definitions, which is what a machine without a
-    /// `drivers.json` starts from.
+    /// The built-in definitions and those of the loaded dialect profiles,
+    /// which is what a machine without a `drivers.json` starts from.
     fn default() -> Self {
-        let drivers = DriverDef::builtins();
+        let mut drivers = DriverDef::builtins();
+        for driver in crate::dialects::current().drivers() {
+            if !drivers.iter().any(|known| known.id == driver.id) {
+                drivers.push(driver);
+            }
+        }
         Self {
             offered_builtins: drivers.iter().map(|driver| driver.id.clone()).collect(),
             drivers,
@@ -888,26 +769,29 @@ impl DriverStore {
         };
         let mut store: Self = serde_json::from_slice(strip_bom(&data))
             .with_context(|| format!("failed to parse drivers from {}", path.display()))?;
-        store.offer_new_builtins();
+        let mut offer = DriverDef::builtins();
+        offer.extend(crate::dialects::current().drivers());
+        store.offer(offer);
         Ok(store)
     }
 
-    /// Appends every built-in this store has not been offered, and records
-    /// that it has been.
+    /// Appends every definition of `offer` this store has not been offered,
+    /// and records that it has been: the built-ins, and the definitions the
+    /// loaded dialect profiles bring.
     ///
     /// Nothing is written back here: the next save records it, and until then
-    /// every load offers the same built-ins again and arrives at the same list.
-    /// A definition of the user's own that already took a built-in's id keeps
-    /// it — the id is what a connection profile refers to, and the user's is
-    /// the definition those profiles were made with.
-    fn offer_new_builtins(&mut self) {
-        for builtin in DriverDef::builtins() {
-            if self.offered_builtins.contains(&builtin.id) {
+    /// every load offers the same definitions again and arrives at the same
+    /// list. A definition of the user's own that already took an offered id
+    /// keeps it — the id is what a connection profile refers to, and the
+    /// user's is the definition those profiles were made with.
+    fn offer(&mut self, offer: Vec<DriverDef>) {
+        for driver in offer {
+            if self.offered_builtins.contains(&driver.id) {
                 continue;
             }
-            self.offered_builtins.push(builtin.id.clone());
-            if self.get(&builtin.id).is_none() {
-                self.drivers.push(builtin);
+            self.offered_builtins.push(driver.id.clone());
+            if self.get(&driver.id).is_none() {
+                self.drivers.push(driver);
             }
         }
     }
@@ -1011,6 +895,7 @@ mod tests {
             remote_host: "db.internal".to_string(),
             remote_port: 5432,
             local_port: 0,
+            jumps: Vec::new(),
         }
     }
 
@@ -1524,6 +1409,35 @@ mod tests {
         let again = DriverStore::load_from(&path).expect("reload");
         let ids: Vec<&str> = again.drivers().iter().map(|d| d.id.as_str()).collect();
         assert_eq!(ids, ["postgresql"]);
+    }
+
+    /// A dialect profile's driver definition is offered once, by the
+    /// built-ins' rule: deleted, it stays deleted, and a definition of the
+    /// user's own under its id is kept.
+    #[test]
+    fn a_profiles_driver_is_offered_once() {
+        let tidb = DriverDef {
+            id: "tidb".to_string(),
+            name: "TiDB".to_string(),
+            dialect: "tidb".to_string(),
+            ..DriverDef::default()
+        };
+        let mut store = DriverStore::default();
+        store.offer(vec![tidb.clone()]);
+        assert_eq!(store.get("tidb"), Some(&tidb));
+
+        store.remove("tidb");
+        store.offer(vec![tidb.clone()]);
+        assert_eq!(store.get("tidb"), None, "deleted stays deleted");
+
+        let mut mine = DriverStore::default();
+        mine.upsert(DriverDef {
+            id: "tidb".to_string(),
+            name: "My TiDB".to_string(),
+            ..DriverDef::default()
+        });
+        mine.offer(vec![tidb]);
+        assert_eq!(mine.get("tidb").expect("kept").name, "My TiDB");
     }
 
     /// A definition of the user's own that took a new built-in's id is the one

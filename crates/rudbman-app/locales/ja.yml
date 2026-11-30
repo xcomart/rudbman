@@ -284,6 +284,12 @@ connect:
   tunnel_passphrase: 鍵のパスフレーズ
   tunnel_remote: データベース
   tunnel_hint: データベースは踏み台から見える名前で指定します。rudbman が空いているローカルポートを確保し、ドライバーをそこへ接続します。
+  jumps: "経由ホスト"
+  jumps_hint: "踏み台より先に経由するホストを順に指定します。rudbman が各ホストへ順にログインし、最後のホストが踏み台への接続を開きます。空のままなら踏み台へ直接接続します。"
+  jump_host: "経由ホスト %{number}"
+  jump_password: "パスワード"
+  jump_remove: "外す"
+  jump_add: "経由ホストを追加"
 
   hide_hint: "エクスプローラーのツリーから外す名前です。1 行に正規表現を 1 つ書き、名前全体と比較します。大文字と小文字は区別しません。非表示にした後で 1 つだけ残ったカタログ・スキーマの階層は省略します。"
   hide_catalogs: "カタログ"
@@ -355,6 +361,36 @@ driver:
   url_template: URL テンプレート
   default_port: 既定のポート
   dialect: 方言
+  dialect_generic: "汎用 SQL"
+  dialect_profile: "%{name} — プロファイル %{file}"
+  dialect_profile_failed: "%{file} — 読み込めなかったプロファイル"
+  dialect_unknown: "%{name} — 不明"
+  dialect_profile_hint: "%{base} をベースにしたプロファイルです。%{path} から読み込みました。"
+  dialect_profile_failed_hint: "%{path} を読み込めなかったため、このドライバーは汎用 SQL を使います: %{error}"
+  dialect_profile_pending: "rudbman に同梱された新しい版のプロファイルが %{files} として隣にあります。必要な内容をプロファイルに取り込んでから削除してください。"
+  dialect_unknown_hint: "「%{name}」という方言もプロファイルもないため、このドライバーは汎用 SQL を使います。"
+  dialect_profiles_problem: "方言プロファイルをすべては読み込めませんでした: %{error}"
+  icon_unreadable: "アイコン %{path} を画像として読み込めなかったため、代わりに別のマークを表示しています。"
+  dialect_export: "エクスポート…"
+  dialect_folder: "フォルダーを開く"
+  dialect_exported: "方言を %{path} に書き出しました。"
+  dialect_export_failed: "方言をエクスポートできませんでした: %{error}"
+  dialect_folder_failed: "プロファイルのフォルダーを開けませんでした: %{error}"
+  dialect_failed_row: "プロファイルを読み込めません"
+  dialect_script_on: "スクリプト %{file} は許可されており、このドライバーのセッションで実行されます。"
+  dialect_script_off: "スクリプト %{file} はオフです。新しいファイルか、許可した後に変更されています。セッションはスクリプトなしでプロファイルの残りを使います。"
+  dialect_script_allow: "スクリプトを許可…"
+  dialect_script_disallow: "オフにする"
+  dialect_script_trust_title: "%{name} のスクリプトを許可しますか？"
+  dialect_script_trust_file: "スクリプト: %{file}"
+  dialect_script_trust_path: "パス: %{path}"
+  dialect_script_trust_warning: "スクリプトは rudbman の権限で実行されます。ファイルの読み書き、ネットワークへの接続、開いているすべての接続とそのパスワードの参照ができます。入手元を信頼できる場合にだけ許可してください。"
+  dialect_script_trust_version: "許可されるのはこの版のファイルです。ファイルが変わると、rudbman はもう一度確認します。"
+  dialect_script_trust_refuse: "オフのままにする"
+  dialect_script_trust_confirm: "許可して実行"
+  dialect_script_allowed: "スクリプト %{file} を許可しました。これから開くセッションで実行されます。"
+  dialect_script_turned_off: "スクリプト %{file} をオフにしました。これから開くセッションはスクリプトなしで動きます。"
+  dialect_script_failed: "許可したスクリプトの一覧を保存できませんでした: %{error}"
   maven: Maven 座標
   jars: JAR ファイル
   add_jar: JAR を追加…
@@ -623,15 +659,31 @@ struct:
   no_selection: 上の一覧から列を選ぶと編集できます。
   name: 名前
   has_default: 既定値を持つ
+  move_up: "上へ"
+  move_down: "下へ"
+  no_column_move: "%{dialect} には列を移動する ALTER TABLE がありません。"
+  no_column_definition: "このテーブルの定義をサーバーから読めなかったため、このペインに表示されない属性を失わずに列を移動することはできません。"
   constraints: 制約
   kind: 種類
   empty: ありません
   no_constraint_drop: "%{dialect} には制約を削除する ALTER TABLE がありません。"
-  new_constraint: 新しい制約
+  no_constraint_add: "%{dialect} には制約を追加する ALTER TABLE がありません。"
+  add_key: "追加…"
+  edit_key: "編集…"
+  add_constraint_title: "制約を追加"
+  edit_constraint_title: "制約を編集"
+  add_index_title: "インデックスを追加"
+  edit_index_title: "インデックスを編集"
+  key_ok: "OK"
+  key_columns: "キー列"
+  no_key_columns: "まだ列がありません。キーの順に追加してください。"
+  add_key_column: "列を追加…"
+  action_default: "既定"
+  no_action_clause: "%{dialect} にはこの句がありません。"
   constraint_name: 名前（任意）
   references: 参照先テーブル
   referenced_columns: 参照先の列（任意）
-  add_constraint: 制約を追加
+  indexes: インデックス
   rename_table: テーブル名の変更
   new_name: 新しい名前
   new_table: 新規テーブル

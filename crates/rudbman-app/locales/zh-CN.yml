@@ -284,6 +284,12 @@ connect:
   tunnel_passphrase: 密钥口令
   tunnel_remote: 数据库
   tunnel_hint: 数据库地址填堡垒机所看到的名字。rudbman 会绑定一个空闲的本地端口，并把驱动接到该端口。
+  jumps: "跳板主机"
+  jumps_hint: "在堡垒机之前依次经过的主机。rudbman 会依次登录每一台，由最后一台打开到堡垒机的连接。留空则直接连接堡垒机。"
+  jump_host: "跳板主机 %{number}"
+  jump_password: "密码"
+  jump_remove: "移除"
+  jump_add: "添加跳板主机"
 
   hide_hint: "资源管理器树中不显示的名称。每行一个正则表达式，与完整名称比较，不区分大小写。隐藏后只剩一项的目录或模式层级会被跳过。"
   hide_catalogs: "目录"
@@ -355,6 +361,36 @@ driver:
   url_template: URL 模板
   default_port: 默认端口
   dialect: 方言
+  dialect_generic: "通用 SQL"
+  dialect_profile: "%{name} — 配置文件 %{file}"
+  dialect_profile_failed: "%{file} — 未能加载的配置文件"
+  dialect_unknown: "%{name} — 未知"
+  dialect_profile_hint: "基于 %{base} 的配置文件，读取自 %{path}。"
+  dialect_profile_failed_hint: "%{path} 未能加载，因此此驱动使用通用 SQL：%{error}"
+  dialect_profile_pending: "rudbman 附带的此配置文件的新版本以 %{files} 放在它旁边。请把需要的内容合并到配置文件中，然后删除它。"
+  dialect_unknown_hint: "没有名为“%{name}”的方言或配置文件，因此此驱动使用通用 SQL。"
+  dialect_profiles_problem: "未能读取全部方言配置文件：%{error}"
+  icon_unreadable: "无法将图标 %{path} 读取为图像，改为显示其他标记。"
+  dialect_export: "导出…"
+  dialect_folder: "打开文件夹"
+  dialect_exported: "已将方言写入 %{path}。"
+  dialect_export_failed: "无法导出方言：%{error}"
+  dialect_folder_failed: "无法打开配置文件夹：%{error}"
+  dialect_failed_row: "配置文件未能加载"
+  dialect_script_on: "脚本 %{file} 已获允许，会在此驱动的会话中运行。"
+  dialect_script_off: "脚本 %{file} 已关闭：它是新文件，或在获允许后被修改过。会话使用配置文件的其余部分，不运行该脚本。"
+  dialect_script_allow: "允许脚本…"
+  dialect_script_disallow: "关闭"
+  dialect_script_trust_title: "允许 %{name} 的脚本吗？"
+  dialect_script_trust_file: "脚本：%{file}"
+  dialect_script_trust_path: "路径：%{path}"
+  dialect_script_trust_warning: "脚本以 rudbman 的权限运行：它可以读取和修改你的文件、访问网络，并看到每个打开的连接及其密码。只有在信任其来源时才允许它。"
+  dialect_script_trust_version: "获允许的是文件的这个版本；文件一旦改变，rudbman 会再次询问。"
+  dialect_script_trust_refuse: "保持关闭"
+  dialect_script_trust_confirm: "允许并运行"
+  dialect_script_allowed: "已允许脚本 %{file}；此后打开的会话会运行它。"
+  dialect_script_turned_off: "已关闭脚本 %{file}；此后打开的会话不再运行它。"
+  dialect_script_failed: "无法保存已允许脚本的列表：%{error}"
   maven: Maven 坐标
   jars: JAR 文件
   add_jar: 添加 JAR…
@@ -623,15 +659,31 @@ struct:
   no_selection: 请在上方选择一列进行编辑。
   name: 名称
   has_default: 有默认值
+  move_up: "上移"
+  move_down: "下移"
+  no_column_move: "%{dialect} 没有移动列的 ALTER TABLE。"
+  no_column_definition: "无法从服务器读取此表的定义，因此移动列会丢失此窗格未显示的属性，故不能移动。"
   constraints: 约束
   kind: 种类
   empty: 无
   no_constraint_drop: "%{dialect} 没有可删除约束的 ALTER TABLE。"
-  new_constraint: 添加约束
+  no_constraint_add: "%{dialect} 没有可添加约束的 ALTER TABLE。"
+  add_key: "添加…"
+  edit_key: "编辑…"
+  add_constraint_title: "添加约束"
+  edit_constraint_title: "编辑约束"
+  add_index_title: "添加索引"
+  edit_index_title: "编辑索引"
+  key_ok: "确定"
+  key_columns: "键列"
+  no_key_columns: "还没有列——请按键的顺序添加。"
+  add_key_column: "添加列…"
+  action_default: "默认"
+  no_action_clause: "%{dialect} 没有此子句。"
   constraint_name: 名称（可选）
   references: 引用的表
   referenced_columns: 引用的列（可选）
-  add_constraint: 添加约束
+  indexes: 索引
   rename_table: 重命名表
   new_name: 新名称
   new_table: 新建表

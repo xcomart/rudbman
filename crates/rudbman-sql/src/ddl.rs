@@ -61,16 +61,38 @@
 //! on MySQL, which is the form that works before 8.0 as well as after, since
 //! the client cannot see the server's version.
 //!
+//! Restating means restating *everything*, and a column is more than the four
+//! fields a [`ColumnDef`] edits: an `AUTO_INCREMENT`, an `ON UPDATE`, a comment
+//! go too unless they are written again. [`ColumnDef::extra_sql`] carries them,
+//! unread, after the rest of every definition this module writes, and
+//! [`column_clause`] splits the server's own clause into the four fields and
+//! that rest; [`restates_column`] says which changes need it, so that a caller
+//! without the server's clause can refuse them rather than send one short.
+//!
 //! # Statement order
 //!
-//! Constraint drops, then column adds, then column changes, then column drops,
-//! then the table rename. Constraints go first because one naming a column
-//! blocks that column's drop. The renames go last — both a column's and the
-//! table's — so that every statement before them names its target the way the
-//! catalog still holds it, which is the same rule twice: inside a single
-//! [`ColumnChange`] that renames *and* retypes, the attribute statements come
-//! first and the rename last, and they all name the column by
-//! [`ColumnChange::from`].
+//! Constraint drops, then index drops, then column adds, then column changes,
+//! then column drops, then column moves, then index creates, then constraint
+//! adds, then the table rename. Constraints are dropped first because one naming a column blocks
+//! that column's drop, and an index after them because the MySQL family will
+//! not drop the index a foreign key is still using; SQL Server will not drop a
+//! column an index covers, which is why both come before any column
+//! statement.
+//!
+//! Indexes and constraints are made once every column is in its final shape:
+//! a primary key wants its columns `NOT NULL` already, a key or an index over
+//! an added column wants the column there, and one over a renamed column names
+//! it by its new name. The indexes go first, so that a foreign key added on the
+//! MySQL family uses the index made for it instead of making a second one. On
+//! Db2 both also come after the `REORG` a batch may end with (below), since a
+//! table in reorg pending refuses an index, including the one a key is built
+//! on.
+//!
+//! The table rename goes last, so that every statement before it names the
+//! table the way the catalog still holds it — the rule a column's own rename
+//! follows inside a single [`ColumnChange`] that renames *and* retypes, where
+//! the attribute statements come first, name the column by
+//! [`ColumnChange::from`], and the rename comes last.
 //!
 //! Within one column's attribute statements the order is type, then default,
 //! then nullability. A default that is already in place when the column is made
@@ -138,14 +160,15 @@
 //! the same fragment wherever it is written, down to the `DEFAULT`/`NOT NULL`
 //! order Oracle inverts, so both paths write it with the same `column_def`.
 //!
-//! This is also where constraints are born, and the only place. [`plan_alter`]
-//! drops constraints and never adds one, so without the table-level clauses
-//! here a table rudbman made could never be given a key or a reference at all.
-//! They are the easier half of the problem, too: unlike `ALTER`, whose every
-//! clause is spelled differently per product, a table-level `PRIMARY KEY`,
-//! `UNIQUE` or `FOREIGN KEY` inside a `CREATE TABLE` is near enough standard
-//! everywhere rudbman speaks, and the create path reads only two rows of
-//! `AlterStyle` — `default_first` and `named_reference_columns`.
+//! The table-level clauses a constraint is written as are shared too.
+//! [`TableConstraint`] is written inside a `CREATE TABLE` here and after an
+//! `ALTER TABLE t ADD` by [`plan_alter`], and it is the same clause both times:
+//! unlike the rest of `ALTER`, whose every clause is spelled differently per
+//! product, a table-level `PRIMARY KEY`, `UNIQUE` or `FOREIGN KEY` is near
+//! enough standard everywhere rudbman speaks, and the clause reads only two
+//! rows of `AlterStyle` — `default_first` and `named_reference_columns`. The
+//! one product that cannot take it after the fact is SQLite, whose table would
+//! have to be rebuilt: [`Unsupported::ConstraintAdd`].
 //!
 //! A constraint may carry a name or leave one to the server, and both are
 //! wanted. A name the user chose is the name they will later have to drop it
@@ -156,14 +179,14 @@
 //! six of them. So the name is [`Option`], and `None` writes no `CONSTRAINT`
 //! prefix at all.
 //!
-//! The statement comes back as a one-element `Vec<String>`, not a `String`, so
-//! that it drops into the same batch, the same preview and the same runner as
-//! [`plan_alter`]'s — and so that a dialect which one day needs a follow-up
-//! statement does not change the signature. It is written across several lines,
-//! one column or constraint to a line and the closing parenthesis on its own,
-//! where an `ALTER` is written on one: this statement is read before it is run
-//! and *is* the confirmation, and a forty-column table on a single line is not
-//! something anybody checks.
+//! The statement comes back in a `Vec<String>`, not as a `String`, so that it
+//! drops into the same batch, the same preview and the same runner as
+//! [`plan_alter`]'s — and so that the indexes made with the table follow it in
+//! that batch, one `CREATE INDEX` each (see below). It is written across
+//! several lines, one column or constraint to a line and the closing
+//! parenthesis on its own, where an `ALTER` is written on one: this statement
+//! is read before it is run and *is* the confirmation, and a forty-column
+//! table on a single line is not something anybody checks.
 //!
 //! Two things are deliberately absent from it. **Auto-increment is not
 //! modeled**: it is spelled at least five ways — `SERIAL`, `AUTO_INCREMENT`
@@ -187,6 +210,52 @@
 //! names for equality, which is the catalog's case folding — the exact question
 //! [`Dialect::quote_ident`] exists so that this crate never has to answer.
 //!
+//! # Indexes
+//!
+//! A [`TableIndex`] is not a clause of the table: no product but MySQL takes
+//! one inside a `CREATE TABLE`, so each is a `CREATE [UNIQUE] INDEX` of its
+//! own — after the `CREATE TABLE` in [`plan_create`]'s batch, and in its place
+//! in [`plan_alter`]'s. Every product puts the index in the table's schema,
+//! and two rows of `AlterStyle` say how that is written. PostgreSQL, SQL
+//! Server and the MySQL family take the index's name bare and refuse a
+//! qualified one, while Oracle, Db2 and H2 read a bare name as one in the
+//! session's current schema, so there the name is qualified with the table's
+//! — and SQLite puts that qualifier on the index and refuses it on the table.
+//! A drop is `DROP INDEX s.i` where an index is a schema object of its own,
+//! and `DROP INDEX i ON t` on SQL Server and the MySQL family, where it is
+//! named within its table.
+//!
+//! An index has a name, its columns in key order and whether it is unique,
+//! and nothing else: no sort direction, expression, `WHERE`, method or
+//! included columns. Each is spelled differently on every product that has
+//! it, and some have none; an index that needs one is a statement for the SQL
+//! editor. And unlike a constraint's, its name is required, since every
+//! product but PostgreSQL refuses a `CREATE INDEX` without one and a drop has
+//! nothing else to go by.
+//!
+//! # Column order
+//!
+//! A [`ColumnOrder`] is the order the rest of the batch leaves the columns in
+//! and the order they are wanted in, and the moves are the difference: the
+//! columns of the longest run already in order stay put, and each of the rest
+//! is moved, in wanted order, to just after the column it is wanted after.
+//! That is the fewest statements there are, which matters because each one
+//! rewrites the table.
+//!
+//! Only two families have a statement for it. The MySQL family's is
+//! `MODIFY COLUMN <definition> FIRST | AFTER p`, which **restates the whole
+//! column**, and restating a [`ColumnDef`] would drop all a `ColumnDef` does
+//! not hold — an `AUTO_INCREMENT`, a comment, a character set, a generation
+//! expression — from a column the user only asked to move. So a column the
+//! batch does not otherwise change is restated from
+//! [`MovedColumn::definition`], the server's own clause as
+//! [`column_definitions`] reads it out of `SHOW CREATE TABLE`. Firebird's is
+//! `ALTER COLUMN c POSITION n`, which names only the place. Every other
+//! product would have to rebuild the table, and a move there is
+//! [`Unsupported::ColumnOrder`]. The moves follow every column statement, so
+//! they name the columns as the batch leaves them, and precede the indexes,
+//! the constraints and the rename.
+//!
 //! # What is deliberately not here
 //!
 //! * **A transaction.** MySQL and Oracle commit implicitly at every DDL
@@ -194,20 +263,19 @@
 //!   nothing about how the caller runs one. The batch is a list, it stops at
 //!   the first failure, and how many statements were committed before it
 //!   stopped is a fact the caller reports rather than a promise made here.
-//! * **Adding a constraint to a table that exists.** [`TableAlter`] drops
-//!   constraints and does not add them; constraints are born in the `CREATE`
-//!   that gives the table its shape, and nowhere else. An `ADD CONSTRAINT`
-//!   would want a match rule and an action per event on top of what
-//!   [`TableConstraint`] carries, which is a form of its own rather than a
-//!   field of this one.
-//! * **Column position.** No `FIRST`/`AFTER`: two of the six products have no
-//!   syntax for it, and a server that puts a new column at the end regardless
-//!   is why the pane re-reads the catalog after an apply instead of patching
-//!   what it holds.
+//! * **A foreign key's match rule and deferral.** A foreign key carries its
+//!   `ON DELETE` and `ON UPDATE` actions — each product takes a different set,
+//!   a row of `AlterStyle` lists them, and [`referential_actions`] answers
+//!   from it — but not `MATCH FULL` or `DEFERRABLE`, which half the products
+//!   have no word for.
+//! * **A position for an added column.** No `ADD ... FIRST`/`AFTER`: an added
+//!   column goes at the end, and one wanted elsewhere is moved there by the
+//!   column order below, the one way to say it that the products which can
+//!   say it at all share.
 
 use std::fmt;
 
-use crate::dialect::{Dialect, DialectId};
+use crate::dialect::Dialect;
 
 /// One column, as the catalog holds it or as the user wants it.
 ///
@@ -227,6 +295,15 @@ pub struct ColumnDef {
     /// `Some(x)` against `None` is a default being set or dropped rather than
     /// being changed to nothing.
     pub default_sql: Option<String>,
+    /// What else the column is, as the server writes it — `AUTO_INCREMENT`,
+    /// `ON UPDATE CURRENT_TIMESTAMP`, `COMMENT 'x'` — or `None` for nothing.
+    ///
+    /// Written after the rest wherever a whole definition is, which on the
+    /// MySQL family includes every change of type, nullability or name: those
+    /// restate the column, and a restatement that left these out would take
+    /// them off it. [`column_clause`] reads them out of the server's own
+    /// clause. Passed through unread, as a type is.
+    pub extra_sql: Option<String>,
 }
 
 impl ColumnDef {
@@ -244,12 +321,20 @@ impl ColumnDef {
             type_sql: type_sql.into(),
             not_null: false,
             default_sql: None,
+            extra_sql: None,
         }
     }
 
     /// Sets whether the column refuses NULL.
     pub fn with_not_null(mut self, not_null: bool) -> Self {
         self.not_null = not_null;
+        self
+    }
+
+    /// Sets what else the column is, written after its definition; see
+    /// [`ColumnDef::extra_sql`].
+    pub fn with_extra(mut self, extra_sql: impl Into<String>) -> Self {
+        self.extra_sql = Some(extra_sql.into());
         self
     }
 
@@ -272,6 +357,81 @@ pub struct ColumnChange {
     pub from: ColumnDef,
     /// The column as the user wants it.
     pub to: ColumnDef,
+}
+
+/// The order a table's columns are wanted in, and the order the rest of the
+/// batch leaves them in.
+///
+/// Both, for the reason a [`ColumnChange`] carries both sides: the moves are
+/// the difference between the two, and only the caller has the whole list — a
+/// [`TableAlter`] names the columns it adds, changes and drops, not the ones it
+/// leaves alone. [`plan_alter`] moves as few columns as it can: the longest
+/// run already in the wanted order stays where it is, and every other column
+/// is moved to its place after the column it is wanted after. See the [module
+/// documentation](self) for which products can do this at all.
+///
+/// ```
+/// use rudbman_sql::{ColumnDef, ColumnOrder, Dialect, MovedColumn, TableAlter, plan_alter};
+///
+/// let mut alter = TableAlter::new(["orders"]);
+/// alter.order = Some(ColumnOrder {
+///     current: vec!["id".into(), "qty".into(), "note".into()],
+///     wanted: vec![
+///         MovedColumn::new(ColumnDef::new("id", "int")),
+///         MovedColumn::new(ColumnDef::new("note", "text")),
+///         MovedColumn::new(ColumnDef::new("qty", "int")),
+///     ],
+/// });
+///
+/// // Two columns trading places is one statement.
+/// assert_eq!(
+///     plan_alter(&alter, &Dialect::MYSQL).unwrap(),
+///     ["ALTER TABLE orders MODIFY COLUMN note text AFTER id"]
+/// );
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ColumnOrder {
+    /// The columns' names in the order the batch's other statements leave
+    /// them: the table's own, without the dropped ones and by their new names,
+    /// then the added ones.
+    pub current: Vec<String>,
+    /// The same columns in the order they are wanted.
+    pub wanted: Vec<MovedColumn>,
+}
+
+/// One column of a [`ColumnOrder::wanted`] list: its final definition, and,
+/// for a column the batch does not otherwise change, its definition as the
+/// server writes it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MovedColumn {
+    /// The column as the batch leaves it.
+    pub def: ColumnDef,
+    /// The whole column clause, name first, as the server's own DDL writes it
+    /// — `` `id` int NOT NULL AUTO_INCREMENT COMMENT 'key' `` — or `None`.
+    ///
+    /// The MySQL family moves a column only by restating it, and restating a
+    /// [`ColumnDef`] would drop everything a `ColumnDef` does not hold: an
+    /// `AUTO_INCREMENT`, a comment, a character set, a generation expression.
+    /// When this is present it is restated as it stands, which is the server's
+    /// text back to the server; [`column_definitions`] reads it out of a
+    /// `SHOW CREATE TABLE`. Read on no other product.
+    pub definition: Option<String>,
+}
+
+impl MovedColumn {
+    /// A column known only by its definition.
+    pub fn new(def: ColumnDef) -> Self {
+        MovedColumn {
+            def,
+            definition: None,
+        }
+    }
+
+    /// This column, restated by the server's own text where it has to be.
+    pub fn with_definition(mut self, definition: impl Into<String>) -> Self {
+        self.definition = Some(definition.into());
+        self
+    }
 }
 
 /// Which kind of constraint a [`ConstraintDrop`] names.
@@ -342,12 +502,34 @@ pub struct TableAlter {
     pub table: Vec<String>,
     /// The constraints to drop, first, before anything they name is touched.
     pub drop_constraints: Vec<ConstraintDrop>,
+    /// The **bare** names of the indexes to drop, once the constraints are
+    /// gone and before any column is touched.
+    ///
+    /// Bare because the index is dropped in the table's own schema, which is
+    /// where every product puts one this module makes.
+    pub drop_indexes: Vec<String>,
     /// The columns to add.
     pub adds: Vec<ColumnDef>,
     /// The columns to change, each carrying both sides.
     pub changes: Vec<ColumnChange>,
     /// Column names to drop.
     pub drops: Vec<String>,
+    /// The order the columns are wanted in, once they have been added, changed
+    /// and dropped, or `None` to leave it alone.
+    pub order: Option<ColumnOrder>,
+    /// The indexes to make, once every column above is in its final shape
+    /// and ahead of the constraints.
+    ///
+    /// Each is a `CREATE INDEX` of its own, the statement [`plan_create`]
+    /// writes after a `CREATE TABLE`. A column renamed in
+    /// [`TableAlter::changes`] is named by its new name.
+    pub add_indexes: Vec<TableIndex>,
+    /// The constraints to add, once every column above is in its final shape.
+    ///
+    /// The clause is the one [`plan_create`] writes inside a `CREATE TABLE`,
+    /// after an `ALTER TABLE t ADD`. A key over a column renamed in
+    /// [`TableAlter::changes`] names it by its new name.
+    pub add_constraints: Vec<TableConstraint>,
     /// The table's new **bare** name.
     ///
     /// Bare because that is what every product takes: a rename moves a table
@@ -375,14 +557,93 @@ impl TableAlter {
     /// Whether there is nothing to apply.
     pub fn is_empty(&self) -> bool {
         self.drop_constraints.is_empty()
+            && self.drop_indexes.is_empty()
             && self.adds.is_empty()
             && self.changes.is_empty()
             && self.drops.is_empty()
+            && self.order.is_none()
+            && self.add_indexes.is_empty()
+            && self.add_constraints.is_empty()
             && self.rename_to.is_none()
     }
 }
 
-/// A table-level constraint, written into the `CREATE` that gives it life.
+/// What a foreign key does to the rows that reference a row when that row is
+/// deleted or its key updated: `ON DELETE CASCADE` and its kin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ReferentialAction {
+    /// `NO ACTION`: refuse, at the end of the statement.
+    NoAction,
+    /// `RESTRICT`: refuse, at once.
+    Restrict,
+    /// `CASCADE`: delete the referencing rows, or update their keys.
+    Cascade,
+    /// `SET NULL`: set the referencing columns to NULL.
+    SetNull,
+    /// `SET DEFAULT`: set the referencing columns to their defaults.
+    SetDefault,
+}
+
+impl ReferentialAction {
+    /// Every action, in the order they are offered.
+    pub const ALL: [Self; 5] = [
+        Self::NoAction,
+        Self::Restrict,
+        Self::Cascade,
+        Self::SetNull,
+        Self::SetDefault,
+    ];
+
+    /// The action as SQL spells it after `ON DELETE` or `ON UPDATE`.
+    pub fn keyword(self) -> &'static str {
+        match self {
+            Self::NoAction => "NO ACTION",
+            Self::Restrict => "RESTRICT",
+            Self::Cascade => "CASCADE",
+            Self::SetNull => "SET NULL",
+            Self::SetDefault => "SET DEFAULT",
+        }
+    }
+
+    /// The action a JDBC `DatabaseMetaData` rule code means: `importedKeyCascade`
+    /// is 0, `Restrict` 1, `SetNull` 2, `NoAction` 3 and `SetDefault` 4.
+    pub fn from_jdbc(code: i64) -> Option<Self> {
+        match code {
+            0 => Some(Self::Cascade),
+            1 => Some(Self::Restrict),
+            2 => Some(Self::SetNull),
+            3 => Some(Self::NoAction),
+            4 => Some(Self::SetDefault),
+            _ => None,
+        }
+    }
+}
+
+/// The referential actions a product takes, after `ON DELETE` and after
+/// `ON UPDATE`; see [`referential_actions`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActionsTaken {
+    /// The actions `ON DELETE` takes.
+    pub on_delete: &'static [ReferentialAction],
+    /// The actions `ON UPDATE` takes. Empty on a product with no `ON UPDATE`
+    /// clause at all: Oracle.
+    pub on_update: &'static [ReferentialAction],
+}
+
+/// The referential actions this dialect writes, for a surface that should
+/// offer no others.
+///
+/// The same table the generator refuses by, so the two cannot disagree.
+pub fn referential_actions(dialect: &Dialect) -> ActionsTaken {
+    let style = dialect.vendor().alter_style();
+    ActionsTaken {
+        on_delete: style.on_delete,
+        on_update: style.on_update,
+    }
+}
+
+/// A table-level constraint, written into the `CREATE` that gives it life or
+/// added to a table that exists.
 ///
 /// Every variant carries an optional name. A named one is written
 /// `CONSTRAINT <name> PRIMARY KEY (...)`; an unnamed one omits the prefix and
@@ -417,6 +678,11 @@ pub enum TableConstraint {
     },
     /// A reference to another table.
     ForeignKey {
+        /// What deleting a referenced row does, or `None` for the server's own
+        /// default, which writes no clause.
+        on_delete: Option<ReferentialAction>,
+        /// What updating a referenced key does, or `None` for the default.
+        on_update: Option<ReferentialAction>,
         /// The constraint's name, or `None` to let the server choose one.
         name: Option<String>,
         /// This table's columns that make up the reference.
@@ -481,11 +747,32 @@ impl TableConstraint {
         referenced_columns: impl IntoIterator<Item = impl Into<String>>,
     ) -> Self {
         TableConstraint::ForeignKey {
+            on_delete: None,
+            on_update: None,
             name: None,
             columns: columns.into_iter().map(Into::into).collect(),
             references: references.into_iter().map(Into::into).collect(),
             referenced_columns: referenced_columns.into_iter().map(Into::into).collect(),
         }
+    }
+
+    /// This foreign key with `on_delete` and `on_update` as its actions;
+    /// `None` leaves either to the server. Nothing on the other two kinds.
+    pub fn with_actions(
+        mut self,
+        delete: Option<ReferentialAction>,
+        update: Option<ReferentialAction>,
+    ) -> Self {
+        if let TableConstraint::ForeignKey {
+            on_delete,
+            on_update,
+            ..
+        } = &mut self
+        {
+            *on_delete = delete;
+            *on_update = update;
+        }
+        self
     }
 
     /// Gives the constraint a name, which is the name it will be dropped by.
@@ -527,6 +814,64 @@ impl TableConstraint {
     }
 }
 
+/// One index, made by a `CREATE INDEX` of its own on a table that exists or
+/// on one being created.
+///
+/// Not a clause of the table the way a [`TableConstraint`] is: no product but
+/// MySQL takes an index inside a `CREATE TABLE`, so it is always a statement
+/// of its own, after the table's. Its columns are names, in key order, and
+/// nothing else — no sort direction, no expression, no `WHERE`, no method or
+/// included columns; see the [module documentation](self).
+///
+/// ```
+/// use rudbman_sql::{Dialect, TableAlter, TableIndex, plan_alter};
+///
+/// let mut alter = TableAlter::new(["app", "orders"]);
+/// alter
+///     .add_indexes
+///     .push(TableIndex::new("orders_by_customer", ["cust_id", "placed"]).with_unique(true));
+///
+/// assert_eq!(
+///     plan_alter(&alter, &Dialect::POSTGRES).unwrap(),
+///     ["CREATE UNIQUE INDEX orders_by_customer ON app.orders (cust_id, placed)"]
+/// );
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TableIndex {
+    /// Its **bare** name.
+    ///
+    /// Required, where a constraint's is optional: every product but
+    /// PostgreSQL refuses a `CREATE INDEX` without one, and it is the only
+    /// thing a later `DROP INDEX` has to go by. Empty is
+    /// [`DdlError::NoIndexName`].
+    pub name: String,
+    /// The columns it covers, in key order: an index on `(a, b)` answers a
+    /// search on `a` and one on `(b, a)` does not.
+    pub columns: Vec<String>,
+    /// Whether it refuses two rows with the same key: `CREATE UNIQUE INDEX`.
+    pub unique: bool,
+}
+
+impl TableIndex {
+    /// A plain index called `name` over `columns`, in key order.
+    pub fn new(
+        name: impl Into<String>,
+        columns: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        TableIndex {
+            name: name.into(),
+            columns: columns.into_iter().map(Into::into).collect(),
+            unique: false,
+        }
+    }
+
+    /// This index, `UNIQUE` or not.
+    pub fn with_unique(mut self, unique: bool) -> Self {
+        self.unique = unique;
+        self
+    }
+}
+
 /// One table to create, and the input to [`plan_create`].
 ///
 /// A table is its name, its columns in the order they are written, and the
@@ -563,6 +908,9 @@ pub struct TableCreate {
     pub columns: Vec<ColumnDef>,
     /// The table-level constraints, in the order they are written.
     pub constraints: Vec<TableConstraint>,
+    /// The indexes made on it, one `CREATE INDEX` each after the
+    /// `CREATE TABLE`, in this order.
+    pub indexes: Vec<TableIndex>,
 }
 
 impl TableCreate {
@@ -590,7 +938,7 @@ impl TableCreate {
     /// is — [`plan_create`] refuses it, because a `CREATE TABLE` with no
     /// columns is not a statement any server will take.
     pub fn is_empty(&self) -> bool {
-        self.columns.is_empty() && self.constraints.is_empty()
+        self.columns.is_empty() && self.constraints.is_empty() && self.indexes.is_empty()
     }
 }
 
@@ -605,6 +953,8 @@ pub enum Unsupported {
     Default,
     /// Dropping a constraint.
     ConstraintDrop,
+    /// Adding a constraint to a table that exists.
+    ConstraintAdd,
     /// Writing a foreign key that does not name the columns it references.
     ///
     /// The MySQL family's alone, and the one entry in this enum that was found
@@ -616,6 +966,30 @@ pub enum Unsupported {
     /// names neither the omission nor the fix, which is exactly the case this
     /// enum exists to catch first.
     ReferenceWithoutColumns,
+    /// Renaming the table, which Firebird has no statement for.
+    TableRename,
+    /// Moving a column to another place in the table, which only the MySQL
+    /// family and Firebird have a statement for.
+    ColumnOrder,
+    /// A foreign key's `ON DELETE` or `ON UPDATE` action that the product does
+    /// not take: Oracle has no `ON UPDATE` at all, and no product but
+    /// PostgreSQL, H2, SQLite and CockroachDB takes all five.
+    ReferentialAction,
+}
+
+impl Unsupported {
+    /// Every kind, in declaration order.
+    pub const ALL: [Self; 9] = [
+        Self::ColumnType,
+        Self::Nullability,
+        Self::Default,
+        Self::ConstraintDrop,
+        Self::ConstraintAdd,
+        Self::ReferenceWithoutColumns,
+        Self::TableRename,
+        Self::ColumnOrder,
+        Self::ReferentialAction,
+    ];
 }
 
 /// Why an alter could not be turned into statements.
@@ -649,6 +1023,16 @@ pub enum DdlError {
     /// choose", and a caller sending `Some("")` has a blank field it has not
     /// decided about. Refused for the reason [`DdlError::NoNewName`] is.
     NoConstraintName,
+    /// A [`TableIndex`] with no name, or an index drop that names none.
+    ///
+    /// Not [`DdlError::NoConstraintName`]'s case: a constraint may be left for
+    /// the server to name, and an index may not — see [`TableIndex::name`].
+    NoIndexName,
+    /// A [`TableIndex`] that covers no columns.
+    NoIndexColumns {
+        /// The index, by its name.
+        index: String,
+    },
     /// A [`TableConstraint::ForeignKey`] that names no table to reference, or
     /// one of whose name parts is empty.
     NoReferencedTable {
@@ -680,11 +1064,15 @@ pub enum DdlError {
     },
     /// [`TableAlter::rename_to`] is `Some("")`.
     NoNewName,
+    /// A [`ColumnOrder`] whose two lists do not name the same columns, or name
+    /// one twice. Always a caller's mistake: both lists are built from one
+    /// table.
+    OrderMismatch,
     /// This dialect has no way to express the change. See the [module
     /// documentation](self).
     Unsupported {
         /// The dialect that cannot express it.
-        dialect: DialectId,
+        dialect: Dialect,
         /// What could not be expressed.
         what: Unsupported,
         /// The column it was asked of, where one is involved.
@@ -715,6 +1103,14 @@ impl fmt::Display for DdlError {
                 "a constraint's name is empty: leave it unset to let the server name the \
                  constraint, which is not the same as naming it nothing",
             ),
+            DdlError::NoIndexName => f.write_str(
+                "an index has no name, and it needs one: every product but PostgreSQL refuses a \
+                 CREATE INDEX without one, and a DROP INDEX has nothing else to go by",
+            ),
+            DdlError::NoIndexColumns { index } => write!(
+                f,
+                "index `{index}` names no columns, and an index over nothing is not an index"
+            ),
             DdlError::NoReferencedTable { constraint } => write!(
                 f,
                 "foreign key `{constraint}` has no usable name for the table it references"
@@ -734,6 +1130,9 @@ impl fmt::Display for DdlError {
                 "column `{column}` is unchanged, so it does not belong in the change list"
             ),
             DdlError::NoNewName => f.write_str("the table's new name is empty"),
+            DdlError::OrderMismatch => f.write_str(
+                "the wanted column order does not name the columns the table has, once each",
+            ),
             DdlError::Unsupported {
                 dialect,
                 what,
@@ -744,31 +1143,21 @@ impl fmt::Display for DdlError {
                     Unsupported::Nullability => "change whether NULL is accepted",
                     Unsupported::Default => "change the default",
                     Unsupported::ConstraintDrop => "drop a constraint",
+                    Unsupported::ConstraintAdd => "add a constraint to a table that exists",
                     Unsupported::ReferenceWithoutColumns => {
                         "write a foreign key that does not name the columns it references"
                     }
+                    Unsupported::TableRename => "rename a table",
+                    Unsupported::ColumnOrder => "move a column",
+                    Unsupported::ReferentialAction => {
+                        "write a foreign key with that ON DELETE or ON UPDATE action"
+                    }
                 };
-                let reason = match (dialect, what) {
-                    (DialectId::MsSql, Unsupported::Default) => {
-                        "SQL Server holds a default as a separately named constraint rather than \
-                         a column attribute, and the catalog does not report that name, so there \
-                         is nothing to drop and re-add"
-                    }
-                    (
-                        DialectId::MySql | DialectId::MariaDb,
-                        Unsupported::ReferenceWithoutColumns,
-                    ) => {
-                        "this product resolves no reference on its own, so the columns of the \
-                         parent's key have to be spelled out, where the others read an omitted \
-                         list as that table's own primary key"
-                    }
-                    (DialectId::Sqlite, _) => {
-                        "SQLite has no ALTER TABLE form for it, and the table would have to be \
-                         rebuilt — a new table, a copy of every row, a drop and a rename"
-                    }
-                    _ => "this product has no ALTER TABLE form for it",
-                };
-                write!(f, "{} cannot {action}", product(*dialect))?;
+                let vendor = dialect.vendor();
+                let reason = vendor
+                    .unsupported_reason(*what)
+                    .unwrap_or("this product has no ALTER TABLE form for it");
+                write!(f, "{} cannot {action}", vendor.product())?;
                 if let Some(column) = column {
                     write!(f, " of column `{column}`")?;
                 }
@@ -780,29 +1169,9 @@ impl fmt::Display for DdlError {
 
 impl std::error::Error for DdlError {}
 
-/// The product's name as a person writes it, for a message about that product.
-///
-/// [`DialectId::as_str`] is deliberately the lower-case `drivers.json` spelling
-/// and round-trips through [`Dialect::from_id`]; a sentence that named the
-/// product twice, once as `mssql` and once as SQL Server, would be reading a
-/// configuration key aloud.
-const fn product(dialect: DialectId) -> &'static str {
-    match dialect {
-        DialectId::Generic => "generic SQL",
-        DialectId::H2 => "H2",
-        DialectId::Postgres => "PostgreSQL",
-        DialectId::MySql => "MySQL",
-        DialectId::MariaDb => "MariaDB",
-        DialectId::Sqlite => "SQLite",
-        DialectId::Oracle => "Oracle",
-        DialectId::MsSql => "SQL Server",
-        DialectId::Db2 => "Db2",
-    }
-}
-
 /// How a column rename is spelled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ColumnRename {
+pub(crate) enum ColumnRename {
     /// `ALTER TABLE t RENAME COLUMN a TO b`: PostgreSQL, Oracle, SQLite,
     /// generic.
     RenameColumn,
@@ -816,11 +1185,14 @@ enum ColumnRename {
     /// `EXEC sp_rename '<table>.<column>', '<new name>', 'COLUMN'`: SQL
     /// Server, which has no `ALTER` form at all.
     SpRename,
+    /// `ALTER TABLE t ALTER COLUMN a TO b`: Firebird, which takes neither
+    /// `RENAME COLUMN` nor H2's `RENAME TO`.
+    AlterTo,
 }
 
 /// How a column's type, nullability and default are changed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AttrStyle {
+pub(crate) enum AttrStyle {
     /// One independent clause per attribute, one statement each: PostgreSQL,
     /// H2, generic.
     Clauses,
@@ -835,9 +1207,10 @@ enum AttrStyle {
     Rebuild,
 }
 
-/// How a constraint is dropped.
+/// How a constraint is dropped — and whether one can be added to a table that
+/// exists, which every product that drops one by statement can.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DropStyle {
+pub(crate) enum DropStyle {
     /// `DROP CONSTRAINT n`, whatever the kind.
     Named,
     /// One spelling per kind: the MySQL family, which has no generic form for
@@ -855,44 +1228,109 @@ enum DropStyle {
         /// `CONSTRAINT`.
         check: &'static str,
     },
-    /// Not at all: SQLite.
+    /// Not at all, and none can be added either: SQLite, whose `ALTER TABLE`
+    /// has no constraint clause in either direction. Both are
+    /// [`Unsupported`] — [`Unsupported::ConstraintDrop`] and
+    /// [`Unsupported::ConstraintAdd`].
     Rebuild,
 }
 
 /// How the table itself is renamed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TableRename {
+pub(crate) enum TableRename {
     /// `ALTER TABLE t RENAME TO n`.
     RenameTo,
     /// `RENAME TABLE t TO n`: Db2, whose `ALTER TABLE` has no rename clause.
     RenameTable,
     /// `EXEC sp_rename '<table>', '<new name>'`: SQL Server.
     SpRename,
+    /// Not at all: Firebird, which has no way to rename a table. A rename is
+    /// [`Unsupported::TableRename`].
+    None,
+}
+
+/// How a column is moved to another place in its table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ColumnMove {
+    /// Not at all: the standard has no column order to change, and nearly
+    /// every product would have to rebuild the table. A move is
+    /// [`Unsupported::ColumnOrder`].
+    None,
+    /// `ALTER TABLE t MODIFY COLUMN <definition> FIRST | AFTER p`: the MySQL
+    /// family, which restates the whole column to move it — from
+    /// [`MovedColumn::definition`] where the caller has the server's text.
+    Restate,
+    /// `ALTER TABLE t ALTER COLUMN c POSITION n`: Firebird, by a one-based
+    /// position that shifts the columns after it.
+    Position,
+}
+
+/// How a `CREATE INDEX` names the index and the table it is on.
+///
+/// The index goes in the table's own schema on every product, and the products
+/// disagree about which of the two names says so.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IndexCreate {
+    /// `CREATE INDEX i ON s.t`: the index takes the table's schema by itself,
+    /// and a qualified name is a syntax error. PostgreSQL, SQL Server, the
+    /// MySQL family, generic.
+    Bare,
+    /// `CREATE INDEX s.i ON s.t`: Oracle, Db2 and H2, where a bare name puts
+    /// the index in the session's current schema — not the table's, and not
+    /// where the drop below looks for it.
+    Qualified,
+    /// `CREATE INDEX s.i ON t`: SQLite, whose grammar takes the schema on the
+    /// index and refuses it on the table.
+    QualifiedOnBare,
+}
+
+/// How an index is dropped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IndexDrop {
+    /// `DROP INDEX s.i`: an index is a schema object of its own. PostgreSQL,
+    /// Oracle, Db2, H2, SQLite, generic.
+    Qualified,
+    /// `DROP INDEX i ON s.t`: SQL Server and the MySQL family, where an index
+    /// is named within its table and two tables may each have an `ix`.
+    OnTable,
 }
 
 /// The per-dialect spellings of one `ALTER TABLE`, and the two disagreements a
 /// `CREATE TABLE` runs into.
 ///
-/// A flat record, one static per dialect, in the shape and for the reason
-/// [`Syntax`](crate::Syntax) is one: every place the products disagree is
-/// listed once, so adding a dialect is adding a row rather than editing a
-/// branch in each emitter. That is why
+/// A flat record, one row per dialect in that dialect's own file, in the shape
+/// and for the reason [`Syntax`](crate::Syntax) is one: every place the
+/// products disagree is listed once, so adding a dialect is adding a row
+/// rather than editing a branch in each emitter. That is why
 /// [`named_reference_columns`](AlterStyle::named_reference_columns) is a field
 /// here rather than a `DialectId::MySql` test at the one site that reads it —
 /// a reader looking for "where do the products differ" should find all of it
 /// in one record, including the rows a `CREATE` cares about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct AlterStyle {
+pub(crate) struct AlterStyle {
     /// The keyword that adds a column: `ADD COLUMN`, or the bare `ADD` that
     /// Oracle and SQL Server require.
-    add: &'static str,
+    pub(crate) add: &'static str,
+    /// The keyword that drops a column: `DROP COLUMN`, or the bare `DROP`
+    /// Firebird requires.
+    pub(crate) drop: &'static str,
+    /// What `ALTER COLUMN c` takes ahead of a new type in the
+    /// [`AttrStyle::Clauses`] style: the standard's `SET DATA TYPE`, or the
+    /// bare `TYPE` of Firebird, which takes no other.
+    pub(crate) retype: &'static str,
+    /// The statement a unique constraint is dropped by, for a product that
+    /// drops one as the index it is rather than as a constraint: CockroachDB's
+    /// `DROP INDEX {table}@{constraint} CASCADE`. `{table}` is the table as
+    /// the rest of the batch names it, `{constraint}` the constraint, quoted.
+    /// `None` is [`Self::constraints`]' spelling.
+    pub(crate) unique_drop: Option<&'static str>,
     /// `DEFAULT` precedes `NOT NULL` inside a column definition.
     ///
     /// Oracle, whose grammar puts the default in the datatype clause, ahead of
     /// the inline constraints. Everyone else documents the reverse. One of the
     /// two fields [`plan_create`] reads: a column definition is the same
     /// fragment inside a `CREATE TABLE` as it is after an `ADD`.
-    default_first: bool,
+    pub(crate) default_first: bool,
     /// A `REFERENCES` clause has to name the columns it references.
     ///
     /// MySQL and MariaDB, which resolve no reference on their own and answer
@@ -900,15 +1338,25 @@ struct AlterStyle {
     /// product reads as the parent's own primary key. The other field
     /// [`plan_create`] reads, and the one that turns into
     /// [`Unsupported::ReferenceWithoutColumns`].
-    named_reference_columns: bool,
+    pub(crate) named_reference_columns: bool,
     /// How a column rename is spelled.
-    column_rename: ColumnRename,
+    pub(crate) column_rename: ColumnRename,
     /// How a column's attributes are changed.
-    attrs: AttrStyle,
+    pub(crate) attrs: AttrStyle,
     /// How a constraint is dropped.
-    constraints: DropStyle,
+    pub(crate) constraints: DropStyle,
     /// How the table is renamed.
-    table_rename: TableRename,
+    pub(crate) table_rename: TableRename,
+    /// How a column is moved to another place.
+    pub(crate) column_move: ColumnMove,
+    /// The actions a foreign key's `ON DELETE` takes here.
+    pub(crate) on_delete: &'static [ReferentialAction],
+    /// The actions its `ON UPDATE` takes here; empty for none at all.
+    pub(crate) on_update: &'static [ReferentialAction],
+    /// How a `CREATE INDEX` names the index and its table.
+    pub(crate) index_create: IndexCreate,
+    /// How an index is dropped.
+    pub(crate) index_drop: IndexDrop,
     /// A changed type, a changed nullability or a dropped column leaves the
     /// table in *reorg pending*, and the batch ends with the `REORG` that
     /// clears it.
@@ -922,113 +1370,38 @@ struct AlterStyle {
     /// not need it, but telling that apart would mean reading the type text
     /// this module passes through unread, and an unneeded `REORG` costs time
     /// where a missing one costs the table.
-    reorg: bool,
+    pub(crate) reorg: bool,
 }
 
 impl AlterStyle {
-    /// Standard SQL, and what the rows below start from.
-    const GENERIC: Self = Self {
+    /// Standard SQL, and what each product's row starts from.
+    pub(crate) const STANDARD: Self = Self {
         add: "ADD COLUMN",
+        drop: "DROP COLUMN",
+        retype: "SET DATA TYPE",
+        unique_drop: None,
         default_first: false,
         named_reference_columns: false,
         column_rename: ColumnRename::RenameColumn,
         attrs: AttrStyle::Clauses,
         constraints: DropStyle::Named,
         table_rename: TableRename::RenameTo,
+        column_move: ColumnMove::None,
+        on_delete: &ReferentialAction::ALL,
+        on_update: &ReferentialAction::ALL,
+        index_create: IndexCreate::Bare,
+        index_drop: IndexDrop::Qualified,
         reorg: false,
     };
-
-    /// PostgreSQL: the standard form throughout.
-    const POSTGRES: Self = Self::GENERIC;
-
-    /// H2: standard except that a rename is a clause of `ALTER COLUMN`.
-    const H2: Self = Self {
-        column_rename: ColumnRename::AlterRenameTo,
-        ..Self::GENERIC
-    };
-
-    /// MySQL: `CHANGE`/`MODIFY COLUMN` restate the definition, each kind of
-    /// constraint has its own `DROP`, and a reference names its columns.
-    const MYSQL: Self = Self {
-        named_reference_columns: true,
-        column_rename: ColumnRename::Change,
-        attrs: AttrStyle::Restate,
-        constraints: DropStyle::PerKind { check: "CHECK" },
-        ..Self::GENERIC
-    };
-
-    /// MariaDB: MySQL's row with one word changed.
-    ///
-    /// The fork kept the grammar down to `CHANGE COLUMN` and the reference it
-    /// will not resolve, and parted company at the check constraint alone —
-    /// `ALTER TABLE t DROP CHECK c` is SQLSTATE 42000 on a MariaDB 11, which
-    /// spells it `DROP CONSTRAINT c` and has since 10.2.22. Both spellings are
-    /// exclusive to their product, so this is a row rather than a widened
-    /// MySQL one: MySQL 8.0.16 through 8.0.18 have no `DROP CONSTRAINT` to
-    /// share.
-    const MARIADB: Self = Self {
-        constraints: DropStyle::PerKind {
-            check: "CONSTRAINT",
-        },
-        ..Self::MYSQL
-    };
-
-    /// SQLite: adds, drops and renames only.
-    const SQLITE: Self = Self {
-        attrs: AttrStyle::Rebuild,
-        constraints: DropStyle::Rebuild,
-        ..Self::GENERIC
-    };
-
-    /// Oracle: a bare `ADD`, the default ahead of `NOT NULL`, and a `MODIFY`
-    /// that names only what changed.
-    const ORACLE: Self = Self {
-        add: "ADD",
-        default_first: true,
-        attrs: AttrStyle::ModifyChanged,
-        ..Self::GENERIC
-    };
-
-    /// SQL Server: a bare `ADD`, `sp_rename` for both renames, and an
-    /// `ALTER COLUMN` that carries type and nullability together.
-    const MSSQL: Self = Self {
-        add: "ADD",
-        column_rename: ColumnRename::SpRename,
-        attrs: AttrStyle::TypeWithNull,
-        table_rename: TableRename::SpRename,
-        ..Self::GENERIC
-    };
-
-    /// Db2: the standard clauses, `RENAME TABLE` for the table, and a
-    /// `REORG` after the changes that need one.
-    const DB2: Self = Self {
-        table_rename: TableRename::RenameTable,
-        reorg: true,
-        ..Self::GENERIC
-    };
-
-    /// The row for `dialect`.
-    const fn of(dialect: DialectId) -> &'static Self {
-        match dialect {
-            DialectId::Generic => &Self::GENERIC,
-            DialectId::H2 => &Self::H2,
-            DialectId::Postgres => &Self::POSTGRES,
-            DialectId::MySql => &Self::MYSQL,
-            DialectId::MariaDb => &Self::MARIADB,
-            DialectId::Sqlite => &Self::SQLITE,
-            DialectId::Oracle => &Self::ORACLE,
-            DialectId::MsSql => &Self::MSSQL,
-            DialectId::Db2 => &Self::DB2,
-        }
-    }
 }
 
 /// Turns one table's staged structure edits into the statements that apply
 /// them.
 ///
-/// The batch is ordered constraint drops, column adds, column changes, column
-/// drops, table rename; see the [module documentation](self) for why, and for
-/// why a statement is a string with nothing bound to it.
+/// The batch is ordered constraint drops, index drops, column adds, column
+/// changes, column drops, column moves, index creates, constraint adds, table
+/// rename; see the [module documentation](self)
+/// for why, and for why a statement is a string with nothing bound to it.
 ///
 /// A dialect that cannot express one of the changes is
 /// [`DdlError::Unsupported`] rather than a statement it would reject — SQLite
@@ -1060,11 +1433,14 @@ pub fn plan_alter(alter: &TableAlter, dialect: &Dialect) -> Result<Vec<String>, 
         return Err(DdlError::NoTable);
     }
     let table = dialect.qualify(alter.table.iter().map(String::as_str));
-    let style = AlterStyle::of(dialect.id());
+    let style = dialect.vendor().alter_style();
 
     let mut batch = Vec::new();
     for constraint in &alter.drop_constraints {
         batch.push(drop_constraint(&table, constraint, style, dialect)?);
+    }
+    for name in &alter.drop_indexes {
+        batch.push(drop_index(&alter.table, name, style, dialect)?);
     }
     for column in &alter.adds {
         batch.push(format!(
@@ -1079,9 +1455,13 @@ pub fn plan_alter(alter: &TableAlter, dialect: &Dialect) -> Result<Vec<String>, 
     for name in &alter.drops {
         let name = named(name)?;
         batch.push(format!(
-            "ALTER TABLE {table} DROP COLUMN {}",
+            "ALTER TABLE {table} {} {}",
+            style.drop,
             dialect.quote_ident(name)
         ));
+    }
+    if let Some(order) = &alter.order {
+        move_columns(&mut batch, &table, order, style, dialect)?;
     }
     // Before the table rename, so the command names the table the way every
     // statement above it did; Db2 renames a table in reorg pending as readily
@@ -1092,19 +1472,36 @@ pub fn plan_alter(alter: &TableAlter, dialect: &Dialect) -> Result<Vec<String>, 
             quote_literal(&table)
         ));
     }
+    for index in &alter.add_indexes {
+        batch.push(create_index(&alter.table, index, style, dialect)?);
+    }
+    for constraint in &alter.add_constraints {
+        if style.constraints == DropStyle::Rebuild {
+            return Err(DdlError::Unsupported {
+                dialect: *dialect,
+                what: Unsupported::ConstraintAdd,
+                column: None,
+            });
+        }
+        batch.push(format!(
+            "ALTER TABLE {table} ADD {}",
+            table_constraint(constraint, style, dialect)?
+        ));
+    }
     if let Some(new_name) = &alter.rename_to {
         if new_name.is_empty() {
             return Err(DdlError::NoNewName);
         }
-        batch.push(rename_table(&table, new_name, style, dialect));
+        batch.push(rename_table(&table, new_name, style, dialect)?);
     }
     Ok(batch)
 }
 
-/// Turns one table's definition into the statement that creates it.
+/// Turns one table's definition into the statements that create it.
 ///
-/// One statement, in a `Vec` of one, written across several lines: it is the
-/// confirmation the user reads before it runs, and the [module
+/// The `CREATE TABLE`, and after it one `CREATE INDEX` for each of
+/// [`TableCreate::indexes`]. The first is written across several lines: it is
+/// the confirmation the user reads before it runs, and the [module
 /// documentation](self) says why that and the rest of the shape are what they
 /// are.
 ///
@@ -1146,7 +1543,7 @@ pub fn plan_create(create: &TableCreate, dialect: &Dialect) -> Result<Vec<String
         return Err(DdlError::NoColumns);
     }
     let table = dialect.qualify(create.table.iter().map(String::as_str));
-    let style = AlterStyle::of(dialect.id());
+    let style = dialect.vendor().alter_style();
 
     let mut items = Vec::with_capacity(create.columns.len() + create.constraints.len());
     for column in &create.columns {
@@ -1161,7 +1558,11 @@ pub fn plan_create(create: &TableCreate, dialect: &Dialect) -> Result<Vec<String
         .map(|item| format!("{CREATE_INDENT}{item}"))
         .collect::<Vec<_>>()
         .join(",\n");
-    Ok(vec![format!("CREATE TABLE {table} (\n{body}\n)")])
+    let mut batch = vec![format!("CREATE TABLE {table} (\n{body}\n)")];
+    for index in &create.indexes {
+        batch.push(create_index(&create.table, index, style, dialect)?);
+    }
+    Ok(batch)
 }
 
 /// What one line of a `CREATE TABLE` body is indented by.
@@ -1202,6 +1603,8 @@ fn table_constraint(
         TableConstraint::ForeignKey {
             references,
             referenced_columns,
+            on_delete,
+            on_update,
             ..
         } => {
             if references.is_empty() || references.iter().any(|part| part.is_empty()) {
@@ -1211,7 +1614,7 @@ fn table_constraint(
             }
             if referenced_columns.is_empty() && style.named_reference_columns {
                 return Err(DdlError::Unsupported {
-                    dialect: dialect.id(),
+                    dialect: *dialect,
                     what: Unsupported::ReferenceWithoutColumns,
                     // No column: the clause is refused as a whole, and naming
                     // one of the several it may cover would point at the wrong
@@ -1237,7 +1640,24 @@ fn table_constraint(
             } else {
                 format!(" ({})", column_list(referenced_columns, dialect)?)
             };
-            format!("{prefix}{keyword} ({columns}) REFERENCES {target}{referenced}")
+            let mut actions = String::new();
+            for (event, action, taken) in [
+                ("DELETE", on_delete, style.on_delete),
+                ("UPDATE", on_update, style.on_update),
+            ] {
+                let Some(action) = action else {
+                    continue;
+                };
+                if !taken.contains(action) {
+                    return Err(DdlError::Unsupported {
+                        dialect: *dialect,
+                        what: Unsupported::ReferentialAction,
+                        column: None,
+                    });
+                }
+                actions.push_str(&format!(" ON {event} {}", action.keyword()));
+            }
+            format!("{prefix}{keyword} ({columns}) REFERENCES {target}{referenced}{actions}")
         }
     })
 }
@@ -1280,6 +1700,12 @@ fn column_def(
     } else {
         out.push_str(not_null);
         out.push_str(&default);
+    }
+    if let Some(extra) = column.extra_sql.as_deref().map(str::trim)
+        && !extra.is_empty()
+    {
+        out.push(' ');
+        out.push_str(extra);
     }
     Ok(out)
 }
@@ -1335,7 +1761,7 @@ fn change_attributes(
     // rename, if there is one, comes after all of them.
     let column = dialect.quote_ident(&from.name);
     let unsupported = |what| DdlError::Unsupported {
-        dialect: dialect.id(),
+        dialect: *dialect,
         what,
         column: Some(from.name.clone()),
     };
@@ -1353,7 +1779,8 @@ fn change_attributes(
         AttrStyle::Clauses => {
             if retyped {
                 batch.push(format!(
-                    "ALTER TABLE {table} ALTER COLUMN {column} SET DATA TYPE {}",
+                    "ALTER TABLE {table} ALTER COLUMN {column} {} {}",
+                    style.retype,
                     type_sql()?
                 ));
             }
@@ -1465,6 +1892,7 @@ fn rename_column(
             quote_literal(&format!("{table}.{old}")),
             quote_literal(&change.to.name)
         ),
+        ColumnRename::AlterTo => format!("ALTER TABLE {table} ALTER COLUMN {old} TO {new}"),
     })
 }
 
@@ -1479,9 +1907,14 @@ fn needs_reorg(alter: &TableAlter) -> bool {
 }
 
 /// The table rename, which is an `ALTER TABLE` everywhere but Db2 and SQL
-/// Server.
-fn rename_table(table: &str, new_name: &str, style: &AlterStyle, dialect: &Dialect) -> String {
-    match style.table_rename {
+/// Server, and nothing at all on Firebird.
+fn rename_table(
+    table: &str,
+    new_name: &str,
+    style: &AlterStyle,
+    dialect: &Dialect,
+) -> Result<String, DdlError> {
+    Ok(match style.table_rename {
         TableRename::RenameTo => format!(
             "ALTER TABLE {table} RENAME TO {}",
             dialect.quote_ident(new_name)
@@ -1495,7 +1928,14 @@ fn rename_table(table: &str, new_name: &str, style: &AlterStyle, dialect: &Diale
             quote_literal(table),
             quote_literal(new_name)
         ),
-    }
+        TableRename::None => {
+            return Err(DdlError::Unsupported {
+                dialect: *dialect,
+                what: Unsupported::TableRename,
+                column: None,
+            });
+        }
+    })
 }
 
 /// One constraint drop: `DROP CONSTRAINT n` everywhere but the MySQL family,
@@ -1507,6 +1947,9 @@ fn drop_constraint(
     dialect: &Dialect,
 ) -> Result<String, DdlError> {
     let name = dialect.quote_ident(&constraint.name);
+    if let (ConstraintKind::Unique, Some(template)) = (constraint.kind, style.unique_drop) {
+        return Ok(fill(template, &[("table", table), ("constraint", &name)]));
+    }
     Ok(match style.constraints {
         DropStyle::Named => format!("ALTER TABLE {table} DROP CONSTRAINT {name}"),
         DropStyle::PerKind { check } => match constraint.kind {
@@ -1523,12 +1966,483 @@ fn drop_constraint(
         },
         DropStyle::Rebuild => {
             return Err(DdlError::Unsupported {
-                dialect: dialect.id(),
+                dialect: *dialect,
                 what: Unsupported::ConstraintDrop,
                 column: None,
             });
         }
     })
+}
+
+/// The statements that take the columns from [`ColumnOrder::current`] to
+/// [`ColumnOrder::wanted`], fewest first.
+///
+/// The columns of the longest run that is already in the wanted order stay
+/// where they are, and every other one is moved, in wanted order, to just
+/// after the column it is wanted after — or to the front. Moving them in that
+/// order is what makes each placement final: a column is only ever put after
+/// one that is already in its place.
+fn move_columns(
+    batch: &mut Vec<String>,
+    table: &str,
+    order: &ColumnOrder,
+    style: &AlterStyle,
+    dialect: &Dialect,
+) -> Result<(), DdlError> {
+    let wanted: Vec<&str> = order
+        .wanted
+        .iter()
+        .map(|column| named(&column.def.name))
+        .collect::<Result<_, _>>()?;
+    for name in &order.current {
+        named(name)?;
+    }
+    let mut current: Vec<&str> = order.current.iter().map(String::as_str).collect();
+    let mut sorted = current.clone();
+    sorted.sort_unstable();
+    let mut wanted_sorted = wanted.clone();
+    wanted_sorted.sort_unstable();
+    if sorted != wanted_sorted || sorted.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err(DdlError::OrderMismatch);
+    }
+
+    let places: Vec<usize> = wanted
+        .iter()
+        .map(|name| current.iter().position(|held| held == name).unwrap_or(0))
+        .collect();
+    let stays = longest_rising(&places);
+    if stays.iter().all(|stays| *stays) {
+        return Ok(());
+    }
+    if style.column_move == ColumnMove::None {
+        return Err(DdlError::Unsupported {
+            dialect: *dialect,
+            what: Unsupported::ColumnOrder,
+            column: None,
+        });
+    }
+
+    for (at, column) in order.wanted.iter().enumerate() {
+        if stays[at] {
+            continue;
+        }
+        let name = wanted[at];
+        let after = at.checked_sub(1).map(|before| wanted[before]);
+        // Where it lands, for the product that says so by number.
+        current.retain(|held| *held != name);
+        let landing = after.map_or(0, |after| {
+            current.iter().position(|held| *held == after).unwrap_or(0) + 1
+        });
+        current.insert(landing, name);
+        batch.push(match style.column_move {
+            ColumnMove::Restate => {
+                let clause = match column.definition.as_deref() {
+                    Some(definition) if !definition.trim().is_empty() => {
+                        definition.trim().to_string()
+                    }
+                    _ => column_def(&column.def, style, dialect)?,
+                };
+                let place = match after {
+                    Some(after) => format!("AFTER {}", dialect.quote_ident(after)),
+                    None => "FIRST".to_string(),
+                };
+                format!("ALTER TABLE {table} MODIFY COLUMN {clause} {place}")
+            }
+            ColumnMove::Position => format!(
+                "ALTER TABLE {table} ALTER COLUMN {} POSITION {}",
+                dialect.quote_ident(name),
+                landing + 1
+            ),
+            ColumnMove::None => unreachable!("refused above"),
+        });
+    }
+    Ok(())
+}
+
+/// Which of `places` belong to one longest strictly rising run, as a mask.
+///
+/// The patience-sort form, `O(n log n)`: a table of a few hundred columns is
+/// nothing to the quadratic one, but the quadratic one is no simpler.
+fn longest_rising(places: &[usize]) -> Vec<bool> {
+    // `tails[k]` is the index into `places` of the smallest tail of a rising
+    // run of length `k + 1`; `back[i]` the index before `i` in its run.
+    let mut tails: Vec<usize> = Vec::new();
+    let mut back: Vec<Option<usize>> = vec![None; places.len()];
+    for (at, place) in places.iter().enumerate() {
+        let length = tails.partition_point(|tail| places[*tail] < *place);
+        back[at] = length.checked_sub(1).map(|before| tails[before]);
+        if length == tails.len() {
+            tails.push(at);
+        } else {
+            tails[length] = at;
+        }
+    }
+    let mut mask = vec![false; places.len()];
+    let mut at = tails.last().copied();
+    while let Some(index) = at {
+        mask[index] = true;
+        at = back[index];
+    }
+    mask
+}
+
+/// The column clauses of a MySQL-family `SHOW CREATE TABLE`, by name: each
+/// column's whole definition, name first, exactly as the server wrote it.
+///
+/// What [`MovedColumn::definition`] wants. The server writes one column to a
+/// line, its name in backticks and nothing after it but a comma — a newline
+/// inside a comment or a default is written as `\n` — so a line of the body
+/// that starts with a backtick is a column and every other line (the keys, the
+/// indexes, the checks) is not. A name with a backtick in it is written with
+/// the backtick doubled.
+///
+/// ```
+/// use rudbman_sql::column_definitions;
+///
+/// let ddl = "CREATE TABLE `t` (\n  `id` int NOT NULL AUTO_INCREMENT,\n  \
+///            `note` varchar(10) DEFAULT NULL COMMENT 'a, b',\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB";
+/// assert_eq!(
+///     column_definitions(ddl),
+///     [
+///         ("id".to_string(), "`id` int NOT NULL AUTO_INCREMENT".to_string()),
+///         ("note".to_string(), "`note` varchar(10) DEFAULT NULL COMMENT 'a, b'".to_string()),
+///     ]
+/// );
+/// ```
+pub fn column_definitions(create_table: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for line in create_table.lines().skip(1) {
+        let clause = line.trim();
+        if clause.starts_with(')') {
+            break;
+        }
+        let Some(rest) = clause.strip_prefix('`') else {
+            continue;
+        };
+        let mut name = String::new();
+        let mut chars = rest.chars().peekable();
+        let mut closed = false;
+        while let Some(c) = chars.next() {
+            if c == '`' {
+                if chars.peek() == Some(&'`') {
+                    chars.next();
+                    name.push('`');
+                    continue;
+                }
+                closed = true;
+                break;
+            }
+            name.push(c);
+        }
+        if !closed {
+            continue;
+        }
+        let definition = clause.strip_suffix(',').unwrap_or(clause).trim_end();
+        out.push((name, definition.to_string()));
+    }
+    out
+}
+
+/// One MySQL-family column clause, split into the parts the structure pane
+/// edits and the rest, which it carries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColumnClause {
+    /// The column's name, unquoted.
+    pub name: String,
+    /// The type as the server writes it, with what belongs to the type:
+    /// `varchar(10) CHARACTER SET latin1 COLLATE latin1_bin`,
+    /// `enum('a','b')`, `int unsigned`, and a generated column's
+    /// `GENERATED ALWAYS AS (...) VIRTUAL`.
+    pub type_sql: String,
+    /// `NOT NULL`.
+    pub not_null: bool,
+    /// The default as the server writes it — `'abc'`, `'0'`,
+    /// `CURRENT_TIMESTAMP` — or `None` for none, which `DEFAULT NULL` is too.
+    pub default_sql: Option<String>,
+    /// Everything else, in the server's order: `AUTO_INCREMENT`,
+    /// `ON UPDATE ...`, `COMMENT '...'`, `/*!80023 INVISIBLE */` and its
+    /// kin. `None` when there is nothing.
+    pub extra_sql: Option<String>,
+}
+
+impl ColumnClause {
+    /// This clause as a column definition, extras and all.
+    pub fn def(&self) -> ColumnDef {
+        ColumnDef {
+            name: self.name.clone(),
+            type_sql: self.type_sql.clone(),
+            not_null: self.not_null,
+            default_sql: self.default_sql.clone(),
+            extra_sql: self.extra_sql.clone(),
+        }
+    }
+}
+
+/// Splits one of [`column_definitions`]' clauses into a [`ColumnClause`], or
+/// `None` when it does not start with a quoted name and a type.
+///
+/// The server writes a clause in one order — name, type, `NOT NULL`,
+/// `DEFAULT`, then the rest — so this reads it as words, where a quoted string,
+/// a backquoted name, a parenthesized group and a `/* */` comment are each one
+/// word however many spaces are in them. The type runs until the first word
+/// that starts an attribute; `NOT NULL` and `DEFAULT <word>` are taken out;
+/// a bare `NULL` is the nullability the absence of `NOT NULL` already says;
+/// and the rest is kept as it stands.
+///
+/// ```
+/// use rudbman_sql::column_clause;
+///
+/// let clause = column_clause("`id` int unsigned NOT NULL AUTO_INCREMENT COMMENT 'the key'").unwrap();
+/// assert_eq!(clause.type_sql, "int unsigned");
+/// assert!(clause.not_null);
+/// assert_eq!(clause.default_sql, None);
+/// assert_eq!(clause.extra_sql.as_deref(), Some("AUTO_INCREMENT COMMENT 'the key'"));
+/// ```
+pub fn column_clause(clause: &str) -> Option<ColumnClause> {
+    /// The words an attribute starts with, which end the type.
+    const ATTRIBUTES: [&str; 17] = [
+        "NOT",
+        "NULL",
+        "DEFAULT",
+        "ON",
+        "AUTO_INCREMENT",
+        "COMMENT",
+        "INVISIBLE",
+        "VISIBLE",
+        "COLUMN_FORMAT",
+        "STORAGE",
+        "SRID",
+        "PRIMARY",
+        "UNIQUE",
+        "KEY",
+        "CHECK",
+        "ENGINE_ATTRIBUTE",
+        "SECONDARY_ENGINE_ATTRIBUTE",
+    ];
+    let words = clause_words(clause);
+    let (first, rest) = words.split_first()?;
+    let name = first
+        .strip_prefix('`')?
+        .strip_suffix('`')?
+        .replace("``", "`");
+    let starts_attribute = |word: &str| {
+        word.starts_with("/*") || ATTRIBUTES.iter().any(|a| word.eq_ignore_ascii_case(a))
+    };
+    let typed = rest
+        .iter()
+        .position(|word| starts_attribute(word))
+        .unwrap_or(rest.len());
+    if typed == 0 {
+        return None;
+    }
+    let type_sql = rest[..typed].join(" ");
+
+    let mut not_null = false;
+    let mut default_sql = None;
+    let mut extra = Vec::new();
+    let mut at = typed;
+    while at < rest.len() {
+        let word = rest[at];
+        let next = rest.get(at + 1).copied();
+        if word.eq_ignore_ascii_case("NOT") && next.is_some_and(|n| n.eq_ignore_ascii_case("NULL"))
+        {
+            not_null = true;
+            at += 2;
+        } else if word.eq_ignore_ascii_case("NULL") {
+            at += 1;
+        } else if word.eq_ignore_ascii_case("DEFAULT")
+            && let Some(value) = next
+        {
+            default_sql = (!value.eq_ignore_ascii_case("NULL")).then(|| value.to_string());
+            at += 2;
+        } else {
+            extra.push(word);
+            at += 1;
+        }
+    }
+    Some(ColumnClause {
+        name,
+        type_sql,
+        not_null,
+        default_sql,
+        extra_sql: (!extra.is_empty()).then(|| extra.join(" ")),
+    })
+}
+
+/// A clause as words: whitespace apart, except inside quotes, backquotes,
+/// parentheses and comments, which a word swallows whole.
+fn clause_words(clause: &str) -> Vec<&str> {
+    let bytes = clause.as_bytes();
+    let mut words = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at].is_ascii_whitespace() {
+            at += 1;
+            continue;
+        }
+        let start = at;
+        let mut depth = 0usize;
+        while at < bytes.len() {
+            match bytes[at] {
+                b'\'' | b'"' | b'`' => {
+                    let quote = bytes[at];
+                    at += 1;
+                    while at < bytes.len() {
+                        if bytes[at] == b'\\' && quote != b'`' {
+                            at += 2;
+                            continue;
+                        }
+                        if bytes[at] == quote {
+                            // A doubled quote is one quote of the text.
+                            if bytes.get(at + 1) == Some(&quote) {
+                                at += 2;
+                                continue;
+                            }
+                            break;
+                        }
+                        at += 1;
+                    }
+                    at += 1;
+                }
+                b'/' if bytes.get(at + 1) == Some(&b'*') => {
+                    at = clause[at + 2..]
+                        .find("*/")
+                        .map_or(bytes.len(), |end| at + 2 + end + 2);
+                }
+                b'(' => {
+                    depth += 1;
+                    at += 1;
+                }
+                b')' => {
+                    depth = depth.saturating_sub(1);
+                    at += 1;
+                }
+                byte if byte.is_ascii_whitespace() && depth == 0 => break,
+                _ => at += 1,
+            }
+        }
+        words.push(&clause[start..at.min(bytes.len())]);
+    }
+    words
+}
+
+/// Whether `change` is written, on this dialect, by restating the whole
+/// column — and so needs everything the column is in [`ColumnChange::to`],
+/// [`ColumnDef::extra_sql`] included, or loses what is left out.
+///
+/// The MySQL family's, for a change of type, nullability or name; a change of
+/// the default alone is `ALTER COLUMN ... SET DEFAULT` there and restates
+/// nothing. Every other product changes an attribute by a clause of its own.
+pub fn restates_column(change: &ColumnChange, dialect: &Dialect) -> bool {
+    let style = dialect.vendor().alter_style();
+    let (from, to) = (&change.from, &change.to);
+    let renamed = from.name != to.name && style.column_rename == ColumnRename::Change;
+    let rewritten = style.attrs == AttrStyle::Restate
+        && (from.type_sql != to.type_sql || from.not_null != to.not_null);
+    renamed || rewritten
+}
+
+/// One `CREATE [UNIQUE] INDEX`, on the table whose name parts are `table`.
+///
+/// `table` has been checked by the caller: at least one part, none empty.
+fn create_index(
+    table: &[String],
+    index: &TableIndex,
+    style: &AlterStyle,
+    dialect: &Dialect,
+) -> Result<String, DdlError> {
+    if index.name.is_empty() {
+        return Err(DdlError::NoIndexName);
+    }
+    if index.columns.is_empty() {
+        return Err(DdlError::NoIndexColumns {
+            index: index.name.clone(),
+        });
+    }
+    let columns = column_list(&index.columns, dialect)?;
+    let (name, on) = match style.index_create {
+        IndexCreate::Bare => (
+            dialect.quote_ident(&index.name).into_owned(),
+            qualified(table, dialect),
+        ),
+        IndexCreate::Qualified => (
+            in_schema_of(table, &index.name, dialect),
+            qualified(table, dialect),
+        ),
+        IndexCreate::QualifiedOnBare => (
+            in_schema_of(table, &index.name, dialect),
+            dialect
+                .quote_ident(table.last().map(String::as_str).unwrap_or_default())
+                .into_owned(),
+        ),
+    };
+    let unique = if index.unique { "UNIQUE " } else { "" };
+    Ok(format!("CREATE {unique}INDEX {name} ON {on} ({columns})"))
+}
+
+/// One `DROP INDEX`, of an index of the table whose name parts are `table`.
+fn drop_index(
+    table: &[String],
+    name: &str,
+    style: &AlterStyle,
+    dialect: &Dialect,
+) -> Result<String, DdlError> {
+    if name.is_empty() {
+        return Err(DdlError::NoIndexName);
+    }
+    Ok(match style.index_drop {
+        IndexDrop::Qualified => format!("DROP INDEX {}", in_schema_of(table, name, dialect)),
+        IndexDrop::OnTable => format!(
+            "DROP INDEX {} ON {}",
+            dialect.quote_ident(name),
+            qualified(table, dialect)
+        ),
+    })
+}
+
+/// The table's name parts, quoted and joined.
+fn qualified(table: &[String], dialect: &Dialect) -> String {
+    dialect.qualify(table.iter().map(String::as_str))
+}
+
+/// `name` qualified as a sibling of the table: the table's own qualifier,
+/// then `name` where the table's name was.
+fn in_schema_of(table: &[String], name: &str, dialect: &Dialect) -> String {
+    let qualifier = &table[..table.len().saturating_sub(1)];
+    dialect.qualify(
+        qualifier
+            .iter()
+            .map(String::as_str)
+            .chain(std::iter::once(name)),
+    )
+}
+
+/// A profile's template with its holes filled: each `{hole}` of `holes` by
+/// its value, and `{{` and `}}` as the braces they stand for. The profile's
+/// load has checked that it names no other hole.
+fn fill(template: &str, holes: &[(&str, &str)]) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(at) = rest.find(['{', '}']) {
+        out.push_str(&rest[..at]);
+        let tail = &rest[at..];
+        if tail.starts_with("{{") || tail.starts_with("}}") {
+            out.push_str(&tail[..1]);
+            rest = &tail[2..];
+            continue;
+        }
+        if let Some(close) = tail.find('}').filter(|_| tail.starts_with('{'))
+            && let Some((_, value)) = holes.iter().find(|(hole, _)| *hole == &tail[1..close])
+        {
+            out.push_str(value);
+            rest = &tail[close + 1..];
+            continue;
+        }
+        out.push_str(&tail[..1]);
+        rest = &tail[1..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// `name`, or [`DdlError::NoColumnName`] if it is empty.
@@ -1550,18 +2464,10 @@ fn quote_literal(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dialect::DialectId;
 
     /// Every dialect, so a test can say what each of them makes of one input.
-    const ALL: [Dialect; 8] = [
-        Dialect::GENERIC,
-        Dialect::H2,
-        Dialect::POSTGRES,
-        Dialect::MYSQL,
-        Dialect::MARIADB,
-        Dialect::SQLITE,
-        Dialect::ORACLE,
-        Dialect::MSSQL,
-    ];
+    const ALL: &[Dialect] = Dialect::ALL;
 
     /// An alter against `orders`, whose name needs no quoting anywhere but
     /// Oracle-style dialects — so tests that are not about quoting use a table
@@ -1760,23 +2666,23 @@ mod tests {
         );
     }
 
-    /// Dropping a column is the one statement every product spells alike.
+    /// Dropping a column is the one statement every product spells alike;
+    /// Db2 follows it with the `REORG` a dropped column leaves pending.
     #[test]
     fn drop_column_is_universal() {
         let mut alter = orders();
         alter.drops.push("legacy".to_string());
 
-        for dialect in ALL {
-            assert_eq!(
-                sql(&alter, &dialect),
-                [format!(
-                    "ALTER TABLE {} DROP COLUMN {}",
-                    dialect.qualify(["orders"]),
-                    dialect.quote_ident("legacy")
-                )],
-                "{}",
-                dialect.name()
-            );
+        for &dialect in ALL {
+            let table = dialect.qualify(["orders"]);
+            let mut expected = vec![format!(
+                "ALTER TABLE {table} DROP COLUMN {}",
+                dialect.quote_ident("legacy")
+            )];
+            if dialect == Dialect::DB2 {
+                expected.push(format!("CALL SYSPROC.ADMIN_CMD('REORG TABLE {table}')"));
+            }
+            assert_eq!(sql(&alter, &dialect), expected, "{}", dialect.name());
         }
     }
 
@@ -2104,7 +3010,7 @@ mod tests {
         assert_eq!(
             error,
             DdlError::Unsupported {
-                dialect: DialectId::MsSql,
+                dialect: Dialect::MSSQL,
                 what: Unsupported::Default,
                 column: Some("qty".to_string()),
             }
@@ -2129,7 +3035,7 @@ mod tests {
             assert_eq!(
                 plan_alter(&alter, &Dialect::SQLITE),
                 Err(DdlError::Unsupported {
-                    dialect: DialectId::Sqlite,
+                    dialect: Dialect::SQLITE,
                     what,
                     column: Some("qty".to_string()),
                 })
@@ -2137,7 +3043,7 @@ mod tests {
         }
 
         let message = DdlError::Unsupported {
-            dialect: DialectId::Sqlite,
+            dialect: Dialect::SQLITE,
             what: Unsupported::ColumnType,
             column: Some("qty".to_string()),
         }
@@ -2233,10 +3139,909 @@ mod tests {
         assert_eq!(
             plan_alter(&alter, &Dialect::SQLITE),
             Err(DdlError::Unsupported {
-                dialect: DialectId::Sqlite,
+                dialect: Dialect::SQLITE,
                 what: Unsupported::ConstraintDrop,
                 column: None,
             })
+        );
+    }
+
+    /// A constraint added to a table that exists is the `CREATE TABLE` clause
+    /// after an `ALTER TABLE t ADD`, on every product that has one: named or
+    /// left to the server, and on the MySQL family a reference that names its
+    /// columns.
+    #[test]
+    fn constraint_adds_are_the_create_clause_after_add() {
+        let mut alter = orders();
+        alter
+            .add_constraints
+            .push(TableConstraint::primary_key(["id"]).with_name("orders_pk"));
+        alter
+            .add_constraints
+            .push(TableConstraint::unique(["code", "region"]));
+        alter.add_constraints.push(TableConstraint::foreign_key_to(
+            ["cust_id"],
+            ["app", "customers"],
+            ["id"],
+        ));
+
+        assert_eq!(
+            sql(&alter, &Dialect::POSTGRES),
+            [
+                "ALTER TABLE orders ADD CONSTRAINT orders_pk PRIMARY KEY (id)",
+                "ALTER TABLE orders ADD UNIQUE (code, region)",
+                "ALTER TABLE orders ADD FOREIGN KEY (cust_id) REFERENCES app.customers (id)",
+            ]
+        );
+        assert_eq!(
+            sql(&alter, &Dialect::MYSQL),
+            [
+                "ALTER TABLE orders ADD CONSTRAINT orders_pk PRIMARY KEY (id)",
+                "ALTER TABLE orders ADD UNIQUE (code, region)",
+                "ALTER TABLE orders ADD FOREIGN KEY (cust_id) REFERENCES app.customers (id)",
+            ]
+        );
+        // The same three clauses everywhere else, quoted as each product
+        // quotes: the bare `ADD` is not `style.add`, which is a column's.
+        for dialect in [
+            Dialect::GENERIC,
+            Dialect::H2,
+            Dialect::ORACLE,
+            Dialect::MSSQL,
+            Dialect::DB2,
+            Dialect::MARIADB,
+        ] {
+            let q = |name: &str| dialect.quote_ident(name).into_owned();
+            let table = dialect.qualify(["orders"]);
+            assert_eq!(
+                sql(&alter, &dialect),
+                [
+                    format!(
+                        "ALTER TABLE {table} ADD CONSTRAINT {} PRIMARY KEY ({})",
+                        q("orders_pk"),
+                        q("id")
+                    ),
+                    format!(
+                        "ALTER TABLE {table} ADD UNIQUE ({}, {})",
+                        q("code"),
+                        q("region")
+                    ),
+                    format!(
+                        "ALTER TABLE {table} ADD FOREIGN KEY ({}) REFERENCES {} ({})",
+                        q("cust_id"),
+                        dialect.qualify(["app", "customers"]),
+                        q("id")
+                    ),
+                ],
+                "{}",
+                dialect.name()
+            );
+        }
+    }
+
+    /// The adds come after every column statement, so a key can cover a column
+    /// the batch adds, makes `NOT NULL` or renames, and before the table
+    /// rename, so they name the table the way the catalog still does.
+    #[test]
+    fn constraint_adds_follow_the_columns_and_precede_the_rename() {
+        // Spelled in the case the product folds to, so nothing is quoted.
+        let batch = |name: fn(&str) -> String| {
+            let mut alter = TableAlter::new([name("orders")]);
+            alter.drop_constraints.push(ConstraintDrop {
+                kind: ConstraintKind::PrimaryKey,
+                name: name("old_pk"),
+            });
+            alter.adds.push(ColumnDef::new(name("code"), "text"));
+            alter.changes.push(change(
+                ColumnDef::new(name("num"), "integer"),
+                ColumnDef::new(name("id"), "integer").with_not_null(true),
+            ));
+            alter.drops.push(name("legacy"));
+            alter
+                .add_constraints
+                .push(TableConstraint::primary_key([name("id")]));
+            alter
+                .add_constraints
+                .push(TableConstraint::unique([name("code")]));
+            alter.rename_to = Some(name("order_lines"));
+            alter
+        };
+
+        assert_eq!(
+            sql(&batch(str::to_string), &Dialect::POSTGRES),
+            [
+                "ALTER TABLE orders DROP CONSTRAINT old_pk",
+                "ALTER TABLE orders ADD COLUMN code text",
+                "ALTER TABLE orders ALTER COLUMN num SET NOT NULL",
+                "ALTER TABLE orders RENAME COLUMN num TO id",
+                "ALTER TABLE orders DROP COLUMN legacy",
+                "ALTER TABLE orders ADD PRIMARY KEY (id)",
+                "ALTER TABLE orders ADD UNIQUE (code)",
+                "ALTER TABLE orders RENAME TO order_lines",
+            ]
+        );
+
+        // On Db2 they wait for the `REORG` too: a table in reorg pending
+        // refuses the index a key is built on.
+        assert_eq!(
+            sql(&batch(str::to_uppercase), &Dialect::DB2),
+            [
+                "ALTER TABLE ORDERS DROP CONSTRAINT OLD_PK",
+                "ALTER TABLE ORDERS ADD COLUMN CODE text",
+                "ALTER TABLE ORDERS ALTER COLUMN NUM SET NOT NULL",
+                "ALTER TABLE ORDERS RENAME COLUMN NUM TO ID",
+                "ALTER TABLE ORDERS DROP COLUMN LEGACY",
+                "CALL SYSPROC.ADMIN_CMD('REORG TABLE ORDERS')",
+                "ALTER TABLE ORDERS ADD PRIMARY KEY (ID)",
+                "ALTER TABLE ORDERS ADD UNIQUE (CODE)",
+                "RENAME TABLE ORDERS TO ORDER_LINES",
+            ]
+        );
+    }
+
+    /// What a `CREATE` refuses in a constraint is refused in an `ADD` too, and
+    /// SQLite, which has no clause for either direction, refuses the add as a
+    /// whole.
+    #[test]
+    fn a_constraint_add_is_refused_as_the_create_refuses_it() {
+        let only = |constraint: TableConstraint, dialect: &Dialect| {
+            let mut alter = orders();
+            alter.add_constraints.push(constraint);
+            plan_alter(&alter, dialect)
+        };
+
+        assert_eq!(
+            only(TableConstraint::unique(["code"]), &Dialect::SQLITE),
+            Err(DdlError::Unsupported {
+                dialect: Dialect::SQLITE,
+                what: Unsupported::ConstraintAdd,
+                column: None,
+            })
+        );
+        let refusal = only(TableConstraint::unique(["code"]), &Dialect::SQLITE)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refusal.starts_with("SQLite cannot add a constraint to a table that exists: "),
+            "{refusal}"
+        );
+
+        assert_eq!(
+            only(
+                TableConstraint::foreign_key(["cust_id"], ["customers"]),
+                &Dialect::MYSQL
+            ),
+            Err(DdlError::Unsupported {
+                dialect: Dialect::MYSQL,
+                what: Unsupported::ReferenceWithoutColumns,
+                column: None,
+            })
+        );
+        assert_eq!(
+            only(
+                TableConstraint::foreign_key(["cust_id"], ["customers"]),
+                &Dialect::POSTGRES
+            ),
+            Ok(vec![
+                "ALTER TABLE orders ADD FOREIGN KEY (cust_id) REFERENCES customers".to_string()
+            ])
+        );
+        assert_eq!(
+            only(
+                TableConstraint::primary_key(Vec::<String>::new()),
+                &Dialect::POSTGRES
+            ),
+            Err(DdlError::NoConstraintColumns {
+                constraint: "PRIMARY KEY".to_string(),
+            })
+        );
+        assert_eq!(
+            only(
+                TableConstraint::unique(["code"]).with_name(""),
+                &Dialect::POSTGRES
+            ),
+            Err(DdlError::NoConstraintName)
+        );
+    }
+
+    /// `current` and `wanted` over four `int` columns named by one letter each.
+    fn reorder(current: &str, wanted: &str) -> TableAlter {
+        let mut alter = orders();
+        alter.order = Some(ColumnOrder {
+            current: current.chars().map(String::from).collect(),
+            wanted: wanted
+                .chars()
+                .map(|name| MovedColumn::new(ColumnDef::new(name.to_string(), "int")))
+                .collect(),
+        });
+        alter
+    }
+
+    /// The columns outside the longest run already in order are moved, and
+    /// nothing else: a column taken from one end to the other is one
+    /// statement, not three.
+    #[test]
+    fn columns_are_moved_by_as_few_statements_as_there_are() {
+        assert_eq!(
+            sql(&reorder("abcd", "bcda"), &Dialect::MYSQL),
+            ["ALTER TABLE orders MODIFY COLUMN a int AFTER d"]
+        );
+        assert_eq!(
+            sql(&reorder("abcd", "dabc"), &Dialect::MYSQL),
+            ["ALTER TABLE orders MODIFY COLUMN d int FIRST"]
+        );
+        assert_eq!(
+            sql(&reorder("abcd", "badc"), &Dialect::MYSQL),
+            [
+                "ALTER TABLE orders MODIFY COLUMN b int FIRST",
+                "ALTER TABLE orders MODIFY COLUMN d int AFTER a",
+            ]
+        );
+        assert_eq!(
+            sql(&reorder("abcd", "dcba"), &Dialect::MYSQL).len(),
+            3,
+            "reversed, one column stays"
+        );
+        // An order the batch already leaves is no statement at all, on a
+        // product that could not move a column either.
+        assert!(sql(&reorder("abcd", "abcd"), &Dialect::POSTGRES).is_empty());
+        assert_eq!(
+            sql(&reorder("abcd", "abcd"), &Dialect::MARIADB),
+            Vec::<String>::new()
+        );
+    }
+
+    /// The MySQL family restates a moved column, and restates the server's own
+    /// clause where it has one — which is how an `AUTO_INCREMENT` or a comment
+    /// survives the move.
+    #[test]
+    fn a_moved_column_is_restated_by_the_servers_own_text() {
+        let mut alter = orders();
+        alter.order = Some(ColumnOrder {
+            current: vec!["id".into(), "note".into()],
+            wanted: vec![
+                MovedColumn::new(ColumnDef::new("note", "varchar(10)"))
+                    .with_definition("`note` varchar(10) DEFAULT NULL COMMENT 'kept'"),
+                MovedColumn::new(ColumnDef::new("id", "int").with_not_null(true)),
+            ],
+        });
+        assert_eq!(
+            sql(&alter, &Dialect::MYSQL),
+            [
+                "ALTER TABLE orders MODIFY COLUMN `note` varchar(10) DEFAULT NULL COMMENT 'kept' FIRST"
+            ]
+        );
+        // Without it, the definition the batch holds; and that one has to
+        // have a type.
+        let mut alter = reorder("ab", "ba");
+        if let Some(order) = &mut alter.order {
+            order.wanted[0].def.type_sql.clear();
+        }
+        assert_eq!(
+            plan_alter(&alter, &Dialect::MYSQL),
+            Err(DdlError::NoTypeSql {
+                column: "b".to_string()
+            })
+        );
+    }
+
+    /// Every other built-in product has no statement for it, and says so by
+    /// name.
+    #[test]
+    fn a_move_is_refused_where_there_is_no_statement_for_it() {
+        for dialect in [
+            Dialect::GENERIC,
+            Dialect::H2,
+            Dialect::POSTGRES,
+            Dialect::SQLITE,
+            Dialect::ORACLE,
+            Dialect::MSSQL,
+            Dialect::DB2,
+        ] {
+            assert_eq!(
+                plan_alter(&reorder("ab", "ba"), &dialect),
+                Err(DdlError::Unsupported {
+                    dialect,
+                    what: Unsupported::ColumnOrder,
+                    column: None,
+                }),
+                "{}",
+                dialect.name()
+            );
+        }
+        assert!(
+            DdlError::Unsupported {
+                dialect: Dialect::POSTGRES,
+                what: Unsupported::ColumnOrder,
+                column: None,
+            }
+            .to_string()
+            .contains("cannot move a column")
+        );
+    }
+
+    /// Two lists that do not name the same columns once each are the caller's
+    /// mistake, and nothing is written for them.
+    #[test]
+    fn an_order_over_other_columns_is_rejected() {
+        for (current, wanted) in [("abc", "ab"), ("abc", "abd"), ("aab", "aba")] {
+            assert_eq!(
+                plan_alter(&reorder(current, wanted), &Dialect::MYSQL),
+                Err(DdlError::OrderMismatch),
+                "{current} -> {wanted}"
+            );
+        }
+        let mut alter = reorder("ab", "ba");
+        if let Some(order) = &mut alter.order {
+            order.current[0].clear();
+        }
+        assert_eq!(
+            plan_alter(&alter, &Dialect::MYSQL),
+            Err(DdlError::NoColumnName)
+        );
+    }
+
+    /// The moves follow every column statement, so a column is moved by the
+    /// name the batch has given it and after one by its new name, and precede
+    /// the indexes and the rename.
+    #[test]
+    fn moves_follow_the_column_statements_and_precede_the_rest() {
+        let mut alter = orders();
+        alter.adds.push(ColumnDef::new("code", "text"));
+        alter.changes.push(change(
+            ColumnDef::new("num", "int"),
+            ColumnDef::new("qty", "int"),
+        ));
+        alter.drops.push("legacy".to_string());
+        alter.order = Some(ColumnOrder {
+            current: vec!["id".into(), "qty".into(), "code".into()],
+            wanted: vec![
+                MovedColumn::new(ColumnDef::new("id", "int")),
+                MovedColumn::new(ColumnDef::new("code", "text")),
+                MovedColumn::new(ColumnDef::new("qty", "int")),
+            ],
+        });
+        alter.add_indexes.push(TableIndex::new("by_code", ["code"]));
+        alter.rename_to = Some("order_lines".to_string());
+        assert_eq!(
+            sql(&alter, &Dialect::MYSQL),
+            [
+                "ALTER TABLE orders ADD COLUMN code text",
+                "ALTER TABLE orders CHANGE COLUMN num qty int",
+                "ALTER TABLE orders DROP COLUMN legacy",
+                // One column out of place either way; the added one is it.
+                "ALTER TABLE orders MODIFY COLUMN code text AFTER id",
+                "CREATE INDEX by_code ON orders (code)",
+                "ALTER TABLE orders RENAME TO order_lines",
+            ]
+        );
+    }
+
+    /// A `SHOW CREATE TABLE` yields its columns' clauses and none of its keys,
+    /// a doubled backtick is one backtick of the name, and the table options
+    /// after the body are not read.
+    #[test]
+    fn column_clauses_are_read_from_show_create_table() {
+        let ddl = [
+            "CREATE TABLE `t` (",
+            "  `id` int NOT NULL AUTO_INCREMENT,",
+            "  `we``ird` varchar(10) COLLATE utf8mb4_bin DEFAULT NULL COMMENT 'a,\\n b',",
+            "  `total` int GENERATED ALWAYS AS ((`id` * 2)) VIRTUAL",
+            "  PRIMARY KEY (`id`),",
+            "  KEY `ix` (`total`),",
+            "  CONSTRAINT `fk` FOREIGN KEY (`id`) REFERENCES `p` (`id`)",
+            ") ENGINE=InnoDB AUTO_INCREMENT=3 COMMENT='`x` int'",
+        ]
+        .join("\n");
+        assert_eq!(
+            column_definitions(&ddl),
+            [
+                (
+                    "id".to_string(),
+                    "`id` int NOT NULL AUTO_INCREMENT".to_string()
+                ),
+                (
+                    "we`ird".to_string(),
+                    "`we``ird` varchar(10) COLLATE utf8mb4_bin DEFAULT NULL COMMENT 'a,\\n b'"
+                        .to_string()
+                ),
+                (
+                    "total".to_string(),
+                    "`total` int GENERATED ALWAYS AS ((`id` * 2)) VIRTUAL".to_string()
+                ),
+            ]
+        );
+        assert!(column_definitions("").is_empty());
+    }
+
+    /// A clause splits into the four parts the pane edits and the rest, with
+    /// quoted text, parentheses and comments kept whole however many spaces
+    /// are in them.
+    #[test]
+    fn a_column_clause_splits_into_what_is_edited_and_what_is_carried() {
+        let clause = |text: &str| column_clause(text).unwrap_or_else(|| panic!("{text}"));
+
+        let key = clause("`id` int unsigned NOT NULL AUTO_INCREMENT");
+        assert_eq!(
+            (key.name.as_str(), key.type_sql.as_str(), key.not_null),
+            ("id", "int unsigned", true)
+        );
+        assert_eq!(key.default_sql, None);
+        assert_eq!(key.extra_sql.as_deref(), Some("AUTO_INCREMENT"));
+
+        let note = clause(
+            "`no te` varchar(10) CHARACTER SET latin1 COLLATE latin1_bin \
+             DEFAULT 'a b' COMMENT 'it''s, (kept)'",
+        );
+        assert_eq!(note.name, "no te");
+        assert_eq!(
+            note.type_sql,
+            "varchar(10) CHARACTER SET latin1 COLLATE latin1_bin"
+        );
+        assert!(!note.not_null);
+        assert_eq!(note.default_sql.as_deref(), Some("'a b'"));
+        assert_eq!(note.extra_sql.as_deref(), Some("COMMENT 'it''s, (kept)'"));
+
+        let kind = clause("`kind` enum('a b','c') DEFAULT NULL");
+        assert_eq!(kind.type_sql, "enum('a b','c')");
+        assert_eq!(kind.default_sql, None, "DEFAULT NULL is no default");
+        assert_eq!(kind.extra_sql, None);
+
+        let stamp = clause(
+            "`at` timestamp(3) NULL DEFAULT CURRENT_TIMESTAMP(3) \
+             ON UPDATE CURRENT_TIMESTAMP(3) /*!80023 INVISIBLE */",
+        );
+        assert_eq!(stamp.type_sql, "timestamp(3)");
+        assert!(!stamp.not_null, "an explicit NULL is the nullable default");
+        assert_eq!(stamp.default_sql.as_deref(), Some("CURRENT_TIMESTAMP(3)"));
+        assert_eq!(
+            stamp.extra_sql.as_deref(),
+            Some("ON UPDATE CURRENT_TIMESTAMP(3) /*!80023 INVISIBLE */")
+        );
+
+        let total = clause("`total` int GENERATED ALWAYS AS ((`a` + `b`)) VIRTUAL NOT NULL");
+        assert_eq!(
+            total.type_sql,
+            "int GENERATED ALWAYS AS ((`a` + `b`)) VIRTUAL"
+        );
+        assert!(total.not_null);
+
+        let escaped = clause("`we``ird` text DEFAULT (_utf8mb4'x y')");
+        assert_eq!(escaped.name, "we`ird");
+        assert_eq!(escaped.default_sql.as_deref(), Some("(_utf8mb4'x y')"));
+
+        assert_eq!(column_clause("PRIMARY KEY (`id`)"), None);
+        assert_eq!(column_clause("`bare`"), None, "no type");
+        assert_eq!(column_clause("`id` NOT NULL"), None);
+    }
+
+    /// The MySQL family restates a column to retype or rename it, and what
+    /// the clause carries goes with it; a default alone is not a restatement.
+    #[test]
+    fn a_restated_column_keeps_what_it_carries() {
+        let from = ColumnDef::new("id", "int")
+            .with_not_null(true)
+            .with_extra("AUTO_INCREMENT COMMENT 'key'");
+        let retyped = ColumnChange {
+            from: from.clone(),
+            to: ColumnDef {
+                type_sql: "bigint".to_string(),
+                ..from.clone()
+            },
+        };
+        let renamed = ColumnChange {
+            from: from.clone(),
+            to: ColumnDef {
+                name: "order_id".to_string(),
+                ..from.clone()
+            },
+        };
+        let redefaulted = ColumnChange {
+            from: from.clone(),
+            to: from.clone().with_default("'0'"),
+        };
+        let batch = |change: &ColumnChange| {
+            let mut alter = orders();
+            alter.changes.push(change.clone());
+            sql(&alter, &Dialect::MYSQL)
+        };
+        assert_eq!(
+            batch(&retyped),
+            ["ALTER TABLE orders MODIFY COLUMN id bigint NOT NULL AUTO_INCREMENT COMMENT 'key'"]
+        );
+        assert_eq!(
+            batch(&renamed),
+            [
+                "ALTER TABLE orders CHANGE COLUMN id order_id int NOT NULL AUTO_INCREMENT \
+                 COMMENT 'key'"
+            ]
+        );
+        assert_eq!(
+            batch(&redefaulted),
+            ["ALTER TABLE orders ALTER COLUMN id SET DEFAULT '0'"]
+        );
+
+        for dialect in [Dialect::MYSQL, Dialect::MARIADB] {
+            assert!(restates_column(&retyped, &dialect));
+            assert!(restates_column(&renamed, &dialect));
+            assert!(!restates_column(&redefaulted, &dialect));
+        }
+        for dialect in [
+            Dialect::POSTGRES,
+            Dialect::ORACLE,
+            Dialect::MSSQL,
+            Dialect::H2,
+        ] {
+            assert!(!restates_column(&retyped, &dialect), "{}", dialect.name());
+            assert!(!restates_column(&renamed, &dialect), "{}", dialect.name());
+        }
+
+        // An added column writes them too, which is what a create would.
+        let mut alter = orders();
+        alter
+            .adds
+            .push(ColumnDef::new("n", "int").with_extra("COMMENT 'x'"));
+        assert_eq!(
+            sql(&alter, &Dialect::MYSQL),
+            ["ALTER TABLE orders ADD COLUMN n int COMMENT 'x'"]
+        );
+    }
+
+    /// A foreign key's actions follow its `REFERENCES`, `ON DELETE` first, and a
+    /// product that does not take one refuses it by name.
+    #[test]
+    fn a_foreign_key_writes_the_actions_its_product_takes() {
+        let reference = |delete, update| {
+            let mut alter = orders();
+            alter.add_constraints.push(
+                TableConstraint::foreign_key_to(["cust"], ["customers"], ["id"])
+                    .with_actions(delete, update),
+            );
+            alter
+        };
+        use ReferentialAction::{Cascade, NoAction, Restrict, SetDefault, SetNull};
+        assert_eq!(
+            sql(&reference(Some(Cascade), Some(SetNull)), &Dialect::POSTGRES),
+            [
+                "ALTER TABLE orders ADD FOREIGN KEY (cust) REFERENCES customers (id) \
+                 ON DELETE CASCADE ON UPDATE SET NULL"
+            ]
+        );
+        assert_eq!(
+            sql(&reference(None, Some(Restrict)), &Dialect::MYSQL),
+            [
+                "ALTER TABLE orders ADD FOREIGN KEY (cust) REFERENCES customers (id) ON UPDATE RESTRICT"
+            ]
+        );
+        assert_eq!(
+            sql(&reference(Some(SetNull), None), &Dialect::ORACLE),
+            [
+                r#"ALTER TABLE "orders" ADD FOREIGN KEY ("cust") REFERENCES "customers" ("id") ON DELETE SET NULL"#
+            ]
+        );
+        for (delete, update, dialect) in [
+            (None, Some(Cascade), Dialect::ORACLE),
+            (Some(NoAction), None, Dialect::ORACLE),
+            (Some(SetDefault), None, Dialect::MYSQL),
+            (Some(Restrict), None, Dialect::MSSQL),
+            (None, Some(SetNull), Dialect::DB2),
+        ] {
+            assert_eq!(
+                plan_alter(&reference(delete, update), &dialect),
+                Err(DdlError::Unsupported {
+                    dialect,
+                    what: Unsupported::ReferentialAction,
+                    column: None,
+                }),
+                "{} {delete:?} {update:?}",
+                dialect.name()
+            );
+        }
+
+        // What a surface offers is the same table.
+        assert_eq!(
+            referential_actions(&Dialect::POSTGRES).on_delete,
+            ReferentialAction::ALL
+        );
+        assert!(referential_actions(&Dialect::ORACLE).on_update.is_empty());
+        assert!(
+            !referential_actions(&Dialect::MYSQL)
+                .on_delete
+                .contains(&SetDefault)
+        );
+
+        // And a create writes them in the same place.
+        let mut create = new_orders();
+        create.columns.push(ColumnDef::new("cust", "integer"));
+        create.constraints.push(
+            TableConstraint::foreign_key_to(["cust"], ["customers"], ["id"])
+                .with_actions(Some(Cascade), None),
+        );
+        assert!(
+            create_sql(&create, &Dialect::POSTGRES)
+                .contains("FOREIGN KEY (cust) REFERENCES customers (id) ON DELETE CASCADE")
+        );
+    }
+
+    /// JDBC's rule codes are the five actions, and nothing else is one.
+    #[test]
+    fn a_jdbc_rule_code_is_an_action() {
+        let codes: Vec<_> = (0..=5).map(ReferentialAction::from_jdbc).collect();
+        assert_eq!(
+            codes,
+            [
+                Some(ReferentialAction::Cascade),
+                Some(ReferentialAction::Restrict),
+                Some(ReferentialAction::SetNull),
+                Some(ReferentialAction::NoAction),
+                Some(ReferentialAction::SetDefault),
+                None,
+            ]
+        );
+    }
+
+    /// An index is a statement of its own, and the products disagree about two
+    /// names in it: whether the index's own is qualified, and whether a drop
+    /// names the table. Every one of them puts it in the table's schema.
+    #[test]
+    fn index_creates_and_drops_are_spelled_per_dialect() {
+        let mut alter = TableAlter::new(["app", "orders"]);
+        alter.drop_indexes.push("old_ix".to_string());
+        alter
+            .add_indexes
+            .push(TableIndex::new("by_cust", ["cust_id", "placed"]));
+        alter
+            .add_indexes
+            .push(TableIndex::new("one_ref", ["ref"]).with_unique(true));
+
+        assert_eq!(
+            sql(&alter, &Dialect::POSTGRES),
+            [
+                "DROP INDEX app.old_ix",
+                "CREATE INDEX by_cust ON app.orders (cust_id, placed)",
+                "CREATE UNIQUE INDEX one_ref ON app.orders (ref)",
+            ]
+        );
+        assert_eq!(
+            sql(&alter, &Dialect::MYSQL),
+            [
+                "DROP INDEX old_ix ON app.orders",
+                "CREATE INDEX by_cust ON app.orders (cust_id, placed)",
+                "CREATE UNIQUE INDEX one_ref ON app.orders (ref)",
+            ]
+        );
+        assert_eq!(sql(&alter, &Dialect::MARIADB), sql(&alter, &Dialect::MYSQL));
+        assert_eq!(
+            sql(&alter, &Dialect::MSSQL),
+            [
+                "DROP INDEX old_ix ON app.orders",
+                "CREATE INDEX by_cust ON app.orders (cust_id, placed)",
+                "CREATE UNIQUE INDEX one_ref ON app.orders (ref)",
+            ]
+        );
+        assert_eq!(
+            sql(&alter, &Dialect::ORACLE),
+            [
+                r#"DROP INDEX "app"."old_ix""#,
+                r#"CREATE INDEX "app"."by_cust" ON "app"."orders" ("cust_id", "placed")"#,
+                r#"CREATE UNIQUE INDEX "app"."one_ref" ON "app"."orders" ("ref")"#,
+            ]
+        );
+        for dialect in [Dialect::H2, Dialect::DB2] {
+            let q = |name: &str| dialect.qualify(["app", name]);
+            let c = |name: &str| dialect.quote_ident(name).into_owned();
+            assert_eq!(
+                sql(&alter, &dialect),
+                [
+                    format!("DROP INDEX {}", q("old_ix")),
+                    format!(
+                        "CREATE INDEX {} ON {} ({}, {})",
+                        q("by_cust"),
+                        q("orders"),
+                        c("cust_id"),
+                        c("placed")
+                    ),
+                    format!(
+                        "CREATE UNIQUE INDEX {} ON {} ({})",
+                        q("one_ref"),
+                        q("orders"),
+                        c("ref")
+                    ),
+                ],
+                "{}",
+                dialect.name()
+            );
+        }
+        // The schema goes on the index and not on the table; and SQLite,
+        // which has no `ALTER` for a constraint, has these.
+        assert_eq!(
+            sql(&alter, &Dialect::SQLITE),
+            [
+                "DROP INDEX app.old_ix",
+                "CREATE INDEX app.by_cust ON orders (cust_id, placed)",
+                "CREATE UNIQUE INDEX app.one_ref ON orders (ref)",
+            ]
+        );
+
+        // A table with no qualifier gives the index none.
+        let mut bare = orders();
+        bare.drop_indexes.push("old_ix".to_string());
+        bare.add_indexes
+            .push(TableIndex::new("by_cust", ["cust_id"]));
+        assert_eq!(
+            sql(&bare, &Dialect::ORACLE),
+            [
+                r#"DROP INDEX "old_ix""#,
+                r#"CREATE INDEX "by_cust" ON "orders" ("cust_id")"#,
+            ]
+        );
+        assert_eq!(
+            sql(&bare, &Dialect::SQLITE),
+            [
+                "DROP INDEX old_ix",
+                "CREATE INDEX by_cust ON orders (cust_id)"
+            ]
+        );
+    }
+
+    /// Index drops follow the constraint drops and precede every column
+    /// statement; index creates follow the `REORG` and precede the constraint
+    /// adds, and the rename is still last.
+    #[test]
+    fn index_statements_take_their_place_in_the_batch() {
+        // Spelled in the case the product folds to, so nothing is quoted.
+        let batch = |name: fn(&str) -> String| {
+            let mut alter = TableAlter::new([name("orders")]);
+            alter.drop_constraints.push(ConstraintDrop {
+                kind: ConstraintKind::ForeignKey,
+                name: name("old_fk"),
+            });
+            alter.drop_indexes.push(name("old_ix"));
+            alter.adds.push(ColumnDef::new(name("code"), "text"));
+            alter.changes.push(change(
+                ColumnDef::new(name("num"), "integer"),
+                ColumnDef::new(name("id"), "integer").with_not_null(true),
+            ));
+            alter.drops.push(name("legacy"));
+            alter
+                .add_indexes
+                .push(TableIndex::new(name("by_code"), [name("code"), name("id")]));
+            alter
+                .add_constraints
+                .push(TableConstraint::primary_key([name("id")]));
+            alter.rename_to = Some(name("order_lines"));
+            alter
+        };
+
+        assert_eq!(
+            sql(&batch(str::to_string), &Dialect::POSTGRES),
+            [
+                "ALTER TABLE orders DROP CONSTRAINT old_fk",
+                "DROP INDEX old_ix",
+                "ALTER TABLE orders ADD COLUMN code text",
+                "ALTER TABLE orders ALTER COLUMN num SET NOT NULL",
+                "ALTER TABLE orders RENAME COLUMN num TO id",
+                "ALTER TABLE orders DROP COLUMN legacy",
+                "CREATE INDEX by_code ON orders (code, id)",
+                "ALTER TABLE orders ADD PRIMARY KEY (id)",
+                "ALTER TABLE orders RENAME TO order_lines",
+            ]
+        );
+
+        // Db2 refuses an index on a table in reorg pending, as it refuses the
+        // index a key is built on.
+        assert_eq!(
+            sql(&batch(str::to_uppercase), &Dialect::DB2),
+            [
+                "ALTER TABLE ORDERS DROP CONSTRAINT OLD_FK",
+                "DROP INDEX OLD_IX",
+                "ALTER TABLE ORDERS ADD COLUMN CODE text",
+                "ALTER TABLE ORDERS ALTER COLUMN NUM SET NOT NULL",
+                "ALTER TABLE ORDERS RENAME COLUMN NUM TO ID",
+                "ALTER TABLE ORDERS DROP COLUMN LEGACY",
+                "CALL SYSPROC.ADMIN_CMD('REORG TABLE ORDERS')",
+                "CREATE INDEX BY_CODE ON ORDERS (CODE, ID)",
+                "ALTER TABLE ORDERS ADD PRIMARY KEY (ID)",
+                "RENAME TABLE ORDERS TO ORDER_LINES",
+            ]
+        );
+    }
+
+    /// An index needs a name and a column, and a drop needs the name: each
+    /// refused before anything is written, on every product.
+    #[test]
+    fn a_malformed_index_is_rejected() {
+        let add = |index: TableIndex| {
+            let mut alter = orders();
+            alter.add_indexes.push(index);
+            alter
+        };
+        for dialect in ALL {
+            assert_eq!(
+                plan_alter(&add(TableIndex::new("", ["code"])), dialect),
+                Err(DdlError::NoIndexName),
+                "{}",
+                dialect.name()
+            );
+            assert_eq!(
+                plan_alter(&add(TableIndex::new("ix", Vec::<String>::new())), dialect),
+                Err(DdlError::NoIndexColumns {
+                    index: "ix".to_string()
+                }),
+                "{}",
+                dialect.name()
+            );
+            assert_eq!(
+                plan_alter(&add(TableIndex::new("ix", ["code", ""])), dialect),
+                Err(DdlError::NoColumnName),
+                "{}",
+                dialect.name()
+            );
+
+            let mut drop = orders();
+            drop.drop_indexes.push(String::new());
+            assert_eq!(
+                plan_alter(&drop, dialect),
+                Err(DdlError::NoIndexName),
+                "{}",
+                dialect.name()
+            );
+        }
+
+        let mut create = new_orders();
+        create.indexes.push(TableIndex::new("", ["id"]));
+        assert_eq!(
+            plan_create(&create, &Dialect::POSTGRES),
+            Err(DdlError::NoIndexName)
+        );
+    }
+
+    /// A table is created with its indexes as one statement each after the
+    /// `CREATE TABLE`, named in its schema as an alter names them.
+    #[test]
+    fn create_writes_its_indexes_after_the_table() {
+        let mut create = TableCreate::new(["app", "orders"]);
+        create
+            .columns
+            .push(ColumnDef::new("id", "integer").with_not_null(true));
+        create.columns.push(ColumnDef::new("ref", "integer"));
+        create
+            .indexes
+            .push(TableIndex::new("one_ref", ["ref"]).with_unique(true));
+        create
+            .indexes
+            .push(TableIndex::new("by_both", ["ref", "id"]));
+
+        assert_eq!(
+            plan_create(&create, &Dialect::POSTGRES).unwrap(),
+            [
+                [
+                    "CREATE TABLE app.orders (",
+                    "  id integer NOT NULL,",
+                    "  ref integer",
+                    ")"
+                ]
+                .join("\n"),
+                "CREATE UNIQUE INDEX one_ref ON app.orders (ref)".to_string(),
+                "CREATE INDEX by_both ON app.orders (ref, id)".to_string(),
+            ]
+        );
+        assert_eq!(
+            plan_create(&create, &Dialect::ORACLE).unwrap()[1..],
+            [
+                r#"CREATE UNIQUE INDEX "app"."one_ref" ON "app"."orders" ("ref")"#,
+                r#"CREATE INDEX "app"."by_both" ON "app"."orders" ("ref", "id")"#,
+            ]
+        );
+
+        // An index alone is something staged: the create is not empty, and
+        // it is still refused for want of a column.
+        let mut indexed = TableCreate::new(["orders"]);
+        indexed.indexes.push(TableIndex::new("ix", ["id"]));
+        assert!(!indexed.is_empty());
+        assert_eq!(
+            plan_create(&indexed, &Dialect::POSTGRES),
+            Err(DdlError::NoColumns)
         );
     }
 
@@ -2313,7 +4118,7 @@ mod tests {
         assert_eq!(
             error,
             DdlError::Unsupported {
-                dialect: DialectId::MariaDb,
+                dialect: Dialect::MARIADB,
                 what: Unsupported::ReferenceWithoutColumns,
                 column: None,
             }
@@ -2744,7 +4549,7 @@ mod tests {
         assert_eq!(
             error,
             DdlError::Unsupported {
-                dialect: DialectId::MySql,
+                dialect: Dialect::MYSQL,
                 what: Unsupported::ReferenceWithoutColumns,
                 // The clause is refused whole: it may cover several columns,
                 // and naming one of them would point at the wrong half of it.
@@ -2761,7 +4566,7 @@ mod tests {
         // Everyone else resolves the omitted list, and goes on writing the
         // bare clause. Everyone else is not MariaDB, which inherited the
         // refusal along with the grammar.
-        for dialect in ALL {
+        for &dialect in ALL {
             if matches!(dialect.id(), DialectId::MySql | DialectId::MariaDb) {
                 continue;
             }
@@ -2851,7 +4656,7 @@ mod tests {
             .constraints
             .push(TableConstraint::primary_key(["id"]));
 
-        for dialect in ALL {
+        for &dialect in ALL {
             assert_eq!(
                 create_sql(&create, &dialect),
                 [

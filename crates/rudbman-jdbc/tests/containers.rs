@@ -1,5 +1,6 @@
 //! Opt-in end-to-end tests against real PostgreSQL, MySQL, MariaDB, SQL Server,
-//! Oracle and Db2 servers.
+//! Oracle and Db2 servers, and TiDB, CockroachDB and Firebird through the
+//! profiles the application ships, rudbkit's `dialects/`.
 //!
 //! `tests/h2.rs` proves that Rust reads what Java wrote, and its editing
 //! section proves that the `UPDATE`s `rudbman-sql` plans and the parameters
@@ -48,8 +49,19 @@
 //! export RUDBMAN_TEST_MSSQL_URL='jdbc:sqlserver://127.0.0.1:51433;encrypt=false'
 //! export RUDBMAN_TEST_ORACLE_URL='jdbc:oracle:thin:@//127.0.0.1:51521/FREEPDB1'
 //! export RUDBMAN_TEST_DB2_URL='jdbc:db2://127.0.0.1:55000/RUDBMAN'
+//! export RUDBMAN_TEST_TIDB_URL='jdbc:mysql://127.0.0.1:54000/test?useSSL=false'
+//! export RUDBMAN_TEST_COCKROACH_URL='jdbc:postgresql://127.0.0.1:56257/defaultdb?sslmode=disable'
+//! export RUDBMAN_TEST_FIREBIRD_URL='jdbc:firebird://127.0.0.1:53050//var/lib/firebird/data/rudbman.fdb?encoding=UTF8'
 //! cargo test -p rudbman-jdbc --test containers
 //! ```
+//!
+//! TiDB, CockroachDB and Firebird have no built-in: their rows load the
+//! shipped profiles the way the application does (`sync_shipped` into a
+//! folder of the test's own) and open their sessions with them. TiDB and
+//! CockroachDB log in as `root` with no password, and their
+//! `RUDBMAN_TEST_TIDB_USER`-style variables override that. TiDB takes MySQL's
+//! driver JAR and CockroachDB PostgreSQL's; `RUDBMAN_TEST_FIREBIRD_JAR`
+//! overrides the search for Jaybird.
 //!
 //! The user and password default to `rudbman`/`rudbman`, which is what
 //! `docker/compose.yml` sets up for five of the six; `RUDBMAN_TEST_PG_USER`,
@@ -101,7 +113,8 @@
 //! reverse order of creation, so a child goes before the parent it references.
 
 use std::cell::RefCell;
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use rudbman_jdbc::{
@@ -113,8 +126,10 @@ use rudbman_jdbc::{
 // `ALTER TABLE`s out by hand here would prove something about a different
 // string than the one the application sends.
 use rudbman_sql::{
-    ColumnChange, ColumnDef, ConstraintDrop, ConstraintKind, Dialect, InsertCell, TableAlter,
-    TableConstraint, TableCreate, TableEdits, format_ddl, plan_alter, plan_create, plan_edits,
+    ColumnChange, ColumnDef, ColumnOrder, ConstraintDrop, ConstraintKind, Dialect, InsertCell,
+    MovedColumn, ReferentialAction, TableAlter, TableConstraint, TableCreate, TableEdits,
+    TableIndex, column_clause, column_definitions, format_ddl, plan_alter, plan_create, plan_edits,
+    referential_actions,
 };
 
 /// The process-wide JVM, started by whichever test needs it first.
@@ -207,6 +222,15 @@ enum Product {
     /// whose `ALTER` leaves work behind: see
     /// [`db2_reorganizes_after_a_change_that_leaves_the_table_pending`].
     Db2,
+    /// TiDB, on MySQL's wire protocol, through the shipped profile
+    /// `dialects/tidb.yml` on `mysql`.
+    TiDb,
+    /// CockroachDB, on PostgreSQL's wire protocol, through the shipped
+    /// profile `dialects/cockroachdb.yml` on `postgres`.
+    Cockroach,
+    /// Firebird, through the shipped profile `dialects/firebird.yml` on
+    /// `generic` and its script.
+    Firebird,
 }
 
 impl Product {
@@ -220,6 +244,9 @@ impl Product {
             Product::MsSql => "RUDBMAN_TEST_MSSQL_URL",
             Product::Oracle => "RUDBMAN_TEST_ORACLE_URL",
             Product::Db2 => "RUDBMAN_TEST_DB2_URL",
+            Product::TiDb => "RUDBMAN_TEST_TIDB_URL",
+            Product::Cockroach => "RUDBMAN_TEST_COCKROACH_URL",
+            Product::Firebird => "RUDBMAN_TEST_FIREBIRD_URL",
         }
     }
 
@@ -231,6 +258,9 @@ impl Product {
             Product::MsSql => "com.microsoft.sqlserver.jdbc.SQLServerDriver",
             Product::Oracle => "oracle.jdbc.OracleDriver",
             Product::Db2 => "com.ibm.db2.jcc.DB2Driver",
+            Product::TiDb => "com.mysql.cj.jdbc.Driver",
+            Product::Cockroach => "org.postgresql.Driver",
+            Product::Firebird => "org.firebirdsql.jdbc.FBDriver",
         }
     }
 
@@ -256,6 +286,13 @@ impl Product {
                 "ojdbc11",
             ),
             Product::Db2 => driver_jar("RUDBMAN_TEST_DB2_JAR", "com.ibm.db2", "jcc"),
+            Product::TiDb => Product::MySql.jar(),
+            Product::Cockroach => Product::Postgres.jar(),
+            Product::Firebird => driver_jar(
+                "RUDBMAN_TEST_FIREBIRD_JAR",
+                "org.firebirdsql.jdbc",
+                "jaybird",
+            ),
         }
     }
 
@@ -272,13 +309,40 @@ impl Product {
             Product::MsSql => &Dialect::MSSQL,
             Product::Oracle => &Dialect::ORACLE,
             Product::Db2 => &Dialect::DB2,
+            Product::TiDb | Product::Cockroach | Product::Firebird => {
+                self.shipped().expect("a shipped profile").dialect
+            }
         }
+    }
+
+    /// The id of the shipped dialect profile a product is supported through.
+    fn profile_id(self) -> Option<&'static str> {
+        match self {
+            Product::TiDb => Some("tidb"),
+            Product::Cockroach => Some("cockroachdb"),
+            Product::Firebird => Some("firebird"),
+            _ => None,
+        }
+    }
+
+    /// The shipped profile a product is supported through, as a session
+    /// opens with it.
+    fn shipped(self) -> Option<Profiled> {
+        let id = self.profile_id()?;
+        let registry = registry();
+        Some(Profiled {
+            dialect: registry.dialects[id],
+            session: registry
+                .report
+                .session_profile(id)
+                .unwrap_or_else(|| panic!("the shipped profile {id} has no session")),
+        })
     }
 
     /// Whether this product folds an unquoted identifier to upper case, and so
     /// wants its table names shouted — see the module documentation.
     fn folds_upper(self) -> bool {
-        matches!(self, Product::Oracle | Product::Db2)
+        matches!(self, Product::Oracle | Product::Db2 | Product::Firebird)
     }
 
     /// `(user, password)`, from the environment or the compose file's defaults.
@@ -290,12 +354,23 @@ impl Product {
             Product::MsSql => ("RUDBMAN_TEST_MSSQL_USER", "RUDBMAN_TEST_MSSQL_PASSWORD"),
             Product::Oracle => ("RUDBMAN_TEST_ORACLE_USER", "RUDBMAN_TEST_ORACLE_PASSWORD"),
             Product::Db2 => ("RUDBMAN_TEST_DB2_USER", "RUDBMAN_TEST_DB2_PASSWORD"),
+            Product::TiDb => ("RUDBMAN_TEST_TIDB_USER", "RUDBMAN_TEST_TIDB_PASSWORD"),
+            Product::Cockroach => (
+                "RUDBMAN_TEST_COCKROACH_USER",
+                "RUDBMAN_TEST_COCKROACH_PASSWORD",
+            ),
+            Product::Firebird => (
+                "RUDBMAN_TEST_FIREBIRD_USER",
+                "RUDBMAN_TEST_FIREBIRD_PASSWORD",
+            ),
         };
         // SQL Server's `sa` password has a complexity rule `rudbman` fails, so
         // that one image gets a login of its own; `docker/compose.yml` says the
         // same thing in its header.
+        // TiDB's and CockroachDB's images come with `root` and no password.
         let (user, password) = match self {
             Product::MsSql => ("sa", "Rudbman!Passw0rd"),
+            Product::TiDb | Product::Cockroach => ("root", ""),
             _ => ("rudbman", "rudbman"),
         };
         (
@@ -321,10 +396,13 @@ impl Product {
     /// a synonym.
     fn widened(self) -> (&'static str, &'static str) {
         match self {
-            Product::Postgres => ("bigint", "int8"),
-            Product::MySql | Product::MariaDb | Product::MsSql | Product::Db2 => {
-                ("bigint", "bigint")
-            }
+            Product::Postgres | Product::Cockroach => ("bigint", "int8"),
+            Product::MySql
+            | Product::MariaDb
+            | Product::MsSql
+            | Product::Db2
+            | Product::TiDb
+            | Product::Firebird => ("bigint", "bigint"),
             Product::Oracle => ("varchar(30)", "varchar2"),
         }
     }
@@ -344,7 +422,12 @@ const WIDER_INT: &str = "bigint";
 /// Oracle has no catalog and calls the owning user the schema. Every describe
 /// below goes through [`Server::describe`] so that difference is written once.
 struct Server {
+    /// Held for the server's life where its product takes one DDL session at a
+    /// time; see [`Server::open_as`].
+    _serial: Option<std::sync::MutexGuard<'static, ()>>,
     product: Product,
+    /// The SQL it is written: its product's, or a profile's.
+    dialect: &'static Dialect,
     session: Session,
     catalog: Option<String>,
     schema: Option<String>,
@@ -375,10 +458,16 @@ impl Drop for Server {
                 .session
                 .execute(&StatementSpec::new(format!("DROP VIEW {if_exists}{view}")));
         }
+        // Firebird 5 takes no `IF EXISTS` at all.
+        let table_if_exists = if self.product == Product::Firebird {
+            ""
+        } else {
+            "IF EXISTS "
+        };
         for table in self.tables.borrow().iter().rev() {
-            let _ = self
-                .session
-                .execute(&StatementSpec::new(format!("DROP TABLE IF EXISTS {table}")));
+            let _ = self.session.execute(&StatementSpec::new(format!(
+                "DROP TABLE {table_if_exists}{table}"
+            )));
         }
     }
 }
@@ -386,6 +475,21 @@ impl Drop for Server {
 impl Server {
     /// Opens the product's server, or answers `None` and says how to get one.
     fn open(product: Product) -> Option<Server> {
+        Server::open_as(product, product.shipped())
+    }
+
+    /// [`Server::open`], its SQL and its session a profile's where there is one.
+    fn open_as(product: Product, profile: Option<Profiled>) -> Option<Server> {
+        // Firebird answers a `CREATE` that runs beside another session's DDL
+        // with "update conflicts with concurrent update": its catalog takes
+        // one writer at a time. Its tests take turns.
+        static FIREBIRD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let serial = (product == Product::Firebird && std::env::var(product.url_var()).is_ok())
+            .then(|| {
+                FIREBIRD
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+            });
         let Ok(url) = std::env::var(product.url_var()) else {
             println!(
                 "skipped: no {product:?} server. Start one with \
@@ -395,16 +499,23 @@ impl Server {
             );
             return None;
         };
-        let session = connect(product, &url);
+        let dialect = profile
+            .as_ref()
+            .map_or_else(|| product.dialect(), |profiled| profiled.dialect);
+        let session = connect_as(product, &url, profile.map(|profiled| profiled.session));
 
         // Asked of the server rather than parsed out of the URL: the URL may
         // leave the database to the driver's default, and a catalog request
         // has to name the one the session really landed in.
         let (catalog, schema) = match product {
-            Product::Postgres => (None, Some(scalar(&session, "select current_schema()"))),
-            Product::MySql | Product::MariaDb => {
+            Product::Postgres | Product::Cockroach => {
+                (None, Some(scalar(&session, "select current_schema()")))
+            }
+            Product::MySql | Product::MariaDb | Product::TiDb => {
                 (Some(scalar(&session, "select database()")), None)
             }
+            // A Firebird database has neither: every name is a table's own.
+            Product::Firebird => (None, None),
             // The one product here that has both, and the only URL that names
             // no database: `master` is where a session with nothing else asked
             // for lands, and `db_name()` is how it says so.
@@ -434,8 +545,20 @@ impl Server {
                 ),
             ),
         };
+        // TiDB parses a `CHECK` and drops it unless told to keep it, a
+        // server-wide switch an administrator sets.
+        if product == Product::TiDb {
+            scalar(&session, "select 1");
+            session
+                .execute(&StatementSpec::new(
+                    "set global tidb_enable_check_constraint = on".to_string(),
+                ))
+                .expect("TiDB keeps CHECK constraints");
+        }
         Some(Server {
+            _serial: serial,
             product,
+            dialect,
             session,
             catalog,
             schema,
@@ -445,7 +568,7 @@ impl Server {
     }
 
     fn dialect(&self) -> &'static Dialect {
-        self.product.dialect()
+        self.dialect
     }
 
     /// Runs a statement that returns no rows.
@@ -684,6 +807,18 @@ impl Server {
     }
 
     /// Whether `table` carries a unique index called `name`.
+    /// `table`'s name parts as the structure pane writes them: the schema, or
+    /// the catalog where there is no schema, and then the table.
+    fn parts(&self, table: &str) -> Vec<String> {
+        self.schema
+            .iter()
+            .chain(self.catalog.iter())
+            .take(1)
+            .cloned()
+            .chain(std::iter::once(table.to_string()))
+            .collect()
+    }
+
     fn has_unique_index(&self, table: &str, name: &str) -> bool {
         self.describe("indexes", table).iter().any(|item| {
             item.get("name").and_then(serde_json::Value::as_str) == Some(name)
@@ -711,6 +846,11 @@ impl Server {
             Product::Db2 => {
                 format!("select count(*) from syscat.checks where constname = '{name}'")
             }
+            // Nor has Firebird: a constraint is a row of RDB$RELATION_CONSTRAINTS.
+            Product::Firebird => format!(
+                "select count(*) from rdb$relation_constraints \
+                 where rdb$constraint_type = 'CHECK' and rdb$constraint_name = '{name}'"
+            ),
             _ => format!(
                 "select count(*) from information_schema.check_constraints \
                  where constraint_name = '{name}'"
@@ -722,15 +862,133 @@ impl Server {
     }
 }
 
-/// Opens one connection to `product` at `url`.
+/// Opens one connection to `product` at `url`: through its shipped profile
+/// where it has one.
 fn connect(product: Product, url: &str) -> Session {
+    connect_as(
+        product,
+        url,
+        product.shipped().map(|shipped| shipped.session),
+    )
+}
+
+/// Opens one connection to `product` at `url`, answered by `profile` where
+/// there is one, the Groovy runtime with it when it has a script.
+fn connect_as(product: Product, url: &str, profile: Option<serde_json::Value>) -> Session {
     let (user, password) = product.credentials();
-    let spec = ConnectionSpec::new(url.to_string(), product.driver_class())
+    let mut spec = ConnectionSpec::new(url.to_string(), product.driver_class())
         .with_credentials(user, password)
         .with_jars([product.jar()]);
+    if let Some(profile) = profile {
+        if profile.get("script").is_some() {
+            spec.groovy = vec![groovy_jar()];
+        }
+        spec.profile = Some(profile);
+    }
     Session::open(jvm(), &spec).unwrap_or_else(|error| {
         panic!("{} is set but does not connect: {error}", product.url_var())
     })
+}
+
+/// The Groovy runtime a profile's script runs on, from the Gradle cache the
+/// bridge's own tests fill (`cd bridge && ./gradlew drivers`), or
+/// `RUDBMAN_TEST_GROOVY_JAR`.
+fn groovy_jar() -> PathBuf {
+    driver_jar("RUDBMAN_TEST_GROOVY_JAR", "org.apache.groovy", "groovy")
+}
+
+/// The dialect profiles the suites run products through, registered once
+/// for the process: every profile of rudbkit's `dialects/`, and
+/// [`mariadb_on_mysql`]'s `sql` half.
+struct Registry {
+    /// The shipped profiles, as the application reads them.
+    report: rudbman_core::dialects::Report,
+    /// Each shipped profile's dialect, by id.
+    dialects: std::collections::HashMap<String, &'static Dialect>,
+    /// MariaDB's SQL described on `mysql`.
+    mariadb_on_mysql: &'static Dialect,
+}
+
+/// The profiles, brought from rudbkit's `dialects/` into a folder of
+/// their own the way the application brings them into its configuration
+/// folder — its shipped scripts allowed as written (§12) — and loaded from
+/// there: a shipped profile is tested as the application reads it.
+fn registry() -> &'static Registry {
+    static REGISTRY: std::sync::OnceLock<Registry> = std::sync::OnceLock::new();
+    REGISTRY.get_or_init(|| {
+        use rudbman_sql::dialect::profile::{self, BlockBegin, BlockRoutines, ProfileSpec};
+        let dir = tempfile::tempdir()
+            .expect("a folder for the profiles")
+            .keep();
+        rudbman_core::dialects::sync_shipped(&dir, rudbman_core::dialects::SHIPPED)
+            .expect("the shipped profiles are written");
+        let report = rudbman_core::dialects::load_from(&dir);
+        let mut dialects = std::collections::HashMap::new();
+        for entry in &report.entries {
+            let dialect = entry
+                .dialect()
+                .unwrap_or_else(|| panic!("{} does not load: {:?}", entry.id, entry.state));
+            dialects.insert(entry.id.clone(), &*Box::leak(Box::new(dialect)));
+        }
+
+        let mut spec = ProfileSpec {
+            name: "MariaDB".to_string(),
+            base: "mysql".to_string(),
+            ..ProfileSpec::default()
+        };
+        spec.alter.check_drop = Some("CONSTRAINT".to_string());
+        spec.blocks.begin = Some(BlockBegin::NotAtomic);
+        spec.blocks.routines = Some(BlockRoutines::PlSql);
+        let (_, resolved) = profile::resolve(vec![("mariadb-on-mysql".to_string(), spec)])
+            .pop()
+            .expect("one profile in, one out");
+        let mariadb = resolved.unwrap_or_else(|error| panic!("the profile resolves: {error}"));
+
+        let mut installed = report.loaded();
+        installed.push(mariadb);
+        profile::install(installed);
+        Registry {
+            report,
+            dialects,
+            mariadb_on_mysql: Box::leak(Box::new(mariadb)),
+        }
+    })
+}
+
+/// A product described by a dialect profile: the SQL its half writes, and
+/// what a session opened with it hands the bridge.
+struct Profiled {
+    /// The `sql` half, resolved and registered.
+    dialect: &'static Dialect,
+    /// `OPEN_SESSION`'s `profile`: the `bridge` half and its script.
+    session: serde_json::Value,
+}
+
+/// MariaDB described as a dialect profile on `mysql`, as a product supported
+/// from now on would be (`docs/dialect-profiles.md`, §9 and §12). The SQL is
+/// MySQL's with MariaDB's `DROP CONSTRAINT` for a check and its
+/// `BEGIN NOT ATOMIC`; the bridge's is MySQL's with the text of a sequence
+/// as data, and the sequences, their resumption and the backup's counters as
+/// the hooks of `tests/profiles/mariadb-on-mysql.groovy`. The shared suites
+/// run through it against the MariaDB server as they run through the
+/// built-in.
+fn mariadb_on_mysql() -> Profiled {
+    let dialect = registry().mariadb_on_mysql;
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/profiles/mariadb-on-mysql.groovy");
+    Profiled {
+        dialect,
+        session: serde_json::json!({
+            "id": "mariadb-on-mysql",
+            "base": "mysql",
+            "bridge": {
+                "texts": { "sequence": { "sql": "SHOW CREATE SEQUENCE {qualified}", "column": 2 } },
+            },
+            "script": {
+                "path": path.display().to_string(),
+                "text": include_str!("profiles/mariadb-on-mysql.groovy"),
+            },
+        }),
+    }
 }
 
 /// A column as the catalog reports it, which is the only reading these tests
@@ -839,45 +1097,68 @@ macro_rules! server {
             None => return,
         }
     };
+    ($product:expr, $profile:expr) => {
+        match Server::open_as($product, Some($profile)) {
+            Some(server) => server,
+            None => return,
+        }
+    };
+}
+
+/// One test per product for a suite that runs against each of them, named
+/// `<name>::<product>`, so that a filter on the product's name still selects
+/// every test of its server, the way CI runs Db2's on their own.
+///
+/// The list here is the one list of products a shared suite runs on: a
+/// product added to [`Product`] is added here, and every shared suite then
+/// runs against it. So is a product a shipped dialect profile describes: its
+/// row names the server and the profile its session answers with —
+/// `mariadb_profile` is MariaDB through [`mariadb_on_mysql`].
+macro_rules! on_every_product {
+    ($name:ident => $suite:ident) => {
+        on_products!($name => $suite:
+            postgres Postgres,
+            mysql MySql,
+            mariadb MariaDb,
+            mssql MsSql,
+            oracle Oracle,
+            db2 Db2,
+            tidb TiDb,
+            cockroach Cockroach,
+            firebird Firebird;
+            mariadb_profile MariaDb mariadb_on_mysql,
+        );
+    };
+}
+
+/// [`on_every_product`] for a suite only some products run: the ones listed,
+/// and after a `;` the ones through a profile.
+macro_rules! on_products {
+    ($name:ident => $suite:ident: $($test:ident $product:ident),+
+        $(; $($profiled:ident $on:ident $profile:ident),+)? $(,)?) => {
+        mod $name {
+            use super::*;
+            $(
+                #[test]
+                fn $test() {
+                    let server = server!(Product::$product);
+                    $suite(&server);
+                }
+            )+
+            $($(
+                #[test]
+                fn $profiled() {
+                    let server = server!(Product::$on, $profile());
+                    $suite(&server);
+                }
+            )+)?
+        }
+    };
 }
 
 // --- CREATE TABLE ----------------------------------------------------------
 
-#[test]
-fn postgres_creates_a_table_with_its_keys_and_references() {
-    let server = server!(Product::Postgres);
-    create_with_constraints(&server);
-}
-
-#[test]
-fn mysql_creates_a_table_with_its_keys_and_references() {
-    let server = server!(Product::MySql);
-    create_with_constraints(&server);
-}
-
-#[test]
-fn mariadb_creates_a_table_with_its_keys_and_references() {
-    let server = server!(Product::MariaDb);
-    create_with_constraints(&server);
-}
-
-#[test]
-fn mssql_creates_a_table_with_its_keys_and_references() {
-    let server = server!(Product::MsSql);
-    create_with_constraints(&server);
-}
-
-#[test]
-fn oracle_creates_a_table_with_its_keys_and_references() {
-    let server = server!(Product::Oracle);
-    create_with_constraints(&server);
-}
-
-#[test]
-fn db2_creates_a_table_with_its_keys_and_references() {
-    let server = server!(Product::Db2);
-    create_with_constraints(&server);
-}
+on_every_product!(creates_a_table_with_its_keys_and_references => create_with_constraints);
 
 /// `plan_create` with every clause it can write, read back out of the
 /// catalog.
@@ -938,13 +1219,16 @@ fn create_with_constraints(server: &Server) {
             // PostgreSQL, SQL Server and Oracle resolve the omitted list to the
             // parent's own key, which is the form that stays correct when that
             // key is later re-ordered.
-            Product::Postgres | Product::MsSql | Product::Oracle | Product::Db2 => {
-                TableConstraint::foreign_key(["parent_id"], [parent.as_str()])
-            }
+            Product::Postgres
+            | Product::MsSql
+            | Product::Oracle
+            | Product::Db2
+            | Product::Cockroach
+            | Product::Firebird => TableConstraint::foreign_key(["parent_id"], [parent.as_str()]),
             // MySQL and MariaDB resolve nothing, so `plan_create` refuses the
             // shape for them. The columns are spelled out here so that the rest
             // of this test is about what it is about.
-            Product::MySql | Product::MariaDb => {
+            Product::MySql | Product::MariaDb | Product::TiDb => {
                 TableConstraint::foreign_key_to(["parent_id"], [parent.as_str()], ["id"])
             }
         }
@@ -984,11 +1268,18 @@ fn create_with_constraints(server: &Server) {
         // of it is a name the user typed, which is why §7.10 has the structure
         // pane read a constraint's name out of the catalog before offering to
         // drop it.
-        Product::Postgres | Product::MsSql | Product::Oracle | Product::Db2 => {
+        Product::Postgres
+        | Product::MsSql
+        | Product::Oracle
+        | Product::Db2
+        | Product::Cockroach
+        | Product::Firebird => {
             assert_eq!(named.as_deref(), Some(parent_pk.as_str()));
             let invented = invented.expect("the server named the unnamed key");
             let looks_generated = match server.product {
-                Product::Postgres => invented == format!("{child}_pkey"),
+                Product::Postgres | Product::Cockroach => invented == format!("{child}_pkey"),
+                // `INTEG_<n>`, a counter of the database's own.
+                Product::Firebird => invented.starts_with("INTEG_"),
                 // `PK__rb_child__<16 hex digits>`, truncating the table name.
                 Product::MsSql => invented.starts_with("PK__"),
                 // `SQL<timestamp>`, the moment the key was created.
@@ -1006,7 +1297,7 @@ fn create_with_constraints(server: &Server) {
         // whatever the `CONSTRAINT <name>` prefix asked for. Which is exactly
         // why `ConstraintKind::PrimaryKey` drops it by no name at all there —
         // there is no name to drop it by.
-        Product::MySql | Product::MariaDb => {
+        Product::MySql | Product::MariaDb | Product::TiDb => {
             assert_eq!(named.as_deref(), Some("PRIMARY"));
             assert_eq!(invented.as_deref(), Some("PRIMARY"));
         }
@@ -1164,41 +1455,699 @@ fn reference_without_columns(server: &Server) {
 
 // --- adding, dropping and renaming a column --------------------------------
 
-#[test]
-fn postgres_adds_drops_and_renames_a_column() {
-    let server = server!(Product::Postgres);
-    add_drop_rename(&server);
+// --- Which constraint an index enforces ---------------------------------------
+
+on_every_product!(an_index_says_which_constraint_it_enforces => index_constraints);
+
+/// `getIndexInfo` lists a unique constraint's index and a unique index made by
+/// `CREATE UNIQUE INDEX` alike, and only the first is a constraint
+/// `DROP CONSTRAINT` can drop. Where the vendor reads its dictionary, each
+/// index row says which constraint it enforces — `null` for the plain index —
+/// and the constraint is dropped by that name. The MySQL family and
+/// CockroachDB drop a unique constraint as the index it is, plain or not, so
+/// their rows say nothing.
+fn index_constraints(server: &Server) {
+    let table = server.table("ixc");
+    let (pk, uq, ux) = (
+        server.constraint(&table, "_pk"),
+        server.constraint(&table, "_uq"),
+        server.constraint(&table, "_ux"),
+    );
+    let mut create = TableCreate::new([table.as_str()]);
+    create
+        .columns
+        .push(ColumnDef::new("id", "integer").with_not_null(true));
+    create
+        .columns
+        .push(ColumnDef::new("code", "varchar(10)").with_not_null(true));
+    create
+        .columns
+        .push(ColumnDef::new("email", "varchar(80)").with_not_null(true));
+    create
+        .constraints
+        .push(TableConstraint::primary_key(["id"]).with_name(pk.clone()));
+    create
+        .constraints
+        .push(TableConstraint::unique(["code"]).with_name(uq.clone()));
+    server.run(&plan_create(&create, server.dialect()).expect("the table plans"));
+    server.exec(&format!(
+        "create unique index {ux} on {table} ({})",
+        server.col("email")
+    ));
+
+    let rows = server.describe("indexes", &table);
+    let enforced = |index: &str| -> Option<Option<String>> {
+        rows.iter()
+            .find(|row| row.get("name").and_then(serde_json::Value::as_str) == Some(index))
+            .unwrap_or_else(|| panic!("{:?}: no index {index}: {rows:?}", server.product))
+            .get("constraint")
+            .map(|value| value.as_str().map(str::to_string))
+    };
+    match server.product {
+        Product::MySql | Product::MariaDb | Product::TiDb | Product::Cockroach => {
+            assert_eq!(enforced(&uq), None, "{:?}", server.product);
+            assert_eq!(enforced(&ux), None, "{:?}", server.product);
+        }
+        Product::Postgres | Product::MsSql | Product::Oracle | Product::Db2 | Product::Firebird => {
+            assert_eq!(
+                enforced(&uq),
+                Some(Some(uq.clone())),
+                "{:?}",
+                server.product
+            );
+            assert_eq!(enforced(&ux), Some(None), "{:?}: {rows:?}", server.product);
+            let key_index = rows
+                .iter()
+                .find(|row| row.get("constraint").and_then(serde_json::Value::as_str) == Some(&pk))
+                .unwrap_or_else(|| panic!("{:?}: the key's index: {rows:?}", server.product));
+            assert_eq!(
+                key_index.get("non_unique"),
+                Some(&serde_json::Value::Bool(false))
+            );
+        }
+    }
+
+    // The constraint goes by the name the row gave it.
+    let mut alter = TableAlter::new([table.as_str()]);
+    alter.drop_constraints.push(ConstraintDrop {
+        kind: ConstraintKind::Unique,
+        name: uq.clone(),
+    });
+    server.run(&plan_alter(&alter, server.dialect()).expect("the drop plans"));
+    assert!(
+        !server.has_unique_index(&table, &uq),
+        "{:?}: the unique constraint is still there",
+        server.product
+    );
 }
 
-#[test]
-fn mysql_adds_drops_and_renames_a_column() {
-    let server = server!(Product::MySql);
-    add_drop_rename(&server);
+// --- CREATE INDEX / DROP INDEX ---------------------------------------------
+
+on_every_product!(makes_and_drops_an_index => indexes);
+
+/// The indexes of one `DESCRIBE indexes` answer that the structure pane offers
+/// for a `DROP INDEX`, by its rule: not one whose row names a constraint, not a
+/// unique one on a product whose rows cannot say, and not one carrying a
+/// constraint's name. Each as `(unique, columns in key order)`.
+fn offered_indexes(
+    rows: &[serde_json::Map<String, serde_json::Value>],
+    constraints: &[&str],
+) -> BTreeMap<String, (bool, Vec<String>)> {
+    /// Whether an index is unique, and its columns beside their ordinals.
+    type Found = (bool, Vec<(i64, String)>);
+    let mut found: BTreeMap<String, Found> = BTreeMap::new();
+    for row in rows {
+        let (Some(name), Some(column)) = (
+            row.get("name").and_then(serde_json::Value::as_str),
+            row.get("column").and_then(serde_json::Value::as_str),
+        ) else {
+            continue;
+        };
+        let unique = row.get("non_unique").and_then(serde_json::Value::as_bool) == Some(false);
+        let owned = match row.get("constraint") {
+            Some(serde_json::Value::String(_)) => true,
+            Some(_) => false,
+            None => unique,
+        };
+        if owned || constraints.contains(&name) {
+            continue;
+        }
+        let ordinal = row
+            .get("ordinal")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0);
+        found
+            .entry(name.to_string())
+            .or_insert_with(|| (unique, Vec::new()))
+            .1
+            .push((ordinal, column.to_string()));
+    }
+    found
+        .into_iter()
+        .map(|(name, (unique, mut columns))| {
+            columns.sort();
+            (
+                name,
+                (unique, columns.into_iter().map(|(_, c)| c).collect()),
+            )
+        })
+        .collect()
 }
 
-#[test]
-fn mariadb_adds_drops_and_renames_a_column() {
-    let server = server!(Product::MariaDb);
-    add_drop_rename(&server);
+/// `plan_create`'s and `plan_alter`'s index statements against the table's
+/// schema-qualified name — the name the structure pane writes — read back out
+/// of the catalog and dropped again.
+///
+/// The table has a key and a named foreign key beside the indexes, so the
+/// pane's rule is checked where it matters: the key's index and the one the
+/// MySQL family and Firebird make for the reference are the constraints', and
+/// only the three made here are offered. Where the rows can say whose an index
+/// is, an unnamed foreign key is added as well, whose index — Firebird makes
+/// one — carries no name to go by.
+fn indexes(server: &Server) {
+    let parent = server.table("ixp");
+    let table = server.table("ixt");
+    let (made, by_both, one_num, fk) = (
+        server.constraint(&table, "_m"),
+        server.constraint(&table, "_b"),
+        server.constraint(&table, "_n"),
+        server.constraint(&table, "_fk"),
+    );
+    let parts = server.parts(&table);
+
+    let mut create = TableCreate::new(server.parts(&parent));
+    create
+        .columns
+        .push(ColumnDef::new("id", "integer").with_not_null(true));
+    create
+        .constraints
+        .push(TableConstraint::primary_key(["id"]));
+    server.run(&plan_create(&create, server.dialect()).expect("the parent plans"));
+
+    // Born with one index, in the batch that makes it.
+    let mut create = TableCreate::new(parts.clone());
+    create
+        .columns
+        .push(ColumnDef::new("id", "integer").with_not_null(true));
+    for column in ["num", "code", "grp", "pid", "qid"] {
+        let type_sql = if column == "code" {
+            "varchar(10)"
+        } else {
+            "integer"
+        };
+        create.columns.push(ColumnDef::new(column, type_sql));
+    }
+    create
+        .constraints
+        .push(TableConstraint::primary_key(["id"]));
+    create.constraints.push(
+        TableConstraint::foreign_key_to(["pid"], server.parts(&parent), ["id"])
+            .with_name(fk.clone()),
+    );
+    create.indexes.push(TableIndex::new(made.clone(), ["code"]));
+    let batch = plan_create(&create, server.dialect()).expect("the table plans");
+    assert_eq!(batch.len(), 2, "{batch:?}");
+    server.run(&batch);
+
+    // And two more once it exists.
+    let mut alter = TableAlter::new(parts.clone());
+    alter
+        .add_indexes
+        .push(TableIndex::new(by_both.clone(), ["grp", "code"]));
+    alter
+        .add_indexes
+        .push(TableIndex::new(one_num.clone(), ["num"]).with_unique(true));
+    server.run(&plan_alter(&alter, server.dialect()).expect("the indexes plan"));
+
+    let says = server
+        .describe("indexes", &table)
+        .iter()
+        .any(|row| row.contains_key("constraint"));
+    if says {
+        let mut alter = TableAlter::new(parts.clone());
+        alter.add_constraints.push(TableConstraint::foreign_key_to(
+            ["qid"],
+            server.parts(&parent),
+            ["id"],
+        ));
+        server.run(&plan_alter(&alter, server.dialect()).expect("the second reference plans"));
+    }
+
+    let rows = server.describe("indexes", &table);
+    let key = server.primary_key_name(&table).unwrap_or_default();
+    let offered = offered_indexes(&rows, &[key.as_str(), fk.as_str()]);
+    let columns = |names: &[&str]| -> Vec<String> { names.iter().map(|n| n.to_string()).collect() };
+    let mut expected = BTreeMap::from([
+        (made.clone(), (false, columns(&["code"]))),
+        (by_both.clone(), (false, columns(&["grp", "code"]))),
+    ]);
+    // A product whose rows cannot say lists every unique index as a unique
+    // constraint, and drops it as one.
+    if says {
+        expected.insert(one_num.clone(), (true, columns(&["num"])));
+    }
+    assert_eq!(offered, expected, "{:?}: {rows:?}", server.product);
+    assert_eq!(
+        says,
+        !matches!(
+            server.product,
+            Product::MySql | Product::MariaDb | Product::TiDb | Product::Cockroach
+        )
+    );
+
+    // The unique one bites.
+    let (id, num) = (server.col("id"), server.col("num"));
+    server.exec(&format!("insert into {table} ({id}, {num}) values (1, 7)"));
+    server
+        .session
+        .execute(&StatementSpec::new(format!(
+            "insert into {table} ({id}, {num}) values (2, 7)"
+        )))
+        .expect_err("the unique index refuses a second 7");
+
+    // Everything offered drops by the name it was offered under, and the
+    // constraints stay.
+    let mut alter = TableAlter::new(parts.clone());
+    alter.drop_indexes = offered.keys().cloned().collect();
+    server.run(&plan_alter(&alter, server.dialect()).expect("the drops plan"));
+    let rows = server.describe("indexes", &table);
+    let left = offered_indexes(&rows, &[key.as_str(), fk.as_str()]);
+    assert!(
+        left.keys().all(|name| !expected.contains_key(name)),
+        "{:?}: {left:?}",
+        server.product
+    );
+    assert_eq!(server.primary_key(&table), ["id"]);
+    assert!(
+        server
+            .references(&table)
+            .iter()
+            .any(|(column, _, _)| column == "pid"),
+        "{:?}: the foreign key went with its index",
+        server.product
+    );
 }
 
-#[test]
-fn mssql_adds_drops_and_renames_a_column() {
-    let server = server!(Product::MsSql);
-    add_drop_rename(&server);
+// --- Column order ------------------------------------------------------------
+
+on_products!(moves_columns_where_there_is_a_statement_for_it => move_columns:
+    mysql MySql,
+    mariadb MariaDb,
+    tidb TiDb,
+    firebird Firebird;
+    mariadb_profile MariaDb mariadb_on_mysql,
+);
+
+/// `plan_alter`'s column moves, read back as the catalog's column order.
+///
+/// Four columns go from `id, num, note, grp` to `note, id, grp, num`, which is
+/// two moves. On the MySQL family the table is made by hand with what the
+/// generator does not model — an `AUTO_INCREMENT` key and a comment — and each
+/// moved column is restated from `SHOW CREATE TABLE`'s own clause, as the
+/// structure pane does it; both have to survive. Firebird names a position
+/// instead, and its table is the generator's.
+fn move_columns(server: &Server) {
+    let table = server.table("mov");
+    let mysql = server.product != Product::Firebird;
+    if mysql {
+        server.exec(&format!(
+            "create table {table} (id int NOT NULL AUTO_INCREMENT, num int, \
+             note varchar(10) COMMENT 'kept', grp int, PRIMARY KEY (id))"
+        ));
+    } else {
+        let mut create = TableCreate::new([table.as_str()]);
+        create
+            .columns
+            .push(ColumnDef::new("id", "integer").with_not_null(true));
+        create.columns.push(ColumnDef::new("num", "integer"));
+        create.columns.push(ColumnDef::new("note", "varchar(10)"));
+        create.columns.push(ColumnDef::new("grp", "integer"));
+        server.run(&plan_create(&create, server.dialect()).expect("the table plans"));
+    }
+
+    let clauses = if mysql {
+        let ddl = server
+            .session
+            .describe_ddl(
+                server.catalog.as_deref(),
+                server.schema.as_deref(),
+                &table,
+                rudbman_jdbc::DdlSource::Native,
+            )
+            .unwrap_or_else(|error| panic!("{:?}: SHOW CREATE TABLE: {error}", server.product))
+            .ddl;
+        let clauses = column_definitions(&ddl);
+        assert_eq!(clauses.len(), 4, "{:?}: {ddl}", server.product);
+        clauses
+    } else {
+        Vec::new()
+    };
+    let column = |name: &str, type_sql: &str| {
+        let moved = MovedColumn::new(ColumnDef::new(name, type_sql));
+        match clauses.iter().find(|(held, _)| held == name) {
+            Some((_, clause)) => moved.with_definition(clause.clone()),
+            None => moved,
+        }
+    };
+
+    let mut alter = TableAlter::new(server.parts(&table));
+    alter.order = Some(ColumnOrder {
+        current: ["id", "num", "note", "grp"].map(String::from).to_vec(),
+        wanted: vec![
+            column("note", "varchar(10)"),
+            column("id", "integer"),
+            column("grp", "integer"),
+            column("num", "integer"),
+        ],
+    });
+    let batch = plan_alter(&alter, server.dialect()).expect("the moves plan");
+    assert_eq!(batch.len(), 2, "{batch:?}");
+    server.run(&batch);
+    assert_eq!(
+        server.column_names(&table),
+        ["note", "id", "grp", "num"],
+        "{:?}",
+        server.product
+    );
+
+    if mysql {
+        let rows = server.describe("columns", &table);
+        let field = |name: &str, key: &str| {
+            rows.iter()
+                .find(|row| row.get("name").and_then(serde_json::Value::as_str) == Some(name))
+                .and_then(|row| row.get(key).cloned())
+        };
+        assert_eq!(
+            field("id", "auto_increment"),
+            Some(serde_json::Value::Bool(true)),
+            "{:?}: {rows:?}",
+            server.product
+        );
+        assert_eq!(
+            field("note", "remarks"),
+            Some(serde_json::Value::String("kept".to_string())),
+            "{:?}: {rows:?}",
+            server.product
+        );
+        // And the key still numbers itself.
+        server.exec(&format!("insert into {table} (num) values (7)"));
+    }
 }
 
-#[test]
-fn oracle_adds_drops_and_renames_a_column() {
-    let server = server!(Product::Oracle);
-    add_drop_rename(&server);
+on_products!(restates_a_column_with_everything_it_is => restate_whole:
+    mysql MySql,
+    mariadb MariaDb,
+    tidb TiDb;
+    mariadb_profile MariaDb mariadb_on_mysql,
+);
+
+/// The server's `SHOW CREATE TABLE` clause of each column, by name.
+fn server_clauses(server: &Server, table: &str) -> Vec<(String, String)> {
+    let ddl = server
+        .session
+        .describe_ddl(
+            server.catalog.as_deref(),
+            server.schema.as_deref(),
+            table,
+            rudbman_jdbc::DdlSource::Native,
+        )
+        .unwrap_or_else(|error| panic!("{:?}: SHOW CREATE TABLE: {error}", server.product))
+        .ddl;
+    column_definitions(&ddl)
 }
 
-#[test]
-fn db2_adds_drops_and_renames_a_column() {
-    let server = server!(Product::Db2);
-    add_drop_rename(&server);
+/// A retype and a rename on the MySQL family restate the whole column, and a
+/// column read from its own clause keeps everything it is through both: an
+/// `AUTO_INCREMENT` key retyped, an `ENUM` with a quoted default and a
+/// comment renamed, and a `varchar` with its own character set and collation
+/// widened — the edits the structure pane makes, from the clauses it reads.
+fn restate_whole(server: &Server) {
+    let table = server.table("rst");
+    server.exec(&format!(
+        "create table {table} (id int NOT NULL AUTO_INCREMENT, \
+         kind enum('a','b') NOT NULL DEFAULT 'a' COMMENT 'kind', \
+         note varchar(10) CHARACTER SET latin1 COLLATE latin1_bin DEFAULT 'x y' COMMENT 'kept', \
+         PRIMARY KEY (id))"
+    ));
+    let clauses = server_clauses(server, &table);
+    let read = |name: &str| {
+        let (_, clause) = clauses
+            .iter()
+            .find(|(held, _)| held == name)
+            .unwrap_or_else(|| panic!("{:?}: no clause for {name}: {clauses:?}", server.product));
+        column_clause(clause)
+            .unwrap_or_else(|| panic!("{:?}: unreadable {clause}", server.product))
+            .def()
+    };
+
+    let mut alter = TableAlter::new(server.parts(&table));
+    let id = read("id");
+    alter.changes.push(ColumnChange {
+        to: ColumnDef {
+            type_sql: "bigint".to_string(),
+            ..id.clone()
+        },
+        from: id,
+    });
+    let kind = read("kind");
+    assert!(
+        kind.type_sql.contains("'b'"),
+        "{:?}: {kind:?}",
+        server.product
+    );
+    alter.changes.push(ColumnChange {
+        to: ColumnDef {
+            name: "category".to_string(),
+            ..kind.clone()
+        },
+        from: kind,
+    });
+    let note = read("note");
+    assert!(
+        note.type_sql.contains("latin1"),
+        "{:?}: {note:?}",
+        server.product
+    );
+    alter.changes.push(ColumnChange {
+        to: ColumnDef {
+            type_sql: note.type_sql.replace("varchar(10)", "varchar(20)"),
+            ..note.clone()
+        },
+        from: note,
+    });
+    server.run(&plan_alter(&alter, server.dialect()).expect("the changes plan"));
+
+    let after = server_clauses(server, &table);
+    let clause = |name: &str| {
+        after
+            .iter()
+            .find(|(held, _)| held == name)
+            .map(|(_, clause)| clause.to_lowercase())
+            .unwrap_or_else(|| panic!("{:?}: no {name} after: {after:?}", server.product))
+    };
+    for (name, kept) in [
+        ("id", &["bigint", "auto_increment"][..]),
+        (
+            "category",
+            &["enum('a','b')", "default 'a'", "comment 'kind'"][..],
+        ),
+        (
+            "note",
+            &[
+                "varchar(20)",
+                "latin1_bin",
+                "default 'x y'",
+                "comment 'kept'",
+            ][..],
+        ),
+    ] {
+        let text = clause(name);
+        for part in kept {
+            assert!(
+                text.contains(part),
+                "{:?}: {name} lost {part}: {text}",
+                server.product
+            );
+        }
+    }
+    // And the key still numbers itself.
+    server.exec(&format!("insert into {table} (note) values ('z')"));
 }
+
+on_every_product!(takes_every_referential_action_it_offers => referential_actions_taken);
+
+/// Every `ON DELETE` and `ON UPDATE` action the generator's table says a
+/// product takes, sent to that product: a foreign key made with it, read back
+/// through `imported_keys` as that action, and dropped again.
+///
+/// Read back up to the one ambiguity JDBC has, which is not this file's to
+/// settle: several drivers report `NO ACTION` as `importedKeyRestrict`, and
+/// a product's `RESTRICT` as `NO ACTION`, so the two are taken as one.
+fn referential_actions_taken(server: &Server) {
+    let parent = server.table("rap");
+    let child = server.table("rac");
+    for (table, extra) in [(&parent, None), (&child, Some("pid"))] {
+        let mut create = TableCreate::new(server.parts(table));
+        create
+            .columns
+            .push(ColumnDef::new("id", "integer").with_not_null(true));
+        if let Some(column) = extra {
+            create.columns.push(ColumnDef::new(column, "integer"));
+        }
+        create
+            .constraints
+            .push(TableConstraint::primary_key(["id"]));
+        server.run(&plan_create(&create, server.dialect()).expect("the table plans"));
+    }
+
+    let refuses = |action: ReferentialAction| {
+        matches!(
+            action,
+            ReferentialAction::NoAction | ReferentialAction::Restrict
+        )
+    };
+    let taken = referential_actions(server.dialect());
+    for (event, actions) in [("d", taken.on_delete), ("u", taken.on_update)] {
+        for (at, action) in actions.iter().enumerate() {
+            let name = server.constraint(&child, &format!("_{event}{at}"));
+            let (delete, update) = match event {
+                "d" => (Some(*action), None),
+                _ => (None, Some(*action)),
+            };
+            let mut alter = TableAlter::new(server.parts(&child));
+            alter.add_constraints.push(
+                TableConstraint::foreign_key_to(["pid"], server.parts(&parent), ["id"])
+                    .with_name(name.clone())
+                    .with_actions(delete, update),
+            );
+            let batch = plan_alter(&alter, server.dialect()).expect("the reference plans");
+            server
+                .session
+                .execute(&StatementSpec::new(batch[0].clone()))
+                .unwrap_or_else(|error| {
+                    panic!("{:?} refused {}: {error}", server.product, batch[0])
+                });
+
+            let rows = server.describe("imported_keys", &child);
+            let row = rows
+                .iter()
+                .find(|row| row.get("fk_name").and_then(serde_json::Value::as_str) == Some(&name))
+                .unwrap_or_else(|| panic!("{:?}: no {name} in {rows:?}", server.product));
+            let rule = match event {
+                "d" => "delete_rule",
+                _ => "update_rule",
+            };
+            let read = row
+                .get(rule)
+                .and_then(serde_json::Value::as_i64)
+                .and_then(ReferentialAction::from_jdbc)
+                .unwrap_or_else(|| panic!("{:?}: no {rule} in {row:?}", server.product));
+            assert!(
+                read == *action || (refuses(read) && refuses(*action)),
+                "{:?}: {} read back as {read:?}",
+                server.product,
+                batch[0]
+            );
+
+            let mut alter = TableAlter::new(server.parts(&child));
+            alter.drop_constraints.push(ConstraintDrop {
+                kind: ConstraintKind::ForeignKey,
+                name,
+            });
+            server.run(&plan_alter(&alter, server.dialect()).expect("the drop plans"));
+        }
+    }
+}
+
+// --- ALTER TABLE ... ADD CONSTRAINT ------------------------------------------
+
+on_every_product!(adds_a_key_and_a_reference_to_a_table_that_exists => add_constraints);
+
+/// `plan_alter`'s constraint adds, read back out of the catalog: the clause
+/// `plan_create` writes, after an `ALTER TABLE t ADD`.
+///
+/// The parent's key is over a column the same batch makes `NOT NULL`, which
+/// is the order the generator promises — every column statement first — and
+/// on Db2 the one that needs the `REORG` in between, since the nullability
+/// change leaves the table in reorg pending and the key's index would be
+/// refused there. The child's reference is unnamed and over a column the same
+/// batch adds.
+fn add_constraints(server: &Server) {
+    let parent = server.table("addp");
+    let child = server.table("addc");
+    let (parent_pk, parent_uq) = (
+        server.constraint(&parent, "_pk"),
+        server.constraint(&parent, "_uq"),
+    );
+
+    let mut create = TableCreate::new([parent.as_str()]);
+    create.columns.push(ColumnDef::new("id", "integer"));
+    create
+        .columns
+        .push(ColumnDef::new("code", "varchar(10)").with_not_null(true));
+    server.run(&plan_create(&create, server.dialect()).expect("the parent plans"));
+    let mut create = TableCreate::new([child.as_str()]);
+    create
+        .columns
+        .push(ColumnDef::new("id", "integer").with_not_null(true));
+    server.run(&plan_create(&create, server.dialect()).expect("the child plans"));
+
+    let mut alter = TableAlter::new([parent.as_str()]);
+    alter.changes.push(ColumnChange {
+        from: ColumnDef::new("id", "integer"),
+        to: ColumnDef::new("id", "integer").with_not_null(true),
+    });
+    alter
+        .add_constraints
+        .push(TableConstraint::primary_key(["id"]).with_name(parent_pk.clone()));
+    alter
+        .add_constraints
+        .push(TableConstraint::unique(["code"]).with_name(parent_uq.clone()));
+    server.run(&plan_alter(&alter, server.dialect()).expect("the parent's keys plan"));
+
+    let mut alter = TableAlter::new([child.as_str()]);
+    alter.adds.push(ColumnDef::new("parent_id", "integer"));
+    alter.add_constraints.push(TableConstraint::foreign_key_to(
+        ["parent_id"],
+        [parent.as_str()],
+        ["id"],
+    ));
+    server.run(&plan_alter(&alter, server.dialect()).expect("the reference plans"));
+
+    assert_eq!(
+        server.columns(&parent)[0].nullable,
+        Some(false),
+        "id is NOT NULL"
+    );
+    assert_eq!(server.primary_key(&parent), ["id"]);
+    let named = server.primary_key_name(&parent);
+    match server.product {
+        // A primary key is always `PRIMARY` there, whatever it was asked to be
+        // called; see `create_with_constraints`.
+        Product::MySql | Product::MariaDb | Product::TiDb => {
+            assert_eq!(named.as_deref(), Some("PRIMARY"));
+        }
+        _ => assert_eq!(named.as_deref(), Some(parent_pk.as_str())),
+    }
+    assert!(
+        server.has_unique_index(&parent, &parent_uq),
+        "no unique index for the UNIQUE constraint: {:?}",
+        server.describe("indexes", &parent)
+    );
+    assert_eq!(
+        server.references(&child),
+        [("parent_id".to_string(), parent.clone(), "id".to_string())],
+        "{:?}",
+        server.product
+    );
+
+    // And they bite.
+    let (id, code, parent_id) = (
+        server.col("id"),
+        server.col("code"),
+        server.col("parent_id"),
+    );
+    server.exec(&format!(
+        "insert into {parent} ({id}, {code}) values (1, 'a')"
+    ));
+    server
+        .session
+        .execute(&StatementSpec::new(format!(
+            "insert into {parent} ({id}, {code}) values (2, 'a')"
+        )))
+        .expect_err("the unique constraint refuses a second 'a'");
+    server.exec(&format!(
+        "insert into {child} ({id}, {parent_id}) values (1, 1)"
+    ));
+    server
+        .session
+        .execute(&StatementSpec::new(format!(
+            "insert into {child} ({id}, {parent_id}) values (2, 999)"
+        )))
+        .expect_err("the foreign key refuses a parent that is not there");
+}
+
+on_every_product!(adds_drops_and_renames_a_column => add_drop_rename);
 
 /// One batch that adds, renames and drops, in the order §7.10 fixes.
 fn add_drop_rename(server: &Server) {
@@ -1231,14 +2180,22 @@ fn add_drop_rename(server: &Server) {
     // the drop last, and the rename in between names the column the way the
     // catalog still holds it.
     let expected = match server.product {
-        Product::Postgres => vec![
+        Product::Postgres | Product::Cockroach => vec![
             format!("ALTER TABLE {t} ADD COLUMN added varchar(20) NOT NULL DEFAULT 'z'"),
             format!("ALTER TABLE {t} RENAME COLUMN old_name TO new_name"),
             format!("ALTER TABLE {t} DROP COLUMN gone"),
         ],
+        // Bare `ADD` and `DROP`, the default ahead of `NOT NULL`, and a
+        // rename that is `ALTER COLUMN a TO b`: Firebird takes no other
+        // spelling of any of the three. Quoted, because it folds up.
+        Product::Firebird => vec![
+            format!(r#"ALTER TABLE {t} ADD "added" varchar(20) DEFAULT 'z' NOT NULL"#),
+            format!(r#"ALTER TABLE {t} ALTER COLUMN "old_name" TO "new_name""#),
+            format!(r#"ALTER TABLE {t} DROP "gone""#),
+        ],
         // `CHANGE COLUMN old new <definition>`, the form that works before
         // MySQL 8.0 as well as after — which is why it restates the type.
-        Product::MySql | Product::MariaDb => vec![
+        Product::MySql | Product::MariaDb | Product::TiDb => vec![
             format!("ALTER TABLE {t} ADD COLUMN added varchar(20) NOT NULL DEFAULT 'z'"),
             format!("ALTER TABLE {t} CHANGE COLUMN old_name new_name integer"),
             format!("ALTER TABLE {t} DROP COLUMN gone"),
@@ -1287,35 +2244,16 @@ fn add_drop_rename(server: &Server) {
 
 // --- type, nullability and default -----------------------------------------
 
-#[test]
-fn postgres_changes_a_type_a_nullability_and_a_default() {
-    let server = server!(Product::Postgres);
-    attribute_changes(&server);
-}
-
-#[test]
-fn mysql_changes_a_type_a_nullability_and_a_default() {
-    let server = server!(Product::MySql);
-    attribute_changes(&server);
-}
-
-#[test]
-fn mariadb_changes_a_type_a_nullability_and_a_default() {
-    let server = server!(Product::MariaDb);
-    attribute_changes(&server);
-}
-
-#[test]
-fn oracle_changes_a_type_a_nullability_and_a_default() {
-    let server = server!(Product::Oracle);
-    attribute_changes(&server);
-}
-
-#[test]
-fn db2_changes_a_type_a_nullability_and_a_default() {
-    let server = server!(Product::Db2);
-    attribute_changes(&server);
-}
+on_products!(changes_a_type_a_nullability_and_a_default => attribute_changes:
+    postgres Postgres,
+    mysql MySql,
+    mariadb MariaDb,
+    oracle Oracle,
+    db2 Db2,
+    tidb TiDb,
+    cockroach Cockroach,
+    firebird Firebird,
+);
 
 /// Every attribute change the generator can write, in one batch: nullability
 /// both ways, a default set and a default dropped, and a type retyped.
@@ -1376,7 +2314,7 @@ fn attribute_changes(server: &Server) {
 
     let expected = match server.product {
         // The standard family: an independent clause per attribute.
-        Product::Postgres => vec![
+        Product::Postgres | Product::Cockroach => vec![
             format!("ALTER TABLE {t} ALTER COLUMN to_not_null SET NOT NULL"),
             format!("ALTER TABLE {t} ALTER COLUMN to_nullable DROP NOT NULL"),
             format!("ALTER TABLE {t} ALTER COLUMN gains_default SET DEFAULT 'd'"),
@@ -1386,7 +2324,7 @@ fn attribute_changes(server: &Server) {
         // MySQL restates — except for a default on its own, which `ALTER
         // COLUMN` changes as metadata where `MODIFY` would rewrite the table.
         // Both spellings are sent here, which is the point of listing them.
-        Product::MySql | Product::MariaDb => vec![
+        Product::MySql | Product::MariaDb | Product::TiDb => vec![
             format!("ALTER TABLE {t} MODIFY COLUMN to_not_null integer NOT NULL"),
             format!("ALTER TABLE {t} MODIFY COLUMN to_nullable integer"),
             format!("ALTER TABLE {t} ALTER COLUMN gains_default SET DEFAULT 'd'"),
@@ -1414,6 +2352,14 @@ fn attribute_changes(server: &Server) {
             format!(r#"ALTER TABLE {t} ALTER COLUMN "loses_default" DROP DEFAULT"#),
             format!(r#"ALTER TABLE {t} ALTER COLUMN "widens" SET DATA TYPE {wider}"#),
             format!("CALL SYSPROC.ADMIN_CMD('REORG TABLE {t}')"),
+        ],
+        // The standard clauses but the type's, which is a bare `TYPE`.
+        Product::Firebird => vec![
+            format!(r#"ALTER TABLE {t} ALTER COLUMN "to_not_null" SET NOT NULL"#),
+            format!(r#"ALTER TABLE {t} ALTER COLUMN "to_nullable" DROP NOT NULL"#),
+            format!(r#"ALTER TABLE {t} ALTER COLUMN "gains_default" SET DEFAULT 'd'"#),
+            format!(r#"ALTER TABLE {t} ALTER COLUMN "loses_default" DROP DEFAULT"#),
+            format!(r#"ALTER TABLE {t} ALTER COLUMN "widens" TYPE {wider}"#),
         ],
         Product::MsSql => unreachable!("SQL Server cannot express half of this batch"),
     };
@@ -2097,17 +3043,16 @@ fn oracle_modify_names_only_what_changed_because_restating_is_an_error() {
 
 // --- dropping constraints --------------------------------------------------
 
-#[test]
-fn postgres_drops_a_constraint_of_every_kind() {
-    let server = server!(Product::Postgres);
-    drop_every_constraint(&server);
-}
-
-#[test]
-fn mysql_drops_a_constraint_of_every_kind() {
-    let server = server!(Product::MySql);
-    drop_every_constraint(&server);
-}
+on_products!(drops_a_constraint_of_every_kind => drop_every_constraint:
+    postgres Postgres,
+    mysql MySql,
+    mssql MsSql,
+    oracle Oracle,
+    db2 Db2,
+    tidb TiDb,
+    cockroach Cockroach,
+    firebird Firebird,
+);
 
 /// The test that split the dialect in two, and the reason `DialectId::MariaDb`
 /// exists.
@@ -2135,21 +3080,12 @@ fn mariadb_drops_a_constraint_of_every_kind() {
     drop_every_constraint(&server);
 }
 
+/// The same, through MariaDB's profile on `mysql`: its `DROP CONSTRAINT` is
+/// the profile's `alter.check_drop`.
 #[test]
-fn mssql_drops_a_constraint_of_every_kind() {
-    let server = server!(Product::MsSql);
-    drop_every_constraint(&server);
-}
-
-#[test]
-fn oracle_drops_a_constraint_of_every_kind() {
-    let server = server!(Product::Oracle);
-    drop_every_constraint(&server);
-}
-
-#[test]
-fn db2_drops_a_constraint_of_every_kind() {
-    let server = server!(Product::Db2);
+fn mariadb_through_a_profile_drops_a_constraint_of_every_kind() {
+    let server = server!(Product::MariaDb, mariadb_on_mysql());
+    assert_eq!(server.dialect().product(), "MariaDB");
     drop_every_constraint(&server);
 }
 
@@ -2245,16 +3181,26 @@ fn drop_every_constraint(server: &Server) {
     let expected = match server.product {
         // One spelling, whatever the kind — the kind is carried only because
         // MySQL needs it.
-        Product::Postgres | Product::MsSql | Product::Oracle | Product::Db2 => vec![
+        Product::Postgres | Product::MsSql | Product::Oracle | Product::Db2 | Product::Firebird => {
+            vec![
+                format!("ALTER TABLE {child} DROP CONSTRAINT {fk}"),
+                format!("ALTER TABLE {child} DROP CONSTRAINT {pk}"),
+                format!("ALTER TABLE {child} DROP CONSTRAINT {uq}"),
+                format!("ALTER TABLE {child} DROP CONSTRAINT {ck}"),
+            ]
+        }
+        // A unique constraint is the index it is: CockroachDB drops it as
+        // one, and the profile's `alter.unique_drop` says how.
+        Product::Cockroach => vec![
             format!("ALTER TABLE {child} DROP CONSTRAINT {fk}"),
             format!("ALTER TABLE {child} DROP CONSTRAINT {pk}"),
-            format!("ALTER TABLE {child} DROP CONSTRAINT {uq}"),
+            format!("DROP INDEX {child}@{uq} CASCADE"),
             format!("ALTER TABLE {child} DROP CONSTRAINT {ck}"),
         ],
         // Four. Note that the primary key is dropped by no name at all, which
         // is just as well: the MySQL family called it `PRIMARY` rather than
         // what the `CREATE` asked for.
-        Product::MySql => vec![
+        Product::MySql | Product::TiDb => vec![
             format!("ALTER TABLE {child} DROP FOREIGN KEY {fk}"),
             format!("ALTER TABLE {child} DROP PRIMARY KEY"),
             format!("ALTER TABLE {child} DROP INDEX {uq}"),
@@ -2271,13 +3217,39 @@ fn drop_every_constraint(server: &Server) {
         ],
     };
     assert_eq!(batch, expected, "{:?}", server.product);
-    server.run(&batch);
+    // TiDB keeps a clustered primary key, and CockroachDB any primary key,
+    // for as long as the table lives: each refuses to drop one on its own
+    // and says why, and the other three still go.
+    let keeps_its_key = matches!(server.product, Product::TiDb | Product::Cockroach);
+    if keeps_its_key {
+        for (at, statement) in batch.iter().enumerate() {
+            let sent = server
+                .session
+                .execute(&StatementSpec::new(statement.clone()));
+            if at == 1 {
+                let error = sent.expect_err("the primary key stays");
+                assert!(
+                    error.to_string().to_lowercase().contains("primary key"),
+                    "{:?}: {error}",
+                    server.product
+                );
+            } else {
+                sent.unwrap_or_else(|error| panic!("{:?}: {statement}: {error}", server.product));
+            }
+        }
+    } else {
+        server.run(&batch);
+    }
 
-    assert!(
-        server.primary_key(&child).is_empty(),
-        "{:?}: the primary key is still there",
-        server.product
-    );
+    if keeps_its_key {
+        assert_eq!(server.primary_key(&child), ["id"], "{:?}", server.product);
+    } else {
+        assert!(
+            server.primary_key(&child).is_empty(),
+            "{:?}: the primary key is still there",
+            server.product
+        );
+    }
     assert!(
         server.references(&child).is_empty(),
         "{:?}: the foreign key is still there",
@@ -2299,41 +3271,7 @@ fn drop_every_constraint(server: &Server) {
 
 // --- renaming the table ----------------------------------------------------
 
-#[test]
-fn postgres_renames_a_table() {
-    let server = server!(Product::Postgres);
-    rename_table(&server);
-}
-
-#[test]
-fn mysql_renames_a_table() {
-    let server = server!(Product::MySql);
-    rename_table(&server);
-}
-
-#[test]
-fn mariadb_renames_a_table() {
-    let server = server!(Product::MariaDb);
-    rename_table(&server);
-}
-
-#[test]
-fn mssql_renames_a_table() {
-    let server = server!(Product::MsSql);
-    rename_table(&server);
-}
-
-#[test]
-fn oracle_renames_a_table() {
-    let server = server!(Product::Oracle);
-    rename_table(&server);
-}
-
-#[test]
-fn db2_renames_a_table() {
-    let server = server!(Product::Db2);
-    rename_table(&server);
-}
+on_every_product!(renames_a_table => rename_table);
 
 /// `ALTER TABLE t RENAME TO n` — the same statement on four of the five, and
 /// `sp_rename` on the fifth. Whichever it is, §7.10 puts it last in a batch so
@@ -2356,6 +3294,26 @@ fn rename_table(server: &Server) {
 
     let mut alter = TableAlter::new([before.as_str()]);
     alter.rename_to = Some(after.clone());
+    // Firebird has no rename: the profile says so, and the editor is told
+    // why before anything is sent.
+    if server.product == Product::Firebird {
+        let error = plan_alter(&alter, server.dialect()).expect_err("Firebird cannot rename");
+        assert!(
+            matches!(
+                error,
+                rudbman_sql::DdlError::Unsupported {
+                    what: rudbman_sql::Unsupported::TableRename,
+                    ..
+                }
+            ),
+            "{error}"
+        );
+        assert!(
+            error.to_string().contains("Firebird cannot rename a table"),
+            "{error}"
+        );
+        return;
+    }
     let batch = plan_alter(&alter, server.dialect()).expect("plans");
     let expected = match server.product {
         // Not `ALTER TABLE` at all: the old name is a string literal and the
@@ -2851,6 +3809,32 @@ fn postgres_comments_come_back_as_remarks() {
     assert_comments(&server, &t);
 }
 
+/// TiDB's, through MySQL's comment queries and the profile on `mysql`, the
+/// view placeholder included.
+#[test]
+fn tidb_comments_come_back_as_remarks() {
+    let server = server!(Product::TiDb);
+    let t = commented_table(&server);
+    assert_comments(&server, &t);
+    assert_no_view_placeholder(&server, &t);
+}
+
+#[test]
+fn cockroach_comments_come_back_as_remarks() {
+    let server = server!(Product::Cockroach);
+    let t = commented_table(&server);
+    assert_comments(&server, &t);
+}
+
+/// Firebird keeps a comment as RDB$DESCRIPTION, which Jaybird reports as
+/// `REMARKS`.
+#[test]
+fn firebird_comments_come_back_as_remarks() {
+    let server = server!(Product::Firebird);
+    let t = commented_table(&server);
+    assert_comments(&server, &t);
+}
+
 /// MySQL's, with the placeholder its `information_schema` puts on a view.
 ///
 /// `information_schema.TABLES.TABLE_COMMENT` is not a comment column: for a
@@ -2926,7 +3910,7 @@ fn db2_comments_come_back_as_remarks() {
 fn commented_table(server: &Server) -> String {
     let t = server.table("comment");
     match server.product {
-        Product::MySql | Product::MariaDb => {
+        Product::MySql | Product::MariaDb | Product::TiDb => {
             server.exec(&format!(
                 "create table {t} (\
                    id integer not null comment '{COLUMN_COMMENT}', \
@@ -2947,7 +3931,11 @@ fn commented_table(server: &Server) -> String {
                 // all take. The column has to be named the way it was stored,
                 // so it goes through `Server::col` — quoted where the product
                 // folds up, bare elsewhere.
-                Product::Postgres | Product::Oracle | Product::Db2 => {
+                Product::Postgres
+                | Product::Oracle
+                | Product::Db2
+                | Product::Cockroach
+                | Product::Firebird => {
                     server.exec(&format!("comment on table {t} is '{TABLE_COMMENT}'"));
                     server.exec(&format!(
                         "comment on column {t}.{} is '{COLUMN_COMMENT}'",
@@ -2980,7 +3968,9 @@ fn commented_table(server: &Server) -> String {
                          @level2type=N'COLUMN', @level2name=N'id'"
                     ));
                 }
-                Product::MySql | Product::MariaDb => unreachable!("handled above"),
+                Product::MySql | Product::MariaDb | Product::TiDb => {
+                    unreachable!("handled above")
+                }
             }
         }
     }
@@ -3156,35 +4146,7 @@ impl Drop for DropOnExit<'_> {
     }
 }
 
-#[test]
-fn postgres_lists_each_routine_once_and_quotes_its_ddl() {
-    routines(&server!(Product::Postgres));
-}
-
-#[test]
-fn mysql_lists_each_routine_once_and_quotes_its_ddl() {
-    routines(&server!(Product::MySql));
-}
-
-#[test]
-fn mariadb_lists_each_routine_once_and_quotes_its_ddl() {
-    routines(&server!(Product::MariaDb));
-}
-
-#[test]
-fn mssql_lists_each_routine_once_and_quotes_its_ddl() {
-    routines(&server!(Product::MsSql));
-}
-
-#[test]
-fn oracle_lists_each_routine_once_and_quotes_its_ddl() {
-    routines(&server!(Product::Oracle));
-}
-
-#[test]
-fn db2_lists_each_routine_once_and_quotes_its_ddl() {
-    routines(&server!(Product::Db2));
-}
+on_every_product!(lists_each_routine_once_and_quotes_its_ddl => routines);
 
 /// One function and one procedure: each listed under its own kind only, and
 /// each one's `CREATE` read back from the server and laid out.
@@ -3201,8 +4163,22 @@ fn db2_lists_each_routine_once_and_quotes_its_ddl() {
 fn routines(server: &Server) {
     let function = server.fresh("fn");
     let procedure = server.fresh("proc");
+    // TiDB has no stored routines at all: the folders answer none.
+    if server.product == Product::TiDb {
+        for kind in ["procedures", "functions"] {
+            let mut request = DescribeRequest::new(kind);
+            request.catalog = server.catalog.clone();
+            let items = server
+                .session
+                .describe(&request)
+                .unwrap_or_else(|error| panic!("TiDb: describe {kind}: {error}"))
+                .items;
+            assert!(items.is_empty(), "TiDb lists {kind}: {items:?}");
+        }
+        return;
+    }
     let (create_function, create_procedure, drop_function, drop_procedure) = match server.product {
-        Product::Postgres => (
+        Product::Postgres | Product::Cockroach => (
             format!(
                 "create function {function}(a int, b int) returns int \
                  language sql as 'select a + b'"
@@ -3264,6 +4240,21 @@ fn routines(server: &Server) {
             format!("drop function {function}"),
             format!("drop procedure {procedure}"),
         ),
+        // PSQL: a declaration ahead of the body, and a selectable procedure
+        // that hands its output back with SUSPEND.
+        Product::Firebird => (
+            format!(
+                "create function {function}(a int, b int) returns int as \
+                 declare x int = 0; begin if (a > b) then x = a; return a + b + x; end"
+            ),
+            format!(
+                "create procedure {procedure}(who varchar(20)) returns (msg varchar(100)) as \
+                 begin msg = 'hi ' || who; suspend; end"
+            ),
+            format!("drop function {function}"),
+            format!("drop procedure {procedure}"),
+        ),
+        Product::TiDb => unreachable!("answered above"),
     };
 
     server.exec(&create_procedure);
@@ -3377,15 +4368,10 @@ fn postgres_drops_each_overload_and_a_trigger_through_its_table() {
     routine_and_trigger_drops(&server!(Product::Postgres));
 }
 
-#[test]
-fn mysql_drops_a_routine_and_a_trigger_by_name() {
-    routine_and_trigger_drops(&server!(Product::MySql));
-}
-
-#[test]
-fn mariadb_drops_a_routine_and_a_trigger_by_name() {
-    routine_and_trigger_drops(&server!(Product::MariaDb));
-}
+on_products!(drops_a_routine_and_a_trigger_by_name => routine_and_trigger_drops:
+    mysql MySql,
+    mariadb MariaDb,
+);
 
 #[test]
 fn mssql_drops_a_routine_and_a_trigger_inside_their_database() {
@@ -3458,6 +4444,9 @@ fn routine_and_trigger_drops(server: &Server) {
                 "create trigger {trigger} before insert on {table} for each row set new.id = new.id"
             ),
         ),
+        Product::TiDb | Product::Cockroach | Product::Firebird => {
+            unreachable!("not a product of this suite")
+        }
         Product::MsSql => (
             "procedures",
             vec![format!(
@@ -3577,6 +4566,9 @@ fn routine_and_trigger_drops(server: &Server) {
             vec![format!("DROP PROCEDURE {catalog}.{routine}")]
         }
         Product::Oracle => vec![format!("DROP FUNCTION {schema}.{routine}")],
+        Product::TiDb | Product::Cockroach | Product::Firebird => {
+            unreachable!("not a product of this suite")
+        }
     };
     server.run(&drops);
     assert!(
@@ -3599,6 +4591,9 @@ fn routine_and_trigger_drops(server: &Server) {
             }
             Product::MySql | Product::MariaDb => format!("DROP TRIGGER {catalog}.{trigger}"),
             Product::Oracle | Product::Db2 => format!("DROP TRIGGER {schema}.{trigger}"),
+            Product::TiDb | Product::Cockroach | Product::Firebird => {
+                unreachable!("not a product of this suite")
+            }
         };
         server.run(std::slice::from_ref(&drop));
         assert!(
@@ -3683,37 +4678,176 @@ fn mariadb_lists_its_sequences_under_the_database() {
     assert_eq!(string(&one[0], "name"), sequence);
 }
 
+/// A fraction of a second reaches the grid as the server holds it.
+///
+/// MariaDB Connector/J drops the leading zeros of a fraction below six digits
+/// of precision — a `DATETIME(3)` holding `.064` reads as `….64000` — and the
+/// grid's text was the driver's: an edit saved it back as `.640`, and a
+/// backup restored that. The bridge mends it from the value
+/// (`codec/DriverText.java`); a fraction the driver writes right stays as the
+/// driver writes it.
+#[test]
+fn mariadb_reads_a_fraction_of_a_second_as_the_server_holds_it() {
+    let server = server!(Product::MariaDb);
+    let table = server.table("frac");
+    server.exec(&format!(
+        "create table {table} (id int primary key, t3 datetime(3), ts3 timestamp(3) null, \
+         d5 datetime(5), d6 datetime(6))"
+    ));
+    server.exec(&format!(
+        "insert into {table} values \
+         (1, '2026-11-21 02:21:39.064', '2026-11-21 02:21:39.006', \
+             '2026-11-21 02:21:39.00006', '2026-11-21 02:21:39.000064'), \
+         (2, '2026-11-21 02:21:39.123', '2026-11-21 02:21:39.5', \
+             '2026-11-21 02:21:39.12345', '2026-11-21 02:21:39.123456')"
+    ));
+    let batch = fetch(
+        &server.session,
+        &format!("select t3, ts3, d5, d6 from {table} order by id"),
+    );
+    let row = |at: usize| {
+        (0..4)
+            .map(|column| text(&batch, at, column).unwrap_or_default())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        row(0),
+        [
+            "2026-11-21 02:21:39.064000",
+            "2026-11-21 02:21:39.006000",
+            "2026-11-21 02:21:39.000060",
+            "2026-11-21 02:21:39.000064",
+        ]
+    );
+    assert_eq!(
+        row(1),
+        [
+            "2026-11-21 02:21:39.123000",
+            "2026-11-21 02:21:39.500000",
+            "2026-11-21 02:21:39.123450",
+            "2026-11-21 02:21:39.123456",
+        ],
+        "what the driver writes right"
+    );
+}
+
+/// The same over the binary protocol, where the driver writes a `TIME`'s
+/// fraction wrong too (`.005` as `….5000`) — a `TIME` beyond a day or below
+/// zero included — and a `DATETIME`'s as over the text protocol.
+#[test]
+fn mariadb_reads_a_time_over_the_binary_protocol_as_the_server_holds_it() {
+    let server = server!(Product::MariaDb);
+    let table = server.table("bfrac");
+    server.exec(&format!(
+        "create table {table} (id int primary key, t3 time(3), t5 time(5), d3 datetime(3))"
+    ));
+    server.exec(&format!(
+        "insert into {table} values \
+         (1, '10:00:00.005', '125:00:00.00006', '2026-11-21 02:21:39.064'), \
+         (2, '-838:59:59.005', '10:00:00.12345', '2026-11-21 02:21:39.123')"
+    ));
+    let url = std::env::var(Product::MariaDb.url_var()).expect("the server is up");
+    let separator = if url.contains('?') { '&' } else { '?' };
+    let binary = connect(
+        Product::MariaDb,
+        &format!("{url}{separator}useServerPrepStmts=true"),
+    );
+    let batch = binary
+        .execute(
+            &StatementSpec::new(format!(
+                "select t3, t5, d3 from {table} where id > ? order by id"
+            ))
+            .with_params([rudbman_jdbc::Param::I64(0)]),
+        )
+        .unwrap_or_else(|error| panic!("{error}"))
+        .fetch(10)
+        .expect("the batch decodes");
+    let row = |at: usize| {
+        (0..3)
+            .map(|column| text(&batch, at, column).unwrap_or_default())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        row(0),
+        [
+            "10:00:00.005000",
+            "125:00:00.000060",
+            "2026-11-21 02:21:39.064000"
+        ]
+    );
+    assert_eq!(
+        row(1),
+        [
+            "-838:59:59.005000",
+            "10:00:00.123450",
+            "2026-11-21 02:21:39.123000"
+        ]
+    );
+    binary.close().expect("closes");
+}
+
+/// MariaDB through its profile on `mysql` answers a sequence exactly as the
+/// built-in does — listed, read by name, and written with its own `CREATE` —
+/// where MySQL, the profile's base, has no sequences at all: the script's
+/// `sequences` and the profile's `texts.sequence` stand for MariaDB's own
+/// vendor (`docs/dialect-profiles.md`, §9).
+#[test]
+fn mariadb_through_a_profile_answers_its_sequences_as_the_built_in_does() {
+    let server = server!(Product::MariaDb);
+    let profiled = server!(Product::MariaDb, mariadb_on_mysql());
+    let sequence = server.fresh("pseq");
+    server.exec(&format!(
+        "create sequence {sequence} start with 100 increment by 5 minvalue 10 \
+         maxvalue 100000 cycle cache 20 comment 'order numbers'"
+    ));
+    let _sequence = DropOnExit {
+        server: &server,
+        drop: format!("drop sequence if exists {sequence}"),
+    };
+    let describe = |session: &Session, name: Option<&str>| {
+        let mut request = DescribeRequest::new("sequences");
+        request.catalog = server.catalog.clone();
+        request.name = name.map(str::to_string);
+        session
+            .describe(&request)
+            .unwrap_or_else(|error| panic!("describe sequences: {error}"))
+            .items
+    };
+    // Of a whole listing, only this test's sequence: the other tests make
+    // and drop theirs meanwhile.
+    let ours = |items: Vec<serde_json::Map<String, serde_json::Value>>| {
+        items
+            .into_iter()
+            .filter(|item| string(item, "name") == sequence)
+            .collect::<Vec<_>>()
+    };
+    for name in [None, Some(sequence.as_str())] {
+        let built_in = ours(describe(&server.session, name));
+        assert_eq!(built_in.len(), 1, "{built_in:?}");
+        assert_eq!(
+            ours(describe(&profiled.session, name)),
+            built_in,
+            "by {name:?}"
+        );
+    }
+    let ddl = |session: &Session| {
+        session
+            .describe_object_ddl(
+                server.catalog.as_deref(),
+                None,
+                &sequence,
+                ObjectKind::Sequence,
+                DdlSource::Auto,
+            )
+            .unwrap_or_else(|error| panic!("ddl of {sequence}: {error}"))
+            .ddl
+    };
+    assert_eq!(ddl(&profiled.session), ddl(&server.session));
+}
+
 // --- every kind of object ----------------------------------------------------
 
-#[test]
-fn postgres_lists_and_quotes_every_kind_of_object() {
-    every_kind(&server!(Product::Postgres));
-}
-
-#[test]
-fn mysql_lists_and_quotes_every_kind_of_object() {
-    every_kind(&server!(Product::MySql));
-}
-
-#[test]
-fn mariadb_lists_and_quotes_every_kind_of_object() {
-    every_kind(&server!(Product::MariaDb));
-}
-
-#[test]
-fn mssql_lists_and_quotes_every_kind_of_object() {
-    every_kind(&server!(Product::MsSql));
-}
-
-#[test]
-fn oracle_lists_and_quotes_every_kind_of_object() {
-    every_kind(&server!(Product::Oracle));
-}
-
-#[test]
-fn db2_lists_and_quotes_every_kind_of_object() {
-    every_kind(&server!(Product::Db2));
-}
+on_every_product!(lists_and_quotes_every_kind_of_object => every_kind);
 
 /// A table, a view, a sequence and a trigger, each listed by the request the
 /// explorer's folder sends and each answered with its own `CREATE` — the
@@ -3743,9 +4877,15 @@ fn every_kind(server: &Server) {
     ));
 
     let has_sequences = product != Product::MySql;
+    // Firebird's sequences keep no cache to set.
+    let cache = if product == Product::Firebird {
+        ""
+    } else {
+        " cache 20"
+    };
     let _sequence = has_sequences.then(|| {
         server.exec(&format!(
-            "create sequence {sequence} start with 100 increment by 5 cache 20"
+            "create sequence {sequence} start with 100 increment by 5{cache}"
         ));
         DropOnExit {
             server,
@@ -3755,7 +4895,7 @@ fn every_kind(server: &Server) {
 
     let mut guards = Vec::new();
     let create_trigger = match product {
-        Product::Postgres => {
+        Product::Postgres | Product::Cockroach => {
             let function = server.fresh("objtrgfn");
             server.exec(&format!(
                 "create function {function}() returns trigger language plpgsql \
@@ -3785,18 +4925,25 @@ fn every_kind(server: &Server) {
             "create or replace trigger {trigger} no cascade before insert on {table} \
              referencing new as n for each row set n.{note} = upper(n.{note})"
         ),
+        Product::Firebird => format!(
+            "create trigger {trigger} for {table} before insert as \
+             begin new.{note} = upper(new.{note}); end"
+        ),
+        // TiDB has no triggers.
+        Product::TiDb => String::new(),
     };
-    let has_trigger = match server
-        .session
-        .execute(&StatementSpec::new(create_trigger.clone()))
-    {
-        Ok(_) => true,
-        Err(error) if product == Product::MySql && error.to_string().contains("SUPER") => {
-            println!("skipped the trigger half: MySQL wants SUPER for it here: {error}");
-            false
-        }
-        Err(error) => panic!("{product:?}: {create_trigger}: {error}"),
-    };
+    let has_trigger = !create_trigger.is_empty()
+        && match server
+            .session
+            .execute(&StatementSpec::new(create_trigger.clone()))
+        {
+            Ok(_) => true,
+            Err(error) if product == Product::MySql && error.to_string().contains("SUPER") => {
+                println!("skipped the trigger half: MySQL wants SUPER for it here: {error}");
+                false
+            }
+            Err(error) => panic!("{product:?}: {create_trigger}: {error}"),
+        };
 
     let describe = |kind: &str, name: Option<&str>, types: Option<&[&str]>| {
         let mut request = DescribeRequest::new(kind);
@@ -3934,5 +5081,397 @@ fn every_kind(server: &Server) {
         ));
         let exported = server.describe("exported_keys", &parent);
         assert_eq!(exported.len(), 1, "{product:?}: {exported:?}");
+    }
+}
+
+// --- dialect profiles ------------------------------------------------------
+
+on_products!(a_session_answers_from_its_dialect_profile => profile_answers:
+    mysql MySql,
+    mariadb MariaDb,
+);
+
+/// A session opened with a dialect profile answers from the profile's
+/// `bridge` half, and as the profile's base where the half says nothing
+/// (`docs/dialect-profiles.md`, §4.3) — and a session opened with none finds
+/// the profile whose `detect` names the server's product.
+///
+/// The MySQL family only: its trigger catalog is the one a hand-written query
+/// reads the same way on both servers, and a profile needs a server of its
+/// base to be tested against.
+fn profile_answers(server: &Server) {
+    let product = server.product;
+    let catalog = server
+        .catalog
+        .clone()
+        .expect("the MySQL family has a database");
+    let table = server.table("profiled");
+    let trigger = server.name(&format!("{table}_tr"));
+    server.exec(&format!(
+        "CREATE TABLE {table} (id INT PRIMARY KEY, note VARCHAR(20))"
+    ));
+    let trigger_create = format!(
+        "CREATE TRIGGER {trigger} BEFORE INSERT ON {table} FOR EACH ROW SET NEW.note = 'x'"
+    );
+    let has_trigger = match server.session.execute(&StatementSpec::new(trigger_create)) {
+        Ok(_) => true,
+        Err(error) if product == Product::MySql && error.to_string().contains("SUPER") => {
+            println!("skipped the trigger half: MySQL wants SUPER for it here: {error}");
+            false
+        }
+        Err(error) => panic!("{product:?}: {error}"),
+    };
+
+    let base = match product {
+        Product::MySql => "mysql",
+        _ => "mariadb",
+    };
+    let bridge = serde_json::json!({
+        "triggers": {
+            "sql": "SELECT TRIGGER_SCHEMA, NULL, TRIGGER_NAME, EVENT_OBJECT_TABLE, \
+                    ACTION_TIMING, EVENT_MANIPULATION, 'ROW', 'Y', 'from the profile' \
+                    FROM information_schema.TRIGGERS WHERE 1 = 1",
+            "filters": {
+                "catalog": "TRIGGER_SCHEMA",
+                "schema": "TRIGGER_SCHEMA",
+                "name": "TRIGGER_NAME",
+            },
+            "order_by": "1, 3",
+        },
+        // No text of its own: a table's DDL is rebuilt from the metadata.
+        "texts": { "table": null },
+    });
+    let url = std::env::var(product.url_var()).expect("the server is up");
+    let (user, password) = product.credentials();
+    let open = |profile: Option<serde_json::Value>, detect: Vec<serde_json::Value>| {
+        let mut spec = ConnectionSpec::new(url.clone(), product.driver_class())
+            .with_credentials(user.clone(), password.clone())
+            .with_jars([product.jar()]);
+        spec.profile = profile;
+        spec.detect_profiles = detect;
+        Session::open(jvm(), &spec).unwrap_or_else(|error| panic!("{product:?}: {error}"))
+    };
+    let remarks_of = |session: &Session| {
+        let request = DescribeRequest::new("triggers")
+            .with_catalog(&catalog)
+            .with_name(&trigger);
+        session
+            .describe(&request)
+            .unwrap_or_else(|error| panic!("{product:?}: {error}"))
+            .items
+            .iter()
+            .map(remarks)
+            .collect::<Vec<_>>()
+    };
+    let native_ddl =
+        |session: &Session| session.describe_ddl(Some(&catalog), None, &table, DdlSource::Native);
+
+    let profiled = open(
+        Some(serde_json::json!({ "id": "marked", "base": base, "bridge": bridge })),
+        Vec::new(),
+    );
+    if has_trigger {
+        assert_eq!(
+            remarks_of(&profiled),
+            [Some("from the profile".to_string())],
+            "{product:?}: the profile's trigger query"
+        );
+        assert_eq!(
+            remarks_of(&server.session),
+            [None],
+            "{product:?}: and only the profiled session's"
+        );
+    }
+    assert!(
+        native_ddl(&profiled).is_err(),
+        "{product:?}: `texts.table: null` leaves no text of the server's own"
+    );
+    assert!(
+        native_ddl(&server.session).is_ok_and(|ddl| ddl.is_native()),
+        "{product:?}: which the base has"
+    );
+    let rebuilt = profiled
+        .describe_ddl(Some(&catalog), None, &table, DdlSource::Auto)
+        .unwrap_or_else(|error| panic!("{product:?}: {error}"));
+    assert!(rebuilt.is_reconstructed(), "{product:?}: {}", rebuilt.ddl);
+    assert!(
+        rebuilt.ddl.contains("PRIMARY KEY"),
+        "{product:?}: the base's reconstruction: {}",
+        rebuilt.ddl
+    );
+    profiled.close().expect("closes");
+
+    // Opened with no profile of its own, a session takes the first whose
+    // words its product name holds.
+    let detected = open(
+        None,
+        vec![
+            serde_json::json!({ "id": "elsewhere", "base": "generic",
+                                "bridge": { "detect": ["no such product"] } }),
+            serde_json::json!({ "id": "found", "base": base,
+                                "bridge": { "detect": [base], "texts": { "table": null } } }),
+        ],
+    );
+    assert!(
+        native_ddl(&detected).is_err(),
+        "{product:?}: the detected profile answers"
+    );
+    detected.close().expect("closes");
+}
+
+// --- rows, pages, plans and backups -----------------------------------------
+
+on_products!(edits_pages_explains_and_backs_up_rows => rows_and_backup:
+    tidb TiDb,
+    cockroach Cockroach,
+    firebird Firebird,
+);
+
+/// A planned statement's bind value as the bridge takes it.
+fn bind(value: &rudbman_sql::DmlValue) -> rudbman_jdbc::Param {
+    use rudbman_jdbc::Param;
+    use rudbman_sql::DmlKind;
+    let Some(text) = value.text() else {
+        return Param::Null;
+    };
+    match value.kind() {
+        DmlKind::I64 => Param::I64(text.parse().expect("the planner was given an integer")),
+        DmlKind::Decimal => Param::Decimal(text.to_string()),
+        DmlKind::Bool => Param::Bool(text == "true"),
+        DmlKind::Date => Param::Date(text.to_string()),
+        DmlKind::Time => Param::Time(text.to_string()),
+        DmlKind::Timestamp => Param::Timestamp(text.to_string()),
+        DmlKind::Str | DmlKind::Bytes => Param::Str(text.to_string()),
+    }
+}
+
+/// The paths the grid and the backup take on a product a shipped profile
+/// describes: the grid's edits as `plan_edits` plans them, sent with their
+/// binds; a page read through the profile's page clause; a plan read through
+/// its `EXPLAIN`; and a backup of a table, a view and a sequence with their
+/// rows, which, run back with the script splitter, gives the rows and the
+/// sequence back as they were.
+///
+/// Each runs in a namespace of its own where the product has one — a
+/// database on TiDB, a schema on CockroachDB — so that the backup holds this
+/// test's objects and nothing a test beside it is making; Firebird's tests
+/// take turns.
+fn rows_and_backup(server: &Server) {
+    use rudbman_jdbc::{BackupDataOptions, BackupObjects, BackupSpec, DdlOptions};
+    use rudbman_sql::{DmlKind, DmlValue, RowUpdate};
+    let product = server.product;
+    let space = server.fresh("bk");
+    let _space = match product {
+        Product::TiDb => {
+            server.exec(&format!("create database {space}"));
+            Some(DropOnExit {
+                server,
+                drop: format!("drop database if exists {space}"),
+            })
+        }
+        Product::Cockroach => {
+            server.exec(&format!("create schema {space}"));
+            Some(DropOnExit {
+                server,
+                drop: format!("drop schema if exists {space} cascade"),
+            })
+        }
+        _ => None,
+    };
+    let path = |name: &str| -> Vec<String> {
+        match product {
+            Product::TiDb | Product::Cockroach => vec![space.clone(), name.to_string()],
+            _ => vec![name.to_string()],
+        }
+    };
+    let qualified = |name: &str| {
+        server
+            .dialect()
+            .qualify(path(name).iter().map(String::as_str))
+    };
+    let (table, view, sequence) = (
+        server.fresh("rows"),
+        server.fresh("rowsv"),
+        server.fresh("rowseq"),
+    );
+    let (t, v, s) = (qualified(&table), qualified(&view), qualified(&sequence));
+    let mut cleanup = Vec::new();
+    if product == Product::Firebird {
+        // No namespace to drop whole: each object, the view first.
+        for drop in [
+            format!("drop view {v}"),
+            format!("drop table {t}"),
+            format!("drop sequence {s}"),
+        ] {
+            cleanup.push(DropOnExit { server, drop });
+        }
+    }
+    let (id, note, qty) = (server.col("id"), server.col("note"), server.col("qty"));
+
+    let mut create = TableCreate::new(path(&table));
+    create
+        .columns
+        .push(ColumnDef::new("id", "integer").with_not_null(true));
+    create.columns.push(ColumnDef::new("note", "varchar(20)"));
+    create.columns.push(ColumnDef::new("qty", "integer"));
+    create
+        .constraints
+        .push(TableConstraint::primary_key(["id"]));
+    server.run(&plan_create(&create, server.dialect()).expect("plans"));
+    server.exec(&format!(
+        "create view {v} as select {id}, {note} from {t} where {qty} > 0"
+    ));
+    server.exec(&format!("create sequence {s} start with 10 increment by 1"));
+
+    // The grid's edits: five rows in, one changed, one gone.
+    let read = || {
+        let batch = fetch(
+            &server.session,
+            &format!("select {id}, {note}, {qty} from {t} order by {id}"),
+        );
+        (0..batch.rows())
+            .map(|row| {
+                (0..3)
+                    .map(|c| text(&batch, row, c).unwrap_or_default())
+                    .collect::<Vec<_>>()
+                    .join("|")
+            })
+            .collect::<Vec<_>>()
+    };
+    let apply = |edits: &TableEdits| {
+        for statement in plan_edits(edits, server.dialect()).expect("the edits plan") {
+            server
+                .session
+                .execute(
+                    &StatementSpec::new(statement.sql.clone())
+                        .with_params(statement.values.iter().map(bind)),
+                )
+                .unwrap_or_else(|error| panic!("{product:?}: {}: {error}", statement.sql));
+        }
+    };
+    let mut edits = TableEdits::new(path(&table), ["id", "note", "qty"]).with_key([0]);
+    for n in 1..=5 {
+        edits.inserts.push(vec![
+            InsertCell::Set(DmlValue::new(DmlKind::I64, n.to_string())),
+            InsertCell::Set(DmlValue::new(DmlKind::Str, format!("n{n}"))),
+            InsertCell::Set(DmlValue::new(DmlKind::I64, (n * 10).to_string())),
+        ]);
+    }
+    apply(&edits);
+    let mut edits = TableEdits::new(path(&table), ["id", "note", "qty"]).with_key([0]);
+    edits.updates.push(RowUpdate {
+        key: vec![DmlValue::new(DmlKind::I64, "3")],
+        set: vec![(2, DmlValue::new(DmlKind::I64, "300"))],
+    });
+    edits.deletes.push(vec![DmlValue::new(DmlKind::I64, "2")]);
+    apply(&edits);
+    let rows = read();
+    assert_eq!(
+        rows,
+        ["1|n1|10", "3|n3|300", "4|n4|40", "5|n5|50"],
+        "{product:?}"
+    );
+
+    // A page, through the profile's clause.
+    let clause = server
+        .dialect()
+        .page_clause(2, 2)
+        .expect("the product pages");
+    let page = fetch(
+        &server.session,
+        &format!("select {id} from {t} order by {id} {clause}"),
+    );
+    assert_eq!(
+        (0..page.rows())
+            .map(|row| text(&page, row, 0).unwrap_or_default())
+            .collect::<Vec<_>>(),
+        ["4", "5"],
+        "{product:?}: {clause}"
+    );
+
+    // A plan, where the profile has a way to ask for one; Firebird has none.
+    match rudbman_sql::explain(*server.dialect(), &format!("select {id} from {t}")) {
+        Some(explain) => {
+            for sql in &explain.before {
+                server.exec(sql);
+            }
+            let plan = fetch(&server.session, &explain.plan);
+            assert!(plan.rows() > 0, "{product:?}: {}", explain.plan);
+            for sql in &explain.after {
+                server.exec(sql);
+            }
+        }
+        None => assert_eq!(product, Product::Firebird, "only Firebird has no EXPLAIN"),
+    }
+
+    // The sequence moved on from its start, to be resumed where it stands.
+    let next = match product {
+        Product::TiDb => format!("select nextval({s})"),
+        Product::Cockroach => format!("select nextval('{s}')"),
+        _ => format!("select next value for {s} from rdb$database"),
+    };
+    for _ in 0..3 {
+        scalar(&server.session, &next);
+    }
+
+    let dir = tempfile::tempdir().expect("a folder for the backup");
+    let file = dir.path().join("backup.sql");
+    let mut spec = BackupSpec::new(&file)
+        .with_ddl(DdlOptions::included().with_drop(true))
+        .with_objects(BackupObjects::all())
+        .with_data(BackupDataOptions::included());
+    spec = match product {
+        Product::TiDb => spec.with_catalog(space.clone()),
+        Product::Cockroach => spec.with_schema(space.clone()),
+        _ => spec,
+    };
+    let mut job = server
+        .session
+        .start_backup(&spec)
+        .expect("the backup starts");
+    let end = (0..2400)
+        .find_map(|_| {
+            let progress = job.poll().expect("the job answers a poll");
+            if progress.is_terminal() {
+                return Some(progress);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            None
+        })
+        .expect("the backup ends");
+    assert_eq!(end.state, JobState::Done, "{product:?}: {end:?}");
+    assert!(end.errors.is_empty(), "{product:?}: {:?}", end.errors);
+    let script = std::fs::read_to_string(&file).expect("the backup is UTF-8");
+    println!("{product:?} backup:\n{script}");
+
+    // Run back over the schema: its DROPs first, then everything again.
+    let statements = rudbman_sql::split_script(&script, server.dialect())
+        .unwrap_or_else(|error| panic!("{product:?}: the backup splits: {error:?}"));
+    for statement in &statements {
+        server
+            .session
+            .execute(&StatementSpec::new(statement.sql.clone()))
+            .unwrap_or_else(|error| {
+                panic!(
+                    "{product:?}: line {}: {}\n{error}",
+                    statement.line, statement.sql
+                )
+            });
+    }
+    assert_eq!(read(), rows, "{product:?}: the rows came back");
+    let view_rows = fetch(&server.session, &format!("select count(*) from {v}"));
+    assert_eq!(
+        text(&view_rows, 0, 0).as_deref(),
+        Some("4"),
+        "{product:?}: the view came back"
+    );
+    // Past the last value handed out: at the next one, or on TiDB at the next
+    // block no node has cached, which is where it resumes so that no cached
+    // value is handed out twice.
+    let resumed: i64 = scalar(&server.session, &next).parse().expect("a number");
+    if product == Product::TiDb {
+        assert!(resumed > 12, "TiDb: the sequence resumes at {resumed}");
+    } else {
+        assert_eq!(resumed, 13, "{product:?}: the sequence resumes");
     }
 }

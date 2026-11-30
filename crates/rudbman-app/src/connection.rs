@@ -20,10 +20,10 @@
 //!
 //! # The tunnel is shared, the session is not
 //!
-//! Two profiles that reach the same database through the same bastion get one
-//! tunnel between them, reference counted here (§9.3 — `rudbkit-ssh` says in as
-//! many words that the counting belongs to the application). The last lease
-//! dropped is what closes it.
+//! Two profiles that reach the same database through the same bastion — and
+//! the same jump hosts before it, logged in to the same way — get one tunnel
+//! between them (§9.3). `rudbkit-ssh`'s [`TunnelLease`] does the counting; the
+//! last lease dropped is what closes it.
 //!
 //! A tunnel that breaks is **never** repaired silently. Every lease carries a
 //! [`TunnelLease::watch`] channel that fires once with the reason, and the tab
@@ -37,17 +37,16 @@
 //! type that touches one — [`ConnectionSpec`], [`TunnelSpec`], [`SshAuth`] —
 //! masks it in `Debug`, and nothing in this module renders one by hand.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use futures::StreamExt;
-use futures::channel::oneshot;
-use futures::executor::block_on;
 use parking_lot::Mutex;
 use rudbkit_core::TunnelConfig;
 use rudbkit_core::url::redirect_url;
-use rudbkit_ssh::{HostKeyVerifier, LeasePool, PublicKey, SshTunnel, TunnelEvent, TunnelSpec};
+pub use rudbkit_ssh::TunnelLease;
+use rudbkit_ssh::{HostKeyVerifier, LeaseError, PublicKey, TunnelSecrets};
 use rudbman_core::{
     AppSettings, ConnectionProfile, DriverDef, KnownHosts, SecretSlot, SecretStore,
 };
@@ -55,28 +54,32 @@ use rudbman_jdbc::{
     BridgeError, BridgeErrorKind, ConnectionSpec, Error as JdbcError, Jvm, JvmConfig,
     KeepAliveSpec, Session, SessionInfo, default_bridge_jar,
 };
+use uuid::Uuid;
 
 use crate::i18n::ts;
+use crate::maven;
 
 /// A profile's secrets, read from the keychain and held no longer than the
 /// connection attempt they belong to.
 ///
 /// Deliberately not `Clone` and deliberately without a `Debug`: the only way to
-/// get at these is to move them into a [`ConnectionSpec`] or a [`TunnelSpec`],
-/// both of which mask what they hold.
+/// get at these is to move them into a [`ConnectionSpec`] or a tunnel, both of
+/// which mask what they hold.
 pub struct Credentials {
     /// The database password.
     pub password: Option<String>,
-    /// The tunnel's password or key passphrase.
-    pub tunnel: Option<String>,
+    /// The tunnel's: the bastion's password or key passphrase, and each jump
+    /// host's.
+    pub tunnel: TunnelSecrets,
 }
 
 impl Credentials {
-    /// Reads both slots for `profile`.
+    /// Reads every slot `profile` uses.
     ///
     /// A keychain that is not there is not an error: [`SecretStore::get`]
     /// answers `None`, the driver is handed an empty password, and the database
-    /// gets to be the one that says no.
+    /// gets to be the one that says no. A jump host that logs in with the agent
+    /// is not asked about, so its slot costs no keychain prompt.
     pub fn read(profile: &ConnectionProfile) -> Self {
         let read = |slot: SecretSlot| {
             SecretStore::get(profile.id, slot).unwrap_or_else(|error| {
@@ -84,15 +87,36 @@ impl Credentials {
                 None
             })
         };
+        let tunnel = match &profile.tunnel {
+            None => TunnelSecrets::default(),
+            Some(tunnel) => TunnelSecrets {
+                bastion: read(SecretSlot::Tunnel),
+                jumps: tunnel
+                    .jumps
+                    .iter()
+                    .filter(|jump| jump.auth.needs_secret())
+                    .filter_map(|jump| Some((jump.id, read(SecretSlot::Jump(jump.id))?)))
+                    .collect(),
+            },
+        };
         Credentials {
             password: read(SecretSlot::Connection),
-            tunnel: profile.tunnel.as_ref().and(read(SecretSlot::Tunnel)),
+            tunnel,
         }
     }
 
     /// Secrets typed into a form that has not been saved, for the test button.
     pub fn typed(password: Option<String>, tunnel: Option<String>) -> Self {
-        Credentials { password, tunnel }
+        Credentials {
+            password,
+            tunnel: TunnelSecrets::bastion(tunnel),
+        }
+    }
+
+    /// The same, with the jump hosts' secrets as typed, by hop id.
+    pub fn with_jumps(mut self, jumps: HashMap<Uuid, String>) -> Self {
+        self.tunnel.jumps = jumps;
+        self
     }
 }
 
@@ -110,11 +134,14 @@ pub enum ConnectError {
     JvmStart(String),
     /// The tunnel could not be established.
     Tunnel(String),
-    /// The bastion presented a host key that is not the one on record — another
-    /// fingerprint, or a key of another algorithm than the one it is known by.
+    /// A host of the tunnel — the bastion or a jump host before it — presented
+    /// a host key that is not the one on record: another fingerprint, or a key
+    /// of another algorithm than the one it is known by.
     HostKeyMismatch {
-        /// The bastion, as the profile names it.
+        /// The host, as the profile names it.
         host: String,
+        /// Its SSH port.
+        port: u16,
         /// The fingerprint that arrived.
         presented: String,
         /// The algorithm of the key that arrived.
@@ -124,10 +151,12 @@ pub enum ConnectError {
         /// The algorithm of the key `known_hosts` holds.
         stored_algorithm: String,
     },
-    /// The bastion presented a host key nothing has ever trusted.
+    /// A host of the tunnel presented a host key nothing has ever trusted.
     HostKeyUnknown {
-        /// The bastion, as the profile names it.
+        /// The host, as the profile names it.
         host: String,
+        /// Its SSH port, which is what the key is trusted for.
+        port: u16,
         /// The fingerprint that arrived.
         fingerprint: String,
         /// The key's algorithm.
@@ -139,6 +168,9 @@ pub enum ConnectError {
     /// Anything else that came back from the JNI layer: a protocol mismatch, a
     /// worker that died, a JAR that is not a JAR.
     Bridge(String),
+    /// The Groovy runtime a dialect profile's script runs on could not be
+    /// downloaded (`docs/dialect-profiles.md`, §5.3).
+    ScriptRuntime(String),
 }
 
 impl ConnectError {
@@ -189,19 +221,25 @@ impl ConnectError {
             ConnectError::Tunnel(message) => message.clone(),
             ConnectError::HostKeyMismatch {
                 host,
+                port,
                 presented,
                 algorithm,
                 stored,
                 stored_algorithm,
             } => format!(
-                "the host key of {host} has changed: {algorithm} {presented} was presented, \
-                 {stored_algorithm} {stored} is on record"
+                "the host key of {} has changed: {algorithm} {presented} was presented, \
+                 {stored_algorithm} {stored} is on record",
+                host_label(host, *port)
             ),
             ConnectError::HostKeyUnknown {
                 host,
+                port,
                 fingerprint,
                 algorithm,
-            } => format!("{host} presented an unknown {algorithm} host key: {fingerprint}"),
+            } => format!(
+                "{} presented an unknown {algorithm} host key: {fingerprint}",
+                host_label(host, *port)
+            ),
             ConnectError::Database(error) => {
                 let mut message = error.to_string();
                 // Drivers routinely bury the real reason in `getNextException`,
@@ -213,7 +251,21 @@ impl ConnectError {
                 message
             }
             ConnectError::Bridge(message) => message.clone(),
+            ConnectError::ScriptRuntime(message) => format!(
+                "the Groovy runtime this driver's dialect profile runs its script on \
+                 could not be downloaded: {message}"
+            ),
         }
+    }
+}
+
+/// `host`, with the port after it when it is not SSH's own: a jump host and
+/// the bastion behind it are often one name on two ports.
+fn host_label(host: &str, port: u16) -> String {
+    if port == 22 {
+        host.to_owned()
+    } else {
+        format!("{host}:{port}")
     }
 }
 
@@ -491,7 +543,92 @@ pub fn build_spec(
     // statement that holds something — see `DriverDef::table_comments_query`.
     spec.table_comments_sql = driver.table_comments_query().map(str::to_owned);
     spec.column_comments_sql = driver.column_comments_query().map(str::to_owned);
+    // The dialect profile the driver names, for the bridge to answer with; a
+    // driver on generic SQL, or on a profile that did not load, lets the
+    // bridge find one by the server's product name instead.
+    let profiles = rudbman_core::dialects::current();
+    match profiles.session_profile(&driver.dialect) {
+        Some(profile) => spec.profile = Some(profile),
+        None => {
+            if rudbman_sql::Dialect::find(&driver.dialect)
+                .is_none_or(|dialect| dialect == rudbman_sql::Dialect::GENERIC)
+            {
+                spec.detect_profiles = profiles.detect_profiles();
+            }
+        }
+    }
+    // A profile whose script the user has allowed runs it on the Groovy
+    // runtime, which `connect_once` fetches the first time one does (§5.3).
+    spec.groovy = groovy_for(&spec, groovy_runtime().map(|(_, path)| path));
     spec
+}
+
+/// The Groovy runtime's JAR, for a spec one of whose profiles runs a script;
+/// nothing for one that runs none, which never needs the runtime.
+fn groovy_for(
+    spec: &rudbman_jdbc::ConnectionSpec,
+    runtime: Option<std::path::PathBuf>,
+) -> Vec<std::path::PathBuf> {
+    let scripted = spec
+        .profile
+        .iter()
+        .chain(&spec.detect_profiles)
+        .any(rudbman_core::dialects::runs_script);
+    match runtime {
+        Some(path) if scripted => vec![path],
+        _ => Vec::new(),
+    }
+}
+
+/// The Groovy runtime dialect profile scripts run on, and where the
+/// downloader keeps it: its JAR in the drivers directory.
+fn groovy_runtime() -> Option<(maven::Coordinate, std::path::PathBuf)> {
+    let coordinate = maven::Coordinate::parse(rudbman_core::dialects::GROOVY_RUNTIME)?;
+    let path = rudbman_core::drivers_dir()
+        .ok()?
+        .join(coordinate.file_name());
+    Some((coordinate, path))
+}
+
+/// Downloads the Groovy runtime a session's profile script needs, the first
+/// time a session needs it: from Maven Central, checked against its `.sha1`,
+/// into the drivers directory — the way a driver's JAR is downloaded.
+///
+/// **Blocks** for as long as the download takes; [`connect_once`] is on a
+/// background thread.
+fn fetch_groovy_runtime(spec: &rudbman_jdbc::ConnectionSpec) -> Result<(), ConnectError> {
+    let Some(jar) = spec.groovy.first() else {
+        return Ok(());
+    };
+    if jar.is_file() {
+        return Ok(());
+    }
+    let (Some((coordinate, _)), Some(directory)) = (groovy_runtime(), jar.parent()) else {
+        return Err(ConnectError::ScriptRuntime(format!(
+            "no place to keep it: {}",
+            jar.display()
+        )));
+    };
+    log::info!(
+        "downloading {} for a dialect profile's script",
+        coordinate.file_name()
+    );
+    maven::download(&coordinate, directory, &maven::Cancel::new(), |_| {})
+        .map(|_| ())
+        .map_err(|error| {
+            ConnectError::ScriptRuntime(match error {
+                maven::DownloadError::NotFound(url) => {
+                    format!("Maven Central has nothing at {url}")
+                }
+                maven::DownloadError::Network(message) | maven::DownloadError::Io(message) => {
+                    message
+                }
+                maven::DownloadError::Checksum { expected, actual } => {
+                    format!("the download is corrupted: expected SHA-1 {expected}, got {actual}")
+                }
+                maven::DownloadError::Canceled => "the download was canceled".to_string(),
+            })
+        })
 }
 
 /// Puts the login timeout of the settings on `spec`, the way the product's
@@ -511,12 +648,7 @@ fn apply_login_timeout(spec: &mut rudbman_jdbc::ConnectionSpec, dialect: &str, s
     }
     spec.login_timeout_s = seconds;
     let millis = (u64::from(seconds) * 1000).to_string();
-    let property = match dialect {
-        "mysql" | "mariadb" => Some("connectTimeout"),
-        "oracle" => Some("oracle.net.CONNECT_TIMEOUT"),
-        _ => None,
-    };
-    if let Some(property) = property {
+    if let Some(property) = rudbman_sql::Dialect::from_id(dialect).connect_timeout_property() {
         spec.props.entry(property.to_string()).or_insert(millis);
     }
 }
@@ -575,7 +707,9 @@ pub fn connect(
 /// rejected up front rather than pattern-matched against network wording.
 fn is_no_route(error: &ConnectError) -> bool {
     match error {
-        ConnectError::NoDriverJar(_) | ConnectError::JvmStart(_) => false,
+        ConnectError::NoDriverJar(_)
+        | ConnectError::JvmStart(_)
+        | ConnectError::ScriptRuntime(_) => false,
         _ => error.message().to_lowercase().contains("no route to host"),
     }
 }
@@ -632,6 +766,7 @@ fn connect_once(
     let jvm = start_jvm(settings)?;
     let mut spec = build_spec(profile, driver, credentials, &url);
     apply_login_timeout(&mut spec, &driver.dialect, settings.login_timeout_s);
+    fetch_groovy_runtime(&spec)?;
     let session = Session::open(jvm, &spec)?;
     let info = session.info().map_err(ConnectError::from)?;
 
@@ -668,257 +803,17 @@ pub(crate) fn start_jvm(settings: &AppSettings) -> Result<&'static Jvm, ConnectE
     Jvm::start(&config).map_err(ConnectError::from)
 }
 
-/// Identity of a tunnel, for the purpose of sharing one.
-///
-/// The bastion and the target, exactly as §9.3 puts it — and also *how* the
-/// bastion was asked to let the user in. Sharing a tunnel is sharing the
-/// authentication that opened it, so a key that left the authentication out
-/// would hand a profile whose password is wrong, or whose key file is someone
-/// else's, a tunnel it could never have opened itself, and its "connect" would
-/// succeed on another profile's credentials. Two profiles that authenticate
-/// the same way with the same secret still share one tunnel. The requested
-/// local port is part of it too: a profile that pins a port is asking for that
-/// port and must not be handed somebody else's.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct TunnelKey {
-    host: String,
-    port: u16,
-    username: String,
-    auth: TunnelAuthKey,
-    remote_host: String,
-    remote_port: u16,
-    local_port: u16,
-}
-
-/// The authentication half of a [`TunnelKey`].
-///
-/// [`TunnelAuth`](rudbkit_core::TunnelAuth) itself does not hash, and could not
-/// tell two passwords apart if it did: no variant carries the secret. The
-/// secret is therefore taken in as a [`secret_fingerprint`] — never as itself,
-/// so the pool's keys, and anything that ever prints one, hold nothing a
-/// password could be read back out of.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-enum TunnelAuthKey {
-    /// The agent: the secret, if a stale one was stored, is not what it uses.
-    Agent,
-    /// A key file, and the fingerprint of the passphrase it was unlocked with.
-    Key {
-        path: std::path::PathBuf,
-        passphrase: Option<u64>,
-    },
-    /// A password, by fingerprint.
-    Password(Option<u64>),
-}
-
-/// A one-way stand-in for a tunnel secret, comparable within this process.
-///
-/// SipHash under a key drawn at random once per process, which is what
-/// [`RandomState`](std::hash::RandomState) is: nothing is written anywhere, the
-/// key dies with the process, and without it the 64 bits are no help in
-/// guessing the password. Equal secrets give equal fingerprints, and that is
-/// all a pool lookup needs. A collision would only ever share a tunnel between
-/// two secrets that the bastion has already accepted one of — the same outcome
-/// the key had for every secret before it carried one at all.
-fn secret_fingerprint(secret: Option<&str>) -> Option<u64> {
-    use std::hash::BuildHasher;
-    static KEY: std::sync::OnceLock<std::hash::RandomState> = std::sync::OnceLock::new();
-    secret.map(|secret| {
-        KEY.get_or_init(std::hash::RandomState::new)
-            .hash_one(secret)
-    })
-}
-
-impl TunnelKey {
-    /// The key of one profile's tunnel block, opened with `secret`.
-    fn of(config: &TunnelConfig, secret: Option<&str>) -> Self {
-        let auth = match &config.auth {
-            rudbkit_core::TunnelAuth::Agent => TunnelAuthKey::Agent,
-            rudbkit_core::TunnelAuth::Key { path } => TunnelAuthKey::Key {
-                path: path.clone(),
-                passphrase: secret_fingerprint(secret),
-            },
-            rudbkit_core::TunnelAuth::Password => {
-                TunnelAuthKey::Password(secret_fingerprint(secret))
-            }
-        };
-        TunnelKey {
-            host: config.host.clone(),
-            port: config.port,
-            username: config.username.clone(),
-            auth,
-            remote_host: config.remote_host.clone(),
-            remote_port: config.remote_port,
-            local_port: config.local_port,
-        }
-    }
-}
-
-/// One shared tunnel and everything hanging off it.
-struct Shared {
-    /// The transport. Closed by the last lease to be dropped.
-    tunnel: SshTunnel,
-    /// The port the OS actually bound, which is what goes into the URL.
-    local_port: u16,
-    /// Set once the tunnel has ended, so a lease taken in the same instant is
-    /// not handed a corpse.
-    dead: Arc<AtomicBool>,
-    /// One sender per lease, fired with the reason when the tunnel ends.
-    watchers: Arc<Mutex<Vec<oneshot::Sender<String>>>>,
-}
-
-/// The tunnels currently up, keyed by bastion and target.
-///
-/// A process-wide map rather than something the workspace owns, because it has
-/// to be reachable from the background threads that do the connecting, and
-/// those hold no gpui context.
-static TUNNELS: LeasePool<TunnelKey, Mutex<Shared>> = LeasePool::new();
-
-/// One session's claim on a shared tunnel.
-///
-/// Dropping it releases the claim, and the last one out closes the tunnel.
-pub struct TunnelLease {
-    key: TunnelKey,
-    shared: Arc<Mutex<Shared>>,
-    local_port: u16,
-}
-
-impl fmt::Debug for TunnelLease {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("TunnelLease")
-            .field(
-                "bastion",
-                &format_args!("{}:{}", self.key.host, self.key.port),
-            )
-            .field(
-                "target",
-                &format_args!("{}:{}", self.key.remote_host, self.key.remote_port),
-            )
-            .field("local_port", &self.local_port)
-            .finish()
-    }
-}
-
-impl TunnelLease {
-    /// The local port the tunnel is listening on.
-    pub fn local_port(&self) -> u16 {
-        self.local_port
-    }
-
-    /// A channel that fires once, with the reason, when the tunnel ends.
-    ///
-    /// The session above it is then dead and stays dead: rudbman does not
-    /// reconnect silently, because a transaction may have been open and the
-    /// user has to be the one who decides what happens next (§9.3).
-    ///
-    /// A tunnel that is *already* down fires immediately, so a caller cannot
-    /// miss the news by having asked a moment too late.
-    pub fn watch(&self) -> oneshot::Receiver<String> {
-        let (sender, receiver) = oneshot::channel();
-        let shared = self.shared.lock();
-        let mut watchers = shared.watchers.lock();
-        if shared.dead.load(Ordering::Acquire) {
-            let _ = sender.send("the tunnel is down".to_string());
-        } else {
-            watchers.push(sender);
-        }
-        receiver
-    }
-}
-
-impl Drop for Shared {
-    fn drop(&mut self) {
-        self.tunnel.close();
-    }
-}
-
 /// Takes a lease on the tunnel `config` describes, opening one if none is up.
-fn open_tunnel(config: &TunnelConfig, secret: Option<String>) -> Result<TunnelLease, ConnectError> {
-    let key = TunnelKey::of(config, secret.as_deref());
-
-    let shared = TUNNELS.acquire(
-        key.clone(),
-        |shared| !shared.lock().dead.load(Ordering::Acquire),
-        || create_tunnel(config, secret),
-    )?;
-    let local_port = shared.lock().local_port;
-    Ok(TunnelLease {
-        key,
-        shared,
-        local_port,
+///
+/// The sharing — keyed by the bastion, the jump hosts before it, the target
+/// and the secrets each logs in with — is `rudbkit-ssh`'s. What is rudbman's is
+/// the host key policy, and saying what a failure means.
+fn open_tunnel(config: &TunnelConfig, secrets: TunnelSecrets) -> Result<TunnelLease, ConnectError> {
+    let verifier = Arc::new(StoredHostKeys::default());
+    TunnelLease::acquire(config, secrets, verifier.clone()).map_err(|error| match error {
+        LeaseError::Failed(kind, message) => verifier.explain(kind, message),
+        LeaseError::Ended(reason) => ConnectError::Tunnel(reason),
     })
-}
-
-fn create_tunnel(
-    config: &TunnelConfig,
-    secret: Option<String>,
-) -> Result<Mutex<Shared>, ConnectError> {
-    let spec = TunnelSpec::from_config(config, secret);
-    let verifier = Arc::new(StoredHostKeys::new(config.host.clone(), config.port));
-    let (tunnel, mut events) = SshTunnel::open(spec, verifier.clone());
-
-    // `open` returns before the transport has done anything; the port is only
-    // real once `Ready` says so. Blocking here is what makes `connect` a
-    // sequence rather than a callback maze — and this whole call is already on
-    // a background thread.
-    let local_port = loop {
-        match block_on(events.next()) {
-            Some(TunnelEvent::Ready { local_port }) => break local_port,
-            Some(TunnelEvent::Error(kind, message)) => {
-                tunnel.close();
-                return Err(verifier.explain(kind, message));
-            }
-            Some(TunnelEvent::Disconnected { reason }) => {
-                tunnel.close();
-                return Err(ConnectError::Tunnel(reason));
-            }
-            Some(_) => continue,
-            None => {
-                tunnel.close();
-                return Err(ConnectError::Tunnel(
-                    "the tunnel ended without ever reporting a bound port".to_string(),
-                ));
-            }
-        }
-    };
-
-    let dead = Arc::new(AtomicBool::new(false));
-    let watchers = Arc::new(Mutex::new(Vec::new()));
-    let shared = Mutex::new(Shared {
-        tunnel,
-        local_port,
-        dead: Arc::clone(&dead),
-        watchers: Arc::clone(&watchers),
-    });
-
-    // The rest of the event stream is drained on a thread of its own: a tunnel
-    // that dies has to reach the sessions above it, and nothing else is
-    // listening once `connect` has returned.
-    std::thread::Builder::new()
-        .name("rudbman-tunnel-watch".to_string())
-        .spawn(move || {
-            let reason = block_on(async move {
-                while let Some(event) = events.next().await {
-                    match event {
-                        TunnelEvent::Error(kind, message) => return format!("{kind}: {message}"),
-                        TunnelEvent::Disconnected { reason } => return reason,
-                        // A single forwarded socket dying is not the tunnel
-                        // dying; the transport is still healthy.
-                        other => log::debug!("tunnel event: {other:?}"),
-                    }
-                }
-                "the tunnel ended".to_string()
-            });
-            let mut watching = watchers.lock();
-            dead.store(true, Ordering::Release);
-            let watchers = std::mem::take(&mut *watching);
-            drop(watching);
-            for watcher in watchers {
-                let _ = watcher.send(reason.clone());
-            }
-        })
-        .map_err(|error| ConnectError::Tunnel(error.to_string()))?;
-
-    Ok(shared)
 }
 
 /// How many tunnels are currently up.
@@ -927,7 +822,16 @@ fn create_tunnel(
 /// registry as they found it, and that is not observable any other way.
 #[cfg(test)]
 pub fn open_tunnel_count() -> usize {
-    TUNNELS.live_count()
+    rudbkit_ssh::live_tunnels()
+}
+
+/// A host key one host of the tunnel presented.
+#[derive(Clone)]
+struct Presented {
+    host: String,
+    port: u16,
+    algorithm: String,
+    fingerprint: String,
 }
 
 /// Host key policy: `known_hosts` decides, and an unknown key is refused.
@@ -938,51 +842,50 @@ pub fn open_tunnel_count() -> usize {
 /// What it does instead is record what it saw, so the connection error can name
 /// the fingerprint and the user can accept it from a dialog that is allowed to
 /// take its time.
+///
+/// One verifier serves the whole chain: every jump host and then the bastion is
+/// asked about under its own host and port, and the chain stops at the first
+/// key refused — so the last key recorded is the one the error is about.
+#[derive(Default)]
 struct StoredHostKeys {
-    host: String,
-    port: u16,
-    /// What the bastion presented, recorded for the error message.
-    seen: Mutex<Option<(String, String, bool)>>,
+    /// The last key presented, recorded for the error message.
+    seen: Mutex<Option<Presented>>,
 }
 
 impl StoredHostKeys {
-    /// A verifier for one bastion.
-    fn new(host: String, port: u16) -> Self {
-        StoredHostKeys {
-            host,
-            port,
-            seen: Mutex::new(None),
-        }
-    }
-
     /// Turns a tunnel failure into the error the dialog shows.
     ///
     /// A host key rejection is re-read from what the verifier recorded, so the
-    /// user is told which fingerprint arrived and whether it merely was not
-    /// known or actively contradicts one that is.
+    /// user is told which host, which fingerprint arrived, and whether it
+    /// merely was not known or actively contradicts one that is.
     fn explain(&self, kind: rudbkit_ssh::SshErrorKind, message: String) -> ConnectError {
         if kind != rudbkit_ssh::SshErrorKind::HostKeyRejected {
             return ConnectError::Tunnel(format!("{kind}: {message}"));
         }
-        let seen = self.seen.lock().clone();
-        let Some((algorithm, fingerprint, _)) = seen else {
+        let Some(Presented {
+            host,
+            port,
+            algorithm,
+            fingerprint,
+        }) = self.seen.lock().clone()
+        else {
             return ConnectError::Tunnel(format!("{kind}: {message}"));
         };
-        match KnownHosts::load()
-            .map(|hosts| hosts.status(&self.host, self.port, &algorithm, &fingerprint))
-        {
+        match KnownHosts::load().map(|hosts| hosts.status(&host, port, &algorithm, &fingerprint)) {
             Ok(rudbman_core::HostKeyStatus::Mismatch {
                 stored_algorithm,
                 stored_fingerprint,
             }) => ConnectError::HostKeyMismatch {
-                host: self.host.clone(),
+                host,
+                port,
                 presented: fingerprint,
                 algorithm,
                 stored: stored_fingerprint,
                 stored_algorithm,
             },
             _ => ConnectError::HostKeyUnknown {
-                host: self.host.clone(),
+                host,
+                port,
                 fingerprint,
                 algorithm,
             },
@@ -999,7 +902,12 @@ impl HostKeyVerifier for StoredHostKeys {
             KnownHosts::load().map(|hosts| hosts.status(host, port, &algorithm, &fingerprint)),
             Ok(rudbman_core::HostKeyStatus::Trusted)
         );
-        *self.seen.lock() = Some((algorithm, fingerprint, trusted));
+        *self.seen.lock() = Some(Presented {
+            host: host.to_owned(),
+            port,
+            algorithm,
+            fingerprint,
+        });
         trusted
     }
 }
@@ -1266,6 +1174,53 @@ mod tests {
         assert_eq!(spec_for(&driver).column_comments_sql, None);
     }
 
+    /// Only a session whose profile runs a script is sent the Groovy
+    /// runtime, which is what makes it download only then.
+    #[test]
+    fn the_groovy_runtime_goes_only_with_a_script() {
+        let runtime = std::path::PathBuf::from("/drivers/groovy-5.0.8.jar");
+        let scripted = serde_json::json!({
+            "id": "tidb", "base": "mysql", "bridge": {},
+            "script": { "path": "/dialects/tidb.groovy", "text": "" },
+        });
+        let plain = serde_json::json!({ "id": "tidb", "base": "mysql", "bridge": {} });
+
+        let mut spec = rudbman_jdbc::ConnectionSpec::new("jdbc:x", "x.Driver");
+        assert!(
+            groovy_for(&spec, Some(runtime.clone())).is_empty(),
+            "no profile"
+        );
+        spec.profile = Some(plain.clone());
+        assert!(
+            groovy_for(&spec, Some(runtime.clone())).is_empty(),
+            "no script"
+        );
+        spec.profile = Some(scripted.clone());
+        assert_eq!(
+            groovy_for(&spec, Some(runtime.clone())),
+            std::slice::from_ref(&runtime)
+        );
+
+        let mut detected = rudbman_jdbc::ConnectionSpec::new("jdbc:x", "x.Driver");
+        detected.detect_profiles = vec![plain, scripted];
+        assert_eq!(groovy_for(&detected, Some(runtime.clone())), [runtime]);
+
+        // Nothing to fetch for a spec without it.
+        assert!(fetch_groovy_runtime(&spec_without_groovy()).is_ok());
+    }
+
+    fn spec_without_groovy() -> rudbman_jdbc::ConnectionSpec {
+        rudbman_jdbc::ConnectionSpec::new("jdbc:x", "x.Driver")
+    }
+
+    #[test]
+    fn the_groovy_runtime_is_a_coordinate_the_downloader_takes() {
+        let coordinate = maven::Coordinate::parse(rudbman_core::dialects::GROOVY_RUNTIME)
+            .expect("group:artifact:version");
+        assert_eq!(coordinate.group, "org.apache.groovy");
+        assert!(coordinate.file_name().starts_with("groovy-"));
+    }
+
     #[test]
     fn a_profile_with_no_user_name_sends_none_rather_than_an_empty_one() {
         // An empty `user` property is not the same as no property: several
@@ -1304,91 +1259,6 @@ mod tests {
         assert!(matches!(error, ConnectError::NoDriverJar(_)), "{error:?}");
         assert!(error.is_driver());
         assert_eq!(open_tunnel_count(), 0, "nothing may have been opened");
-    }
-
-    #[test]
-    fn two_profiles_through_one_bastion_share_a_key() {
-        let base = TunnelConfig {
-            host: "bastion".into(),
-            port: 22,
-            username: "ops".into(),
-            remote_host: "db.internal".into(),
-            remote_port: 5432,
-            ..TunnelConfig::default()
-        };
-        // Same bastion, same target, same way in: one tunnel.
-        assert_eq!(
-            TunnelKey::of(&base, None),
-            TunnelKey::of(&base.clone(), None)
-        );
-
-        // A different target is a different tunnel, and so is a pinned local
-        // port: a profile that asks for one is asking for that one.
-        let other_target = TunnelConfig {
-            remote_port: 5433,
-            ..base.clone()
-        };
-        assert_ne!(
-            TunnelKey::of(&base, None),
-            TunnelKey::of(&other_target, None)
-        );
-        let pinned = TunnelConfig {
-            local_port: 15432,
-            ..base.clone()
-        };
-        assert_ne!(TunnelKey::of(&base, None), TunnelKey::of(&pinned, None));
-    }
-
-    #[test]
-    fn a_tunnel_is_shared_only_with_the_same_credentials() {
-        let agent = TunnelConfig {
-            host: "bastion".into(),
-            username: "ops".into(),
-            remote_host: "db.internal".into(),
-            remote_port: 5432,
-            ..TunnelConfig::default()
-        };
-        let key = |path: &str| TunnelConfig {
-            auth: rudbkit_core::TunnelAuth::Key { path: path.into() },
-            ..agent.clone()
-        };
-        let password = TunnelConfig {
-            auth: rudbkit_core::TunnelAuth::Password,
-            ..agent.clone()
-        };
-
-        // Another method is another tunnel: an agent's tunnel must not carry a
-        // profile whose own key the bastion has never seen.
-        assert_ne!(TunnelKey::of(&agent, None), TunnelKey::of(&key("/k"), None));
-        assert_ne!(TunnelKey::of(&agent, None), TunnelKey::of(&password, None));
-        // So is another key file, or the same one under another passphrase.
-        assert_ne!(
-            TunnelKey::of(&key("/a"), None),
-            TunnelKey::of(&key("/b"), None)
-        );
-        assert_ne!(
-            TunnelKey::of(&key("/a"), Some("one")),
-            TunnelKey::of(&key("/a"), Some("two"))
-        );
-        // A wrong password is not let through on a right one's tunnel, while
-        // the same password is the same tunnel.
-        assert_ne!(
-            TunnelKey::of(&password, Some("right")),
-            TunnelKey::of(&password, Some("wrong"))
-        );
-        assert_eq!(
-            TunnelKey::of(&password, Some("right")),
-            TunnelKey::of(&password, Some("right"))
-        );
-        // The agent ignores a stale secret, so it does not split its tunnel.
-        assert_eq!(
-            TunnelKey::of(&agent, Some("stale")),
-            TunnelKey::of(&agent, None)
-        );
-
-        // And the secret itself is nowhere in the key.
-        let printed = format!("{:?}", TunnelKey::of(&password, Some("hunter2")));
-        assert!(!printed.contains("hunter2"), "{printed}");
     }
 
     #[test]

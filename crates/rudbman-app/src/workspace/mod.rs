@@ -526,17 +526,17 @@ struct Failure {
 }
 
 impl Failure {
-    /// What an attempt that ended in `error` says, for a profile tunneling
-    /// through `tunnel` when it does.
-    fn of(error: &ConnectError, profile: &ConnectionProfile) -> Self {
+    /// What an attempt that ended in `error` says.
+    fn of(error: &ConnectError) -> Self {
         let host_key = match error {
             ConnectError::HostKeyUnknown {
                 host,
+                port,
                 fingerprint,
                 algorithm,
             } => Some(Box::new(HostKeyOffer {
                 host: host.clone(),
-                port: profile.tunnel.as_ref().map_or(22, |tunnel| tunnel.port),
+                port: *port,
                 algorithm: algorithm.clone(),
                 fingerprint: fingerprint.clone(),
             })),
@@ -574,10 +574,11 @@ impl From<String> for Failure {
     }
 }
 
-/// A bastion's host key that nothing has trusted yet, offered for trusting.
+/// A host key that nothing has trusted yet — the bastion's or a jump host's —
+/// offered for trusting.
 #[derive(Clone, Debug)]
 struct HostKeyOffer {
-    /// The bastion, as the profile names it.
+    /// The host, as the profile names it.
     host: String,
     /// Its SSH port.
     port: u16,

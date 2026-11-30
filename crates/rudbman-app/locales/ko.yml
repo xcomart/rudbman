@@ -284,6 +284,12 @@ connect:
   tunnel_passphrase: 키 암호 구절
   tunnel_remote: 데이터베이스
   tunnel_hint: 데이터베이스 주소는 배스천에서 보이는 이름으로 적습니다. rudbman이 비어 있는 로컬 포트를 잡아 드라이버를 그 포트에 연결합니다.
+  jumps: "경유 호스트"
+  jumps_hint: "배스천보다 먼저 거치는 호스트를 순서대로 적습니다. rudbman이 각 호스트에 차례로 로그인하고, 마지막 호스트가 배스천으로의 연결을 엽니다. 비워 두면 배스천에 바로 연결합니다."
+  jump_host: "경유 호스트 %{number}"
+  jump_password: "비밀번호"
+  jump_remove: "제거"
+  jump_add: "경유 호스트 추가"
 
   hide_hint: "탐색기 트리에서 뺄 이름입니다. 한 줄에 정규식 하나를 쓰며, 이름 전체와 비교하고 대소문자는 무시합니다. 숨긴 뒤 하나만 남은 카탈로그·스키마 단계는 건너뜁니다."
   hide_catalogs: "카탈로그"
@@ -355,6 +361,36 @@ driver:
   url_template: URL 서식
   default_port: 기본 포트
   dialect: 방언
+  dialect_generic: "일반 SQL"
+  dialect_profile: "%{name} — 프로필 %{file}"
+  dialect_profile_failed: "%{file} — 불러오지 못한 프로필"
+  dialect_unknown: "%{name} — 알 수 없음"
+  dialect_profile_hint: "%{base} 기반 프로필이며, %{path}에서 읽었습니다."
+  dialect_profile_failed_hint: "%{path}을(를) 불러오지 못해 이 드라이버는 일반 SQL을 사용합니다: %{error}"
+  dialect_profile_pending: "rudbman과 함께 배포된 이 프로필의 새 버전이 %{files}(으)로 옆에 있습니다. 필요한 내용을 프로필에 옮긴 뒤 삭제하세요."
+  dialect_unknown_hint: "“%{name}”(이)라는 방언이나 프로필이 없어 이 드라이버는 일반 SQL을 사용합니다."
+  dialect_profiles_problem: "방언 프로필을 모두 읽지 못했습니다: %{error}"
+  icon_unreadable: "아이콘 %{path}을(를) 이미지로 읽지 못해 다른 마크를 대신 표시합니다."
+  dialect_export: "내보내기…"
+  dialect_folder: "폴더 열기"
+  dialect_exported: "방언을 %{path}에 저장했습니다."
+  dialect_export_failed: "방언을 내보내지 못했습니다: %{error}"
+  dialect_folder_failed: "프로필 폴더를 열지 못했습니다: %{error}"
+  dialect_failed_row: "프로필을 불러오지 못함"
+  dialect_script_on: "스크립트 %{file}이(가) 허용되어 이 드라이버의 세션에서 실행됩니다."
+  dialect_script_off: "스크립트 %{file}이(가) 꺼져 있습니다. 새 파일이거나 허용한 뒤 바뀌었습니다. 세션은 스크립트 없이 프로필의 나머지만 사용합니다."
+  dialect_script_allow: "스크립트 허용…"
+  dialect_script_disallow: "끄기"
+  dialect_script_trust_title: "%{name}의 스크립트를 허용할까요?"
+  dialect_script_trust_file: "스크립트: %{file}"
+  dialect_script_trust_path: "경로: %{path}"
+  dialect_script_trust_warning: "스크립트는 rudbman의 권한으로 실행됩니다. 파일을 읽고 바꾸며, 네트워크에 접속하고, 열려 있는 모든 연결과 그 비밀번호를 볼 수 있습니다. 출처를 믿을 수 있을 때만 허용하세요."
+  dialect_script_trust_version: "허용되는 것은 이 버전의 파일입니다. 파일이 바뀌면 rudbman이 다시 묻습니다."
+  dialect_script_trust_refuse: "끈 채로 두기"
+  dialect_script_trust_confirm: "허용하고 실행"
+  dialect_script_allowed: "스크립트 %{file}을(를) 허용했습니다. 이제부터 여는 세션에서 실행됩니다."
+  dialect_script_turned_off: "스크립트 %{file}을(를) 껐습니다. 이제부터 여는 세션은 스크립트 없이 동작합니다."
+  dialect_script_failed: "허용한 스크립트 목록을 저장하지 못했습니다: %{error}"
   maven: 메이븐 좌표
   jars: JAR 파일
   add_jar: JAR 추가…
@@ -623,15 +659,31 @@ struct:
   no_selection: 위에서 열을 고르면 편집할 수 있습니다.
   name: 이름
   has_default: 기본값 있음
+  move_up: "위로"
+  move_down: "아래로"
+  no_column_move: "%{dialect}에는 열을 옮기는 ALTER TABLE이 없습니다."
+  no_column_definition: "서버에서 이 테이블의 정의를 읽지 못해, 이 창에 보이지 않는 속성을 잃지 않고는 열을 옮길 수 없습니다."
   constraints: 제약 조건
   kind: 종류
   empty: 없음
   no_constraint_drop: "%{dialect}에는 제약 조건을 삭제하는 ALTER TABLE이 없습니다."
-  new_constraint: 새 제약 조건
+  no_constraint_add: "%{dialect}에는 제약 조건을 추가하는 ALTER TABLE이 없습니다."
+  add_key: "추가…"
+  edit_key: "수정…"
+  add_constraint_title: "제약 조건 추가"
+  edit_constraint_title: "제약 조건 수정"
+  add_index_title: "인덱스 추가"
+  edit_index_title: "인덱스 수정"
+  key_ok: "확인"
+  key_columns: "키 열"
+  no_key_columns: "아직 열이 없습니다. 키 순서대로 추가하세요."
+  add_key_column: "열 추가…"
+  action_default: "기본값"
+  no_action_clause: "%{dialect}에는 이 절이 없습니다."
   constraint_name: 이름(선택)
   references: 참조할 테이블
   referenced_columns: 참조할 열(선택)
-  add_constraint: 제약 조건 추가
+  indexes: 인덱스
   rename_table: 테이블 이름 변경
   new_name: 새 이름
   new_table: 새 테이블

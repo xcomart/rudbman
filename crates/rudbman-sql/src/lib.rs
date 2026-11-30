@@ -76,9 +76,9 @@
 //!
 //! [`mod@ddl`] is the same idea one level up, for the structure pane: hand
 //! [`plan_alter`] one table's staged structure edits — a column added, another
-//! retyped, a constraint dropped, the table renamed — and it answers with the
-//! `ALTER TABLE` statements that apply them, in an order the catalog can
-//! survive. Nothing is bound there and nothing can be: no server takes a `?` in
+//! retyped, a constraint dropped, an index made, the table renamed — and it
+//! answers with the `ALTER TABLE`, `CREATE INDEX` and `DROP INDEX` statements
+//! that apply them, in an order the catalog can survive. Nothing is bound there and nothing can be: no server takes a `?` in
 //! DDL, so a statement is a `String`, and a column's type and default are the
 //! user's own SQL passed through unread. Where the products disagree they
 //! disagree completely — `ADD COLUMN` is a syntax error on two of them — and a
@@ -89,9 +89,10 @@
 //! [`plan_create`] takes a [`TableCreate`] — a name, its columns and the
 //! [`TableConstraint`]s it is born with — and answers with the one
 //! `CREATE TABLE` that creates it, across several lines because that statement
-//! is read before it is run. It is where a primary key, a unique constraint or
-//! a foreign key can be written at all: [`plan_alter`] drops constraints and
-//! never adds one.
+//! is read before it is run, followed by a `CREATE INDEX` for each
+//! [`TableIndex`] it is given. The constraint clauses it writes are the ones
+//! [`plan_alter`] writes after `ALTER TABLE t ADD` for a table that exists,
+//! and the index statements are the ones it writes too.
 //!
 //! # Known limitations
 //!
@@ -129,8 +130,8 @@
 //! * [`mod@ddl`] — [`plan_alter`], [`TableAlter`], [`ColumnDef`],
 //!   [`ColumnChange`]: one table's staged structure edits turned into
 //!   `ALTER TABLE` statements; and [`plan_create`], [`TableCreate`],
-//!   [`TableConstraint`]: a new table turned into the `CREATE TABLE` that
-//!   makes it.
+//!   [`TableConstraint`], [`TableIndex`]: a new table turned into the
+//!   `CREATE TABLE` that makes it, and the indexes made on either.
 //! * [`mod@dml`] — [`plan_edits`], [`TableEdits`], [`DmlStatement`],
 //!   [`DmlValue`]: the grid's staged edits turned into parameterized SQL.
 //! * [`mod@explain`] — [`explain`], [`Explain`]: the statements that ask a
@@ -164,6 +165,7 @@ pub mod explain;
 pub mod format;
 pub mod ident;
 pub mod lexer;
+pub mod removal;
 pub mod scope;
 pub mod script;
 pub mod state;
@@ -173,8 +175,10 @@ mod keywords;
 
 pub use access::{StatementAccess, ends_transaction, statement_access};
 pub use ddl::{
-    ColumnChange, ColumnDef, ConstraintDrop, ConstraintKind, DdlError, TableAlter, TableConstraint,
-    TableCreate, Unsupported, plan_alter, plan_create,
+    ActionsTaken, ColumnChange, ColumnClause, ColumnDef, ColumnOrder, ConstraintDrop,
+    ConstraintKind, DdlError, MovedColumn, ReferentialAction, TableAlter, TableConstraint,
+    TableCreate, TableIndex, Unsupported, column_clause, column_definitions, plan_alter,
+    plan_create, referential_actions, restates_column,
 };
 pub use dialect::{Dialect, DialectId, Syntax};
 pub use dml::{
@@ -183,6 +187,7 @@ pub use dml::{
 pub use explain::{Explain, explain};
 pub use format::{format_ddl, format_sql};
 pub use lexer::{Lexer, LineState, Token, TokenKind, lex, lex_line};
+pub use removal::{DropSpelling, RoutineDrop, SchemaDrop, TableTruncate, TriggerDrop};
 pub use scope::{ScopeMove, ScopeName, creates_scope, move_scope, same_name, statement_scope};
 pub use script::{
     ScriptError, ScriptErrorKind, ScriptSplitter, ScriptStatement, ScriptUnit,

@@ -284,6 +284,12 @@ connect:
   tunnel_passphrase: Парольная фраза ключа
   tunnel_remote: База данных
   tunnel_hint: База данных указывается так, как её видит бастион. rudbman занимает свободный локальный порт и подключает драйвер к нему.
+  jumps: "Промежуточные хосты"
+  jumps_hint: "Хосты, через которые по порядку идёт подключение до бастиона. rudbman по очереди входит на каждый, и последний открывает подключение к бастиону. Оставьте пустым, чтобы подключаться к бастиону напрямую."
+  jump_host: "Промежуточный хост %{number}"
+  jump_password: "Пароль"
+  jump_remove: "Убрать"
+  jump_add: "Добавить промежуточный хост"
 
   hide_hint: "Имена, которые дерево обозревателя пропускает. Одно регулярное выражение на строку, сравнивается со всем именем, без учёта регистра. Уровень каталога или схемы, где остался один элемент, пропускается."
   hide_catalogs: "Каталоги"
@@ -355,6 +361,36 @@ driver:
   url_template: Шаблон URL
   default_port: Порт по умолчанию
   dialect: Диалект
+  dialect_generic: "Обычный SQL"
+  dialect_profile: "%{name} — профиль %{file}"
+  dialect_profile_failed: "%{file} — профиль не загружен"
+  dialect_unknown: "%{name} — неизвестен"
+  dialect_profile_hint: "Профиль на основе %{base}, прочитан из %{path}."
+  dialect_profile_failed_hint: "Не удалось загрузить %{path}, поэтому этот драйвер использует обычный SQL: %{error}"
+  dialect_profile_pending: "Более новая версия этого профиля пришла вместе с rudbman и лежит рядом как %{files}. Перенесите в профиль то, что нужно, и удалите её."
+  dialect_unknown_hint: "Нет диалекта или профиля с именем «%{name}», поэтому этот драйвер использует обычный SQL."
+  dialect_profiles_problem: "Не удалось прочитать все профили диалектов: %{error}"
+  icon_unreadable: "Не удалось прочитать значок %{path} как изображение; вместо него показан другой."
+  dialect_export: "Экспорт…"
+  dialect_folder: "Открыть папку"
+  dialect_exported: "Диалект записан в %{path}."
+  dialect_export_failed: "Не удалось экспортировать диалект: %{error}"
+  dialect_folder_failed: "Не удалось открыть папку профилей: %{error}"
+  dialect_failed_row: "профиль не загружен"
+  dialect_script_on: "Его скрипт %{file} разрешён и выполняется в сеансах этого драйвера."
+  dialect_script_off: "Его скрипт %{file} выключен: он новый или изменился с тех пор, как его разрешили. Сеансы используют остальную часть профиля без него."
+  dialect_script_allow: "Разрешить скрипт…"
+  dialect_script_disallow: "Выключить"
+  dialect_script_trust_title: "Разрешить скрипт профиля %{name}?"
+  dialect_script_trust_file: "Скрипт: %{file}"
+  dialect_script_trust_path: "Путь: %{path}"
+  dialect_script_trust_warning: "Скрипт выполняется с правами rudbman: он может читать и изменять ваши файлы, обращаться к сети и видеть каждое открытое подключение и его пароль. Разрешайте его, только если доверяете источнику."
+  dialect_script_trust_version: "Разрешается именно эта версия файла; если он изменится, rudbman спросит снова."
+  dialect_script_trust_refuse: "Оставить выключенным"
+  dialect_script_trust_confirm: "Разрешить и выполнять"
+  dialect_script_allowed: "Скрипт %{file} разрешён; сеансы, открытые с этого момента, выполняют его."
+  dialect_script_turned_off: "Скрипт %{file} выключен; сеансы, открытые с этого момента, работают без него."
+  dialect_script_failed: "Не удалось сохранить список разрешённых скриптов: %{error}"
   maven: Координата Maven
   jars: Файлы JAR
   add_jar: Добавить JAR…
@@ -623,15 +659,31 @@ struct:
   no_selection: Выберите столбец выше, чтобы изменить его.
   name: Имя
   has_default: Есть значение по умолчанию
+  move_up: "Вверх"
+  move_down: "Вниз"
+  no_column_move: "В %{dialect} нет ALTER TABLE, перемещающего столбец."
+  no_column_definition: "Не удалось прочитать определение таблицы с сервера, поэтому её столбцы нельзя переместить, не потеряв то, чего эта панель не показывает."
   constraints: Ограничения
   kind: Вид
   empty: ничего нет
   no_constraint_drop: "В %{dialect} нет ALTER TABLE, удаляющего ограничение."
-  new_constraint: Новое ограничение
+  no_constraint_add: "В %{dialect} нет ALTER TABLE, добавляющего ограничение."
+  add_key: "Добавить…"
+  edit_key: "Изменить…"
+  add_constraint_title: "Добавить ограничение"
+  edit_constraint_title: "Изменить ограничение"
+  add_index_title: "Добавить индекс"
+  edit_index_title: "Изменить индекс"
+  key_ok: "ОК"
+  key_columns: "Столбцы ключа"
+  no_key_columns: "Столбцов пока нет — добавьте их в порядке ключа."
+  add_key_column: "Добавить столбец…"
+  action_default: "По умолчанию"
+  no_action_clause: "В %{dialect} нет такого предложения."
   constraint_name: Имя (необязательно)
   references: Целевая таблица
   referenced_columns: Целевые столбцы (необязательно)
-  add_constraint: Добавить ограничение
+  indexes: Индексы
   rename_table: Переименовать таблицу
   new_name: Новое имя
   new_table: Новая таблица

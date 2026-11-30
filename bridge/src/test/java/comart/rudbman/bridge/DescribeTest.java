@@ -10,10 +10,13 @@ import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -328,6 +331,60 @@ class DescribeTest {
         JsonArray uniqueOnly = H2.call(Ops.DESCRIBE, session, 0, req).json()
                 .get("items").getAsJsonArray();
         assertFalse(pluck(uniqueOnly, "name").contains("IDX_CHILD_NOTE"));
+    }
+
+    /**
+     * H2 names a constraint's index after the constraint with a suffix, so
+     * each index says which constraint it enforces: a unique constraint's its
+     * own name, the primary key's the key's, and a unique index made by
+     * {@code CREATE UNIQUE INDEX} none at all.
+     */
+    @Test
+    void indexesSayWhichConstraintTheyEnforce() {
+        H2.exec(session, "alter table app.parent add column tag varchar(10)");
+        H2.exec(session, "alter table app.parent add constraint uq_parent_tag unique (tag)");
+        JsonArray items = describe("indexes", "schema", "APP", "table", "PARENT");
+        Map<String, JsonElement> byIndex = new HashMap<>();
+        for (JsonElement e : items) {
+            JsonObject o = e.getAsJsonObject();
+            byIndex.put(o.get("name").getAsString(), o.get("constraint"));
+        }
+        assertTrue(byIndex.get("UQ_PARENT_CODE").isJsonNull(), byIndex.toString());
+        boolean sawTag = false;
+        boolean sawKey = false;
+        for (Map.Entry<String, JsonElement> entry : byIndex.entrySet()) {
+            String constraint = entry.getValue().isJsonNull()
+                    ? null : entry.getValue().getAsString();
+            if ("UQ_PARENT_TAG".equals(constraint)) {
+                assertNotEquals("UQ_PARENT_TAG", entry.getKey(),
+                        "H2 gives the index a name of its own");
+                sawTag = true;
+            }
+            if ("PK_PARENT".equals(constraint)) {
+                sawKey = true;
+            }
+        }
+        assertTrue(sawTag, byIndex.toString());
+        assertTrue(sawKey, byIndex.toString());
+    }
+
+    /**
+     * H2 makes an index for every foreign key, and that index says it is the
+     * key's - so the pane does not offer a {@code DROP INDEX} H2 would refuse
+     * - while one the user made says it is nobody's.
+     */
+    @Test
+    void aForeignKeysIndexSaysItIsTheKeys() {
+        JsonArray items = describe("indexes", "schema", "APP", "table", "CHILD");
+        Map<String, JsonElement> byIndex = new HashMap<>();
+        for (JsonElement e : items) {
+            JsonObject o = e.getAsJsonObject();
+            byIndex.put(o.get("name").getAsString(), o.get("constraint"));
+        }
+        assertTrue(byIndex.get("IDX_CHILD_NOTE").isJsonNull(), byIndex.toString());
+        assertTrue(byIndex.values().stream().anyMatch(
+                c -> !c.isJsonNull() && "FK_CHILD_PARENT".equals(c.getAsString())),
+                byIndex.toString());
     }
 
     @Test

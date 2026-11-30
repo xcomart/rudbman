@@ -284,6 +284,12 @@ connect:
   tunnel_passphrase: Phrase secrète de la clé
   tunnel_remote: Base de données
   tunnel_hint: La base de données est nommée telle que l’hôte de rebond la voit. rudbman ouvre un port local libre et y branche le pilote.
+  jumps: "Hôtes intermédiaires"
+  jumps_hint: "Hôtes traversés dans l’ordre avant l’hôte de rebond. rudbman se connecte à chacun tour à tour, et le dernier ouvre la connexion vers l’hôte de rebond. Laissez vide pour joindre l’hôte de rebond directement."
+  jump_host: "Hôte intermédiaire %{number}"
+  jump_password: "Mot de passe"
+  jump_remove: "Retirer"
+  jump_add: "Ajouter un hôte intermédiaire"
 
   hide_hint: "Noms que l’arborescence de l’explorateur laisse de côté. Une expression régulière par ligne, comparée au nom entier, sans tenir compte de la casse. Un niveau de catalogue ou de schéma qui ne garde qu’un élément est sauté."
   hide_catalogs: "Catalogues"
@@ -355,6 +361,36 @@ driver:
   url_template: Modèle d’URL
   default_port: Port par défaut
   dialect: Dialecte
+  dialect_generic: "SQL générique"
+  dialect_profile: "%{name} — profil %{file}"
+  dialect_profile_failed: "%{file} — profil qui n’a pas pu être chargé"
+  dialect_unknown: "%{name} — inconnu"
+  dialect_profile_hint: "Un profil fondé sur %{base}, lu depuis %{path}."
+  dialect_profile_failed_hint: "%{path} n’a pas pu être chargé : ce pilote utilise donc le SQL générique. %{error}"
+  dialect_profile_pending: "Une version plus récente de ce profil est arrivée avec rudbman et attend à côté sous le nom %{files}. Reportez-en ce qui vous intéresse dans le profil, puis supprimez-la."
+  dialect_unknown_hint: "Aucun dialecte ni profil ne s’appelle « %{name} » : ce pilote utilise donc le SQL générique."
+  dialect_profiles_problem: "Les profils de dialecte n’ont pas tous pu être lus : %{error}"
+  icon_unreadable: "L’icône %{path} n’a pas pu être lue comme image ; une autre est affichée à sa place."
+  dialect_export: "Exporter…"
+  dialect_folder: "Ouvrir le dossier"
+  dialect_exported: "Le dialecte a été écrit dans %{path}."
+  dialect_export_failed: "Le dialecte n’a pas pu être exporté : %{error}"
+  dialect_folder_failed: "Le dossier des profils n’a pas pu être ouvert : %{error}"
+  dialect_failed_row: "profil non chargé"
+  dialect_script_on: "Son script %{file} est autorisé et s’exécute dans les sessions de ce pilote."
+  dialect_script_off: "Son script %{file} est désactivé : il est nouveau, ou a changé depuis qu’il a été autorisé. Les sessions utilisent le reste du profil sans lui."
+  dialect_script_allow: "Autoriser le script…"
+  dialect_script_disallow: "Désactiver"
+  dialect_script_trust_title: "Autoriser le script de %{name} ?"
+  dialect_script_trust_file: "Script : %{file}"
+  dialect_script_trust_path: "Chemin : %{path}"
+  dialect_script_trust_warning: "Un script s’exécute avec les droits de rudbman : il peut lire et modifier vos fichiers, accéder au réseau et voir chaque connexion ouverte et son mot de passe. Ne l’autorisez que si vous faites confiance à sa provenance."
+  dialect_script_trust_version: "C’est cette version du fichier qui est autorisée ; si elle change, rudbman redemande."
+  dialect_script_trust_refuse: "Le laisser désactivé"
+  dialect_script_trust_confirm: "Autoriser et exécuter"
+  dialect_script_allowed: "Le script %{file} est autorisé ; les sessions ouvertes désormais l’exécutent."
+  dialect_script_turned_off: "Le script %{file} est désactivé ; les sessions ouvertes désormais s’en passent."
+  dialect_script_failed: "La liste des scripts autorisés n’a pas pu être enregistrée : %{error}"
   maven: Coordonnée Maven
   jars: Fichiers JAR
   add_jar: Ajouter un JAR…
@@ -623,15 +659,31 @@ struct:
   no_selection: Choisissez une colonne ci-dessus pour la modifier.
   name: Nom
   has_default: A une valeur par défaut
+  move_up: "Monter"
+  move_down: "Descendre"
+  no_column_move: "%{dialect} n’a pas d’ALTER TABLE qui déplace une colonne."
+  no_column_definition: "La définition de cette table n’a pas pu être lue sur le serveur ; ses colonnes ne peuvent donc pas être déplacées sans perdre ce que ce volet n’affiche pas."
   constraints: Contraintes
   kind: Nature
   empty: rien ici
   no_constraint_drop: "%{dialect} ne possède aucun ALTER TABLE qui supprime une contrainte."
-  new_constraint: Nouvelle contrainte
+  no_constraint_add: "%{dialect} ne possède aucun ALTER TABLE qui ajoute une contrainte."
+  add_key: "Ajouter…"
+  edit_key: "Modifier…"
+  add_constraint_title: "Ajouter une contrainte"
+  edit_constraint_title: "Modifier la contrainte"
+  add_index_title: "Ajouter un index"
+  edit_index_title: "Modifier l’index"
+  key_ok: "OK"
+  key_columns: "Colonnes de la clé"
+  no_key_columns: "Aucune colonne pour l’instant : ajoutez-les dans l’ordre de la clé."
+  add_key_column: "Ajouter une colonne…"
+  action_default: "Par défaut"
+  no_action_clause: "%{dialect} n’a pas cette clause."
   constraint_name: Nom (facultatif)
   references: Table référencée
   referenced_columns: Colonnes référencées (facultatif)
-  add_constraint: Ajouter la contrainte
+  indexes: Index
   rename_table: Renommer la table
   new_name: Nouveau nom
   new_table: Nouvelle table

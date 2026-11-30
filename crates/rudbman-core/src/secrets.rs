@@ -5,10 +5,11 @@
 //! `rudbman` service namespace, so neither `connections.json` nor a profile
 //! struct ever contains a password.
 //!
-//! A profile has two secrets to keep apart — the database password and the SSH
-//! tunnel's password or key passphrase — so the account name carries a
-//! [`SecretSlot`]: the plain profile id for the connection, `<id>:tunnel` for
-//! the tunnel. See the architecture document, §8 and §9.2.
+//! A profile has several secrets to keep apart — the database password, the SSH
+//! bastion's password or key passphrase, and one for each jump host before the
+//! bastion — so the account name carries a [`SecretSlot`]: the plain profile id
+//! for the connection, `<id>:tunnel` for the bastion, `<id>:jump:<hop-id>` for
+//! a jump host. See the architecture document, §8 and §9.2.
 //!
 //! The backing store is the platform default provided by `keyring` 4.x: the
 //! Windows Credential Manager, the macOS Keychain, or the freedesktop Secret
@@ -35,6 +36,9 @@ const SERVICE: &str = "rudbman";
 /// Suffix appended to the profile id for the tunnel's secret.
 const TUNNEL_SUFFIX: &str = ":tunnel";
 
+/// Infix between the profile id and a jump host's id for that hop's secret.
+const JUMP_INFIX: &str = ":jump:";
+
 /// Account name used by [`init`] to force the credential store to load.
 ///
 /// Building an entry never creates a credential, so this leaves no trace in the
@@ -57,6 +61,11 @@ pub enum SecretSlot {
     /// The SSH tunnel's password or key passphrase, stored under
     /// `<profile-id>:tunnel`.
     Tunnel,
+    /// The password or key passphrase of the tunnel's jump host with this
+    /// [`id`](rudbkit_core::JumpHost::id), stored under
+    /// `<profile-id>:jump:<hop-id>`. Keyed by the hop's id rather than its
+    /// place, so that removing one hop leaves every other hop's secret its own.
+    Jump(Uuid),
 }
 
 impl SecretSlot {
@@ -65,6 +74,7 @@ impl SecretSlot {
         match self {
             Self::Connection => id.to_string(),
             Self::Tunnel => format!("{id}{TUNNEL_SUFFIX}"),
+            Self::Jump(hop) => format!("{id}{JUMP_INFIX}{hop}"),
         }
     }
 }
@@ -75,6 +85,7 @@ impl fmt::Display for SecretSlot {
         match self {
             Self::Connection => f.write_str("connection"),
             Self::Tunnel => f.write_str("tunnel"),
+            Self::Jump(_) => f.write_str("jump host"),
         }
     }
 }
@@ -189,7 +200,8 @@ impl SecretStore {
         }
     }
 
-    /// Delete every secret belonging to the profile `id`.
+    /// Delete every secret belonging to the profile `id`, the slots of the
+    /// jump hosts `jumps` included.
     ///
     /// Called when a profile is removed: leaving a password behind for an id
     /// nothing references any more is a leak the user cannot see, let alone
@@ -198,9 +210,13 @@ impl SecretStore {
     /// # Errors
     ///
     /// Fails when a working keychain refuses one of the deletions.
-    pub fn delete_all(id: Uuid) -> Result<()> {
+    pub fn delete_all(id: Uuid, jumps: impl IntoIterator<Item = Uuid>) -> Result<()> {
         Self::delete(id, SecretSlot::Connection)?;
-        Self::delete(id, SecretSlot::Tunnel)
+        Self::delete(id, SecretSlot::Tunnel)?;
+        for hop in jumps {
+            Self::delete(id, SecretSlot::Jump(hop))?;
+        }
+        Ok(())
     }
 }
 
@@ -316,6 +332,18 @@ mod tests {
     }
 
     #[test]
+    fn each_jump_host_gets_an_account_of_its_own() {
+        let id = Uuid::new_v4();
+        let (first, second) = (Uuid::new_v4(), Uuid::new_v4());
+        let account = SecretSlot::Jump(first).account(id);
+        assert_eq!(account, format!("{id}:jump:{first}"));
+        assert_ne!(account, SecretSlot::Jump(second).account(id));
+        assert_ne!(account, SecretSlot::Tunnel.account(id));
+        // Another profile with the same hop — a duplicate — keeps its own.
+        assert_ne!(account, SecretSlot::Jump(first).account(Uuid::new_v4()));
+    }
+
+    #[test]
     fn accounts_of_different_profiles_never_collide() {
         let a = Uuid::new_v4();
         let b = Uuid::new_v4();
@@ -333,6 +361,7 @@ mod tests {
     fn slots_name_themselves_for_error_messages() {
         assert_eq!(SecretSlot::Connection.to_string(), "connection");
         assert_eq!(SecretSlot::Tunnel.to_string(), "tunnel");
+        assert_eq!(SecretSlot::Jump(Uuid::nil()).to_string(), "jump host");
     }
 
     #[test]
@@ -369,6 +398,8 @@ mod tests {
 
         SecretStore::set(id, SecretSlot::Connection, "hunter2").expect("set");
         SecretStore::set(id, SecretSlot::Tunnel, "passphrase").expect("set tunnel");
+        let hop = Uuid::new_v4();
+        SecretStore::set(id, SecretSlot::Jump(hop), "jump").expect("set jump");
 
         assert_eq!(
             SecretStore::get(id, SecretSlot::Connection).expect("get"),
@@ -386,7 +417,11 @@ mod tests {
             Some("hunter3".into())
         );
 
-        SecretStore::delete_all(id).expect("delete all");
+        SecretStore::delete_all(id, [hop]).expect("delete all");
+        assert_eq!(
+            SecretStore::get(id, SecretSlot::Jump(hop)).expect("get deleted"),
+            None
+        );
         assert_eq!(
             SecretStore::get(id, SecretSlot::Connection).expect("get deleted"),
             None
@@ -401,6 +436,7 @@ mod tests {
     #[ignore = "touches the real OS keychain"]
     fn delete_missing_entry_is_ok() {
         init().expect("credential store");
-        SecretStore::delete_all(Uuid::new_v4()).expect("delete of missing entries must succeed");
+        SecretStore::delete_all(Uuid::new_v4(), [Uuid::new_v4()])
+            .expect("delete of missing entries must succeed");
     }
 }

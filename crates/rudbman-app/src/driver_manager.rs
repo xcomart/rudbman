@@ -40,24 +40,28 @@
 
 use rugpui::SmoothScrollExt;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{
     App, Context, DragMoveEvent, Entity, EventEmitter, FocusHandle, Focusable, IntoElement,
     MouseButton, MouseUpEvent, PathPromptOptions, Render, ScrollHandle, SharedString, Task, Window,
-    div, prelude::*, px,
+    div, img, prelude::*, px,
 };
-use rudbman_core::{DriverDef, DriverStore, drivers_dir};
+use rudbman_core::dialects::{self, Report};
+use rudbman_core::{DriverDef, DriverStore, dialects_dir, drivers_dir};
 use rudbman_jdbc::{BridgeErrorKind, DriverProbe, Error as JdbcError};
+use rudbman_sql::Dialect;
 use rugpui::{
     Button, ButtonVariant, Checkbox, DraggedThumb, Scrollbar, ScrollbarAxis, ScrollbarState,
-    TextInput, Theme, form_row, hide_later, hide_now, scroll_to, scrolled, theme,
+    Select, TextInput, Theme, form_row, hide_later, hide_now, scroll_to, scrolled, theme,
 };
 
 use crate::app_settings;
 use crate::connection::{self, ConnectError};
 use crate::i18n::ts;
+use crate::icons;
 use crate::maven::{self, Cancel, Coordinate, DownloadError, Progress};
 
 /// Element id of the driver list's overlay scroll indicator.
@@ -68,6 +72,10 @@ const BODY_SCROLLBAR: &str = "driver-body-scrollbar";
 
 /// Width of the driver list column.
 const LIST_WIDTH: f32 = 200.;
+
+/// Edge length of the product logo beside each driver of the list: as tall as
+/// the row's two lines of text are, so it stands beside both.
+const DRIVER_MARK_SIZE: f32 = 20.;
 
 /// Height at which the two columns start scrolling.
 const BODY_MAX_HEIGHT: f32 = 460.;
@@ -96,6 +104,16 @@ mod tab {
     pub const PORT: isize = 430;
     /// SQL dialect id.
     pub const DIALECT: isize = 440;
+    /// "Export…", beside the dialect.
+    pub const EXPORT_DIALECT: isize = 441;
+    /// "Open folder", beside it.
+    pub const DIALECT_FOLDER: isize = 442;
+    /// "Allow script…" or "Turn off", under the dialect.
+    pub const SCRIPT: isize = 443;
+    /// "Keep it off", in the question before a script is allowed.
+    pub const TRUST_REFUSE: isize = 444;
+    /// "Allow and run it", beside it.
+    pub const TRUST_ALLOW: isize = 445;
     /// Maven coordinate.
     pub const MAVEN: isize = 450;
     /// The download button beside the coordinate.
@@ -231,6 +249,27 @@ pub(crate) fn download_failure(error: DownloadError) -> SharedString {
     }
 }
 
+/// What the `dialect` a definition names is to the picker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Choice {
+    /// A dialect built into the SQL layer.
+    Builtin(Dialect),
+    /// The profile at this place among the report's entries, loaded or not.
+    Profile(usize),
+    /// Neither: generic SQL, until a profile of that name appears.
+    Unknown,
+}
+
+/// A profile's script waiting on the user's answer before it is allowed
+/// (`docs/dialect-profiles.md`, §6).
+struct Trust {
+    /// The profile's name, as the question names it.
+    profile: String,
+    /// The script, as it was read when the question was asked: what is
+    /// allowed is that version of the file.
+    script: dialects::Script,
+}
+
 /// A download in flight.
 struct Download {
     /// What is being fetched, for the message.
@@ -257,6 +296,8 @@ pub struct DriverManager {
     status_is_error: bool,
     /// Whether the delete confirmation is showing.
     confirming: bool,
+    /// The script whose question is showing, before it is allowed.
+    trusting: Option<Trust>,
     /// Focus of the manager's root.
     focus_handle: FocusHandle,
     /// Scroll of the driver list.
@@ -275,8 +316,17 @@ pub struct DriverManager {
     url_template_input: Entity<TextInput>,
     /// Port the connection editor pre-fills; blank for a file-backed database.
     port_input: Entity<TextInput>,
-    /// SQL dialect id.
-    dialect_input: Entity<TextInput>,
+    /// The selected driver's SQL dialect, as `drivers.json` spells it: a
+    /// built-in's name, a profile's id, or whatever the file says.
+    dialect: String,
+    /// Whether the dialect list is open.
+    dialect_open: bool,
+    /// What loading the dialect profiles came to, read again each time the
+    /// manager or the dialect list opens.
+    profiles: Arc<Report>,
+    /// The directory the profiles are read from in place of the
+    /// application's own, for a test; `None` is the application's.
+    profiles_dir: Option<PathBuf>,
     /// Maven coordinate, `group:artifact:version`.
     maven_input: Entity<TextInput>,
     /// Query answering table comments the driver leaves blank.
@@ -322,6 +372,7 @@ impl DriverManager {
             status_is_error: status.is_some(),
             status,
             confirming: false,
+            trusting: None,
             focus_handle: cx.focus_handle(),
             label_width: px(rugpui::modal::FORM_LABEL_WIDTH),
             list_scroll: ScrollHandle::new(),
@@ -336,8 +387,13 @@ impl DriverManager {
                 tab::URL_TEMPLATE,
             ),
             port_input: field(cx, "5432".into(), tab::PORT),
-            dialect_input: field(cx, "postgres".into(), tab::DIALECT),
-            maven_input: field(cx, "org.postgresql:postgresql:42.7.4".into(), tab::MAVEN),
+            dialect: String::new(),
+            dialect_open: false,
+            // Read again here rather than taken from start-up, so that a
+            // profile edited since needs no restart (§7 of the design).
+            profiles: profiles_now(),
+            profiles_dir: None,
+            maven_input: field(cx, "org.postgresql:postgresql:42.7.15".into(), tab::MAVEN),
             table_comments_input: field(
                 cx,
                 "SELECT table_name, comments FROM all_tab_comments WHERE owner = '${schema}'"
@@ -375,7 +431,8 @@ impl DriverManager {
                 .unwrap_or_default(),
             cx,
         );
-        set_text(&self.dialect_input, driver.dialect, cx);
+        self.dialect = driver.dialect;
+        self.dialect_open = false;
         set_text(&self.maven_input, driver.maven.unwrap_or_default(), cx);
         set_text(&self.table_comments_input, driver.table_comments_sql, cx);
         set_text(&self.column_comments_input, driver.column_comments_sql, cx);
@@ -402,13 +459,9 @@ impl DriverManager {
             // A blank port is a database with no port, which is what SQLite and
             // an embedded H2 are; it is not zero.
             default_port: port.parse::<u16>().ok().filter(|port| *port > 0),
-            dialect: {
-                let dialect = text(&self.dialect_input, cx);
-                if dialect.is_empty() {
-                    "generic".to_string()
-                } else {
-                    dialect
-                }
+            dialect: match self.dialect.trim() {
+                "" => Dialect::GENERIC.name().to_string(),
+                dialect => dialect.to_string(),
             },
             maven: Some(text(&self.maven_input, cx)).filter(|text| !text.is_empty()),
             // The statements are kept whatever their flags say: a user who
@@ -456,6 +509,7 @@ impl DriverManager {
     fn select(&mut self, id: String, cx: &mut Context<Self>) {
         self.collect(cx);
         self.confirming = false;
+        self.trusting = None;
         self.status = None;
         // A chooser listing another driver's classes would be answered into
         // this one's class field.
@@ -708,8 +762,18 @@ impl DriverManager {
 
     /// `Escape`, one layer at a time.
     pub fn escape(&mut self, cx: &mut Context<Self>) {
+        if self.dialect_open {
+            self.dialect_open = false;
+            cx.notify();
+            return;
+        }
         if self.confirming {
             self.confirming = false;
+            cx.notify();
+            return;
+        }
+        // Backing out of the script's question keeps the script off.
+        if self.trusting.take().is_some() {
             cx.notify();
             return;
         }
@@ -841,7 +905,12 @@ impl DriverManager {
     }
 
     /// The list of driver definitions.
-    fn render_list(&self, chrome: &Theme, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn render_list(
+        &self,
+        chrome: &Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let this = cx.entity();
         let rows: Vec<_> = self
             .store
@@ -857,18 +926,34 @@ impl DriverManager {
                     SharedString::from(driver.name.clone())
                 };
                 // A driver with no JAR cannot open anything, and that is the one
-                // fact about it worth carrying in a one-line row.
-                let subtitle = if driver.jars.is_empty() {
+                // fact about it worth carrying in a one-line row — with a
+                // dialect profile that did not load, which leaves it on
+                // generic SQL.
+                let jars = if driver.jars.is_empty() {
                     ts!("driver.no_jar")
                 } else {
                     ts!("driver.jar_count", count = driver.jars.len())
                 };
+                let failed = self.profile_failure(driver).is_some();
+                let warning = driver.jars.is_empty() || failed;
+                let subtitle = if failed {
+                    SharedString::from(format!("{jars} · {}", ts!("driver.dialect_failed_row")))
+                } else {
+                    jars
+                };
                 let this = this.clone();
+                // Resampled to the pixels it covers: drawn from its 64 px file by
+                // the GPU, it would come out stepped (see `rugpui::scaled_image`).
+                let mark_size = rugpui::scaled(DRIVER_MARK_SIZE, cx);
+                let mark =
+                    rugpui::scaled_image(&icons::driver_icon(driver, cx), mark_size, window, cx)
+                        .unwrap_or_else(|| SharedString::new_static(icons::GENERIC_DRIVER).into());
                 div()
                     .id(("driver-row", index))
                     .flex()
-                    .flex_col()
-                    .gap(px(1.))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.))
                     .px(px(8.))
                     .py(px(5.))
                     .rounded_md()
@@ -878,23 +963,32 @@ impl DriverManager {
                     .when(!selected, |row| {
                         row.hover(|row| row.bg(chrome.surface_hover))
                     })
+                    .child(img(mark).size(mark_size).flex_none())
                     .child(
                         div()
-                            .text_size(rugpui::TextSize::Sm.size(cx))
-                            .text_color(chrome.text)
-                            .truncate()
-                            .child(name),
-                    )
-                    .child(
-                        div()
-                            .text_size(rugpui::scaled(10., cx))
-                            .text_color(if driver.jars.is_empty() {
-                                chrome.danger
-                            } else {
-                                chrome.text_muted
-                            })
-                            .truncate()
-                            .child(subtitle),
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.))
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_size(rugpui::TextSize::Sm.size(cx))
+                                    .text_color(chrome.text)
+                                    .truncate()
+                                    .child(name),
+                            )
+                            .child(
+                                div()
+                                    .text_size(rugpui::scaled(10., cx))
+                                    .text_color(if warning {
+                                        chrome.danger
+                                    } else {
+                                        chrome.text_muted
+                                    })
+                                    .truncate()
+                                    .child(subtitle),
+                            ),
                     )
                     .on_click(move |_, _window, cx| {
                         this.update(cx, |manager, cx| manager.select(id.clone(), cx));
@@ -1281,6 +1375,555 @@ impl DriverManager {
             .children(progress)
     }
 
+    /// What the dialect a definition names is to the picker.
+    fn choice_of(&self, dialect: &str) -> Choice {
+        if dialect.trim().is_empty() {
+            return Choice::Builtin(Dialect::GENERIC);
+        }
+        // `find` searches the registered profiles too; only a built-in's row is
+        // wanted here, a profile's is the report's.
+        if let Some(found) = Dialect::find(dialect)
+            && Dialect::ALL.contains(&found)
+        {
+            return Choice::Builtin(found);
+        }
+        match self.profiles.find(dialect) {
+            Some(at) => Choice::Profile(at),
+            None => Choice::Unknown,
+        }
+    }
+
+    /// The picker's rows, each with the value picking it stores: the
+    /// built-ins, every profile, and the definition's own value when it is
+    /// neither — so that opening the list never loses it.
+    fn dialect_choices(&self) -> Vec<(Option<String>, SharedString)> {
+        let mut choices: Vec<(Option<String>, SharedString)> = Dialect::ALL
+            .iter()
+            .map(|&dialect| (Some(dialect.name().to_string()), builtin_label(dialect)))
+            .collect();
+        for entry in &self.profiles.entries {
+            let file = format!("{}.yml", entry.id);
+            let label = match entry.failure() {
+                None => ts!(
+                    "driver.dialect_profile",
+                    name = entry.label().to_string(),
+                    file = file
+                ),
+                Some(_) => ts!("driver.dialect_profile_failed", file = file),
+            };
+            choices.push((Some(entry.id.clone()), label));
+        }
+        if self.choice_of(&self.dialect) == Choice::Unknown {
+            choices.push((
+                None,
+                ts!(
+                    "driver.dialect_unknown",
+                    name = self.dialect.trim().to_string()
+                ),
+            ));
+        }
+        choices
+    }
+
+    /// The label of the row the definition's dialect is.
+    fn dialect_label(&self) -> SharedString {
+        match self.choice_of(&self.dialect) {
+            Choice::Builtin(dialect) => builtin_label(dialect),
+            Choice::Profile(at) => {
+                let entry = &self.profiles.entries[at];
+                let file = format!("{}.yml", entry.id);
+                match entry.failure() {
+                    None => ts!(
+                        "driver.dialect_profile",
+                        name = entry.label().to_string(),
+                        file = file
+                    ),
+                    Some(_) => ts!("driver.dialect_profile_failed", file = file),
+                }
+            }
+            Choice::Unknown => {
+                ts!(
+                    "driver.dialect_unknown",
+                    name = self.dialect.trim().to_string()
+                )
+            }
+        }
+    }
+
+    /// The dialect the definition's dialect is, where it is one that loaded.
+    fn chosen_dialect(&self) -> Option<Dialect> {
+        match self.choice_of(&self.dialect) {
+            Choice::Builtin(dialect) => Some(dialect),
+            Choice::Profile(at) => self.profiles.entries[at].dialect(),
+            Choice::Unknown => None,
+        }
+    }
+
+    /// Why the profile `driver`'s dialect names did not load, when it names
+    /// one that did not.
+    fn profile_failure(&self, driver: &DriverDef) -> Option<&str> {
+        match self.choice_of(&driver.dialect) {
+            Choice::Profile(at) => self.profiles.entries[at].failure(),
+            Choice::Builtin(_) | Choice::Unknown => None,
+        }
+    }
+
+    /// Stores the picked row's value; the row of a value that is neither a
+    /// built-in nor a profile keeps it as it was.
+    fn pick_dialect(&mut self, value: Option<String>, cx: &mut Context<Self>) {
+        if let Some(value) = value {
+            self.dialect = value;
+        }
+        self.dialect_open = false;
+        self.trusting = None;
+        self.collect(cx);
+        cx.notify();
+    }
+
+    /// Opens or closes the dialect list; opening reads the profiles again, so
+    /// a file edited with the manager open shows without closing it.
+    fn toggle_dialects(&mut self, open: bool, cx: &mut Context<Self>) {
+        if open {
+            self.reload_profiles();
+        }
+        self.dialect_open = open;
+        cx.notify();
+    }
+
+    /// Writes the chosen dialect out as a profile with every key filled in,
+    /// where the user says — the profiles' folder to begin with — and reads
+    /// the profiles again, so that a copy saved there is in the list at once.
+    fn export_dialect(&mut self, cx: &mut Context<Self>) {
+        let Some(dialect) = self.chosen_dialect() else {
+            return;
+        };
+        let directory = match dialects_dir() {
+            Ok(directory) => directory,
+            Err(error) => {
+                let error = format!("{error:#}");
+                self.report(ts!("driver.dialect_export_failed", error = error), true, cx);
+                return;
+            }
+        };
+        // Where the export is suggested to go; a folder that cannot be made
+        // only means the prompt opens somewhere else.
+        let _ = std::fs::create_dir_all(&directory);
+        let text = dialects::export(dialect);
+        let suggested = format!("{}-copy.yml", dialect.name());
+        let prompt = cx.prompt_for_new_path(&directory, Some(&suggested));
+        cx.spawn(async move |manager, cx| {
+            let path = match prompt.await {
+                Ok(Ok(Some(path))) => path,
+                Ok(Ok(None)) | Err(_) => return,
+                Ok(Err(error)) => {
+                    log::warn!("the save dialog could not be opened: {error:#}");
+                    return;
+                }
+            };
+            let written = rudbman_core::paths::write_atomic(&path, text.as_bytes());
+            manager
+                .update(cx, |manager, cx| match written {
+                    Ok(()) => {
+                        manager.reload_profiles();
+                        let path = path.display().to_string();
+                        manager.report(ts!("driver.dialect_exported", path = path), false, cx);
+                    }
+                    Err(error) => {
+                        let error = format!("{error:#}");
+                        manager.report(
+                            ts!("driver.dialect_export_failed", error = error),
+                            true,
+                            cx,
+                        );
+                    }
+                })
+                .ok();
+        })
+        .detach();
+    }
+
+    /// Reads the profiles again: the application's, registering what loaded
+    /// (`dialects::reload`), or the directory a test put in their place.
+    fn reload_profiles(&mut self) {
+        self.profiles = match &self.profiles_dir {
+            None => profiles_now(),
+            Some(dir) => Arc::new(dialects::load_from(dir)),
+        };
+    }
+
+    /// The directory the allow list is kept in: the profiles'.
+    fn allow_list_dir(&self) -> anyhow::Result<PathBuf> {
+        match &self.profiles_dir {
+            Some(dir) => Ok(dir.clone()),
+            None => dialects_dir(),
+        }
+    }
+
+    /// The profile the definition's dialect is, where it is one that loaded
+    /// with a script.
+    fn chosen_script(&self) -> Option<(&dialects::Entry, &dialects::Script)> {
+        let Choice::Profile(at) = self.choice_of(&self.dialect) else {
+            return None;
+        };
+        let entry = &self.profiles.entries[at];
+        entry.dialect()?;
+        Some((entry, entry.hooks.as_ref()?))
+    }
+
+    /// Asks before the chosen profile's script is allowed: what it is, where
+    /// it is, and that it runs with rudbman's rights (§6).
+    fn ask_trust(&mut self, cx: &mut Context<Self>) {
+        // Read again, so that the question is about the file as it is now.
+        self.reload_profiles();
+        self.trusting = self.chosen_script().map(|(entry, script)| Trust {
+            profile: entry.label().to_string(),
+            script: script.clone(),
+        });
+        cx.notify();
+    }
+
+    /// Allows the script the question was about, in the version it showed.
+    fn allow_script(&mut self, cx: &mut Context<Self>) {
+        let Some(trust) = self.trusting.take() else {
+            return;
+        };
+        let file = trust.script.name.clone();
+        match self
+            .allow_list_dir()
+            .and_then(|dir| dialects::allow_in(&dir, &trust.script))
+        {
+            Ok(()) => {
+                self.reload_profiles();
+                self.report(ts!("driver.dialect_script_allowed", file = file), false, cx);
+            }
+            Err(error) => {
+                let error = format!("{error:#}");
+                self.report(ts!("driver.dialect_script_failed", error = error), true, cx);
+            }
+        }
+    }
+
+    /// Takes the chosen profile's script off the allow list.
+    fn turn_script_off(&mut self, cx: &mut Context<Self>) {
+        let Some(name) = self.chosen_script().map(|(_, script)| script.name.clone()) else {
+            return;
+        };
+        match self
+            .allow_list_dir()
+            .and_then(|dir| dialects::disallow_in(&dir, &name))
+        {
+            Ok(()) => {
+                self.reload_profiles();
+                self.report(
+                    ts!("driver.dialect_script_turned_off", file = name),
+                    false,
+                    cx,
+                );
+            }
+            Err(error) => {
+                let error = format!("{error:#}");
+                self.report(ts!("driver.dialect_script_failed", error = error), true, cx);
+            }
+        }
+    }
+
+    /// The line under the picker that says whether the chosen profile's
+    /// script runs, with the button that changes it.
+    fn render_script(
+        &self,
+        chrome: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        let (_, script) = self.chosen_script()?;
+        let this = cx.entity();
+        let file = script.name.clone();
+        let (text, button) = if script.allowed {
+            (
+                ts!("driver.dialect_script_on", file = file),
+                Button::new("driver-script-off", ts!("driver.dialect_script_disallow"))
+                    .variant(ButtonVariant::Secondary)
+                    .on_click(move |_, _window, cx| {
+                        this.update(cx, |manager, cx| manager.turn_script_off(cx));
+                    }),
+            )
+        } else {
+            (
+                ts!("driver.dialect_script_off", file = file),
+                Button::new("driver-script-allow", ts!("driver.dialect_script_allow"))
+                    .variant(ButtonVariant::Secondary)
+                    .disabled(self.trusting.is_some())
+                    .on_click(move |_, _window, cx| {
+                        this.update(cx, |manager, cx| manager.ask_trust(cx));
+                    }),
+            )
+        };
+        Some(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(rugpui::TextSize::Xs.size(cx))
+                        .text_color(chrome.text_muted)
+                        .child(text),
+                )
+                .child(button.tab_index(tab::SCRIPT)),
+        )
+    }
+
+    /// The question asked before a script is allowed: the profile, the file
+    /// and its path, and that it runs with rudbman's rights.
+    fn render_trust(
+        &self,
+        chrome: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        let trust = self.trusting.as_ref()?;
+        let this = cx.entity();
+        let refuse = this.clone();
+        let line = |text: SharedString, color| {
+            div()
+                .text_size(rugpui::TextSize::Sm.size(cx))
+                .text_color(color)
+                .child(text)
+        };
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .p(px(10.))
+                .border_1()
+                .border_color(chrome.border)
+                .rounded(px(6.))
+                .child(
+                    div()
+                        .text_size(rugpui::TextSize::Sm.size(cx))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(chrome.text)
+                        .child(ts!(
+                            "driver.dialect_script_trust_title",
+                            name = trust.profile.clone()
+                        )),
+                )
+                .child(line(
+                    ts!(
+                        "driver.dialect_script_trust_file",
+                        file = trust.script.name.clone()
+                    ),
+                    chrome.text,
+                ))
+                .child(line(
+                    ts!(
+                        "driver.dialect_script_trust_path",
+                        path = trust.script.path.display().to_string()
+                    ),
+                    chrome.text,
+                ))
+                .child(line(
+                    ts!("driver.dialect_script_trust_warning"),
+                    chrome.danger,
+                ))
+                .child(line(
+                    ts!("driver.dialect_script_trust_version"),
+                    chrome.text_muted,
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .justify_end()
+                        .gap(px(8.))
+                        .child(
+                            Button::new(
+                                "driver-trust-refuse",
+                                ts!("driver.dialect_script_trust_refuse"),
+                            )
+                            .variant(ButtonVariant::Secondary)
+                            .tab_index(tab::TRUST_REFUSE)
+                            .on_click(move |_, _window, cx| {
+                                refuse.update(cx, |manager, cx| {
+                                    manager.trusting = None;
+                                    cx.notify();
+                                });
+                            }),
+                        )
+                        .child(
+                            Button::new(
+                                "driver-trust-allow",
+                                ts!("driver.dialect_script_trust_confirm"),
+                            )
+                            .variant(ButtonVariant::Danger)
+                            .tab_index(tab::TRUST_ALLOW)
+                            .on_click(move |_, _window, cx| {
+                                this.update(cx, |manager, cx| manager.allow_script(cx));
+                            }),
+                        ),
+                ),
+        )
+    }
+
+    /// Opens the profiles' folder in the system's file manager, making it
+    /// first: a user about to write their first profile has none yet.
+    fn open_dialects_folder(&mut self, cx: &mut Context<Self>) {
+        let made = dialects_dir().and_then(|directory| {
+            std::fs::create_dir_all(&directory)
+                .map(|()| directory.clone())
+                .map_err(|error| anyhow::anyhow!("{}: {error}", directory.display()))
+        });
+        match made {
+            Ok(directory) => cx.open_with_system(&directory),
+            Err(error) => {
+                let error = format!("{error:#}");
+                self.report(ts!("driver.dialect_folder_failed", error = error), true, cx);
+            }
+        }
+    }
+
+    /// The dialect picker, its two buttons, and what the chosen dialect is:
+    /// the profile's file and base, why it did not load, an update waiting
+    /// beside it, or a name that is no dialect at all.
+    fn render_dialect(&self, chrome: &Theme, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let this = cx.entity();
+        let choices = self.dialect_choices();
+        let values: Vec<Option<String>> = choices.iter().map(|(value, _)| value.clone()).collect();
+        let labels: Vec<SharedString> = choices.into_iter().map(|(_, label)| label).collect();
+
+        let select = Select::new("driver-dialect")
+            .chevron_icon(icons::CHEVRON_DOWN)
+            .options(labels)
+            .selected(Some(self.dialect_label()))
+            .open(self.dialect_open)
+            .tab_index(tab::DIALECT)
+            .on_select({
+                let this = this.clone();
+                // By index: the labels are translated, the values are not.
+                move |index, _label, _window, cx| {
+                    let Some(value) = values.get(index).cloned() else {
+                        return;
+                    };
+                    this.update(cx, |manager, cx| manager.pick_dialect(value, cx));
+                }
+            })
+            .on_open_change({
+                let this = this.clone();
+                move |open, _window, cx| {
+                    this.update(cx, |manager, cx| manager.toggle_dialects(open, cx));
+                }
+            });
+
+        let export = {
+            let this = this.clone();
+            Button::new("driver-export-dialect", ts!("driver.dialect_export"))
+                .variant(ButtonVariant::Secondary)
+                .disabled(self.chosen_dialect().is_none())
+                .tab_index(tab::EXPORT_DIALECT)
+                .on_click(move |_, _window, cx| {
+                    this.update(cx, |manager, cx| manager.export_dialect(cx));
+                })
+        };
+        let folder = Button::new("driver-dialect-folder", ts!("driver.dialect_folder"))
+            .variant(ButtonVariant::Secondary)
+            .tab_index(tab::DIALECT_FOLDER)
+            .on_click(move |_, _window, cx| {
+                this.update(cx, |manager, cx| manager.open_dialects_folder(cx));
+            });
+
+        // What is worth a line under the picker, worst first.
+        let mut notes: Vec<(SharedString, bool)> = Vec::new();
+        match self.choice_of(&self.dialect) {
+            Choice::Builtin(_) => {}
+            Choice::Profile(at) => {
+                let entry = &self.profiles.entries[at];
+                let path = entry.path.display().to_string();
+                match entry.failure() {
+                    Some(error) => notes.push((
+                        ts!(
+                            "driver.dialect_profile_failed_hint",
+                            path = path,
+                            error = error.to_string()
+                        ),
+                        true,
+                    )),
+                    None => notes.push((
+                        ts!(
+                            "driver.dialect_profile_hint",
+                            base = entry.base.clone().unwrap_or_default(),
+                            path = path
+                        ),
+                        false,
+                    )),
+                }
+                if !entry.pending.is_empty() {
+                    let files = entry
+                        .pending
+                        .iter()
+                        .map(|path| file_name_of(path))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    notes.push((ts!("driver.dialect_profile_pending", files = files), false));
+                }
+            }
+            Choice::Unknown => notes.push((
+                ts!(
+                    "driver.dialect_unknown_hint",
+                    name = self.dialect.trim().to_string()
+                ),
+                true,
+            )),
+        }
+        if !self.profiles.problems.is_empty() {
+            let error = self.profiles.problems.join("; ");
+            notes.push((ts!("driver.dialect_profiles_problem", error = error), true));
+        }
+        // An icon file that is no image is drawn as another mark, which says
+        // nothing of why; this does.
+        let unreadable = self.current().cloned().and_then(|mut driver| {
+            driver.dialect = self.dialect.clone();
+            icons::unreadable_icon(&driver, cx)
+        });
+        if let Some(path) = unreadable {
+            notes.push((
+                ts!("driver.icon_unreadable", path = path.display().to_string()),
+                true,
+            ));
+        }
+        let script = self.render_script(chrome, cx);
+        let trust = self.render_trust(chrome, cx);
+        let notes = notes.into_iter().map(|(text, danger)| {
+            div()
+                .text_size(rugpui::TextSize::Xs.size(cx))
+                .text_color(if danger {
+                    chrome.danger
+                } else {
+                    chrome.text_muted
+                })
+                .child(text)
+        });
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(div().flex_1().min_w_0().child(select))
+                    .child(export)
+                    .child(folder),
+            )
+            .children(notes)
+            .children(script)
+            .children(trust)
+    }
+
     /// One custom comment query: the box that switches it on, the statement,
     /// and the contract the statement has to keep.
     ///
@@ -1360,6 +2003,7 @@ impl DriverManager {
         let class_row = self.render_class_row(chrome, cx);
         let jars = self.render_jars(chrome, cx);
         let maven = self.render_maven(chrome, cx);
+        let dialect = self.render_dialect(chrome, cx);
         let table_comments = self.render_comment_query(true, cx);
         let column_comments = self.render_comment_query(false, cx);
 
@@ -1395,10 +2039,7 @@ impl DriverManager {
                         form_row(ts!("driver.default_port"), self.port_input.clone())
                             .label_width(self.label_width),
                     )
-                    .child(
-                        form_row(ts!("driver.dialect"), self.dialect_input.clone())
-                            .label_width(self.label_width),
-                    )
+                    .child(form_row(ts!("driver.dialect"), dialect).label_width(self.label_width))
                     .child(form_row(ts!("driver.maven"), maven).label_width(self.label_width))
                     .child(form_row(ts!("driver.jars"), jars).label_width(self.label_width))
                     .child(
@@ -1569,12 +2210,26 @@ impl DriverManager {
     }
 }
 
+/// The dialect profiles of the configuration directory, read again.
+///
+/// A test reads none: `reload` reads the user's real `<config>/dialects` and
+/// registers what it finds for the rest of the test binary, which would hand
+/// every test after the first manager the profiles of whoever ran it. A test
+/// that wants profiles points `profiles_dir` at a folder of its own.
+fn profiles_now() -> Arc<Report> {
+    if cfg!(test) {
+        dialects::current()
+    } else {
+        dialects::reload()
+    }
+}
+
 impl Render for DriverManager {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.label_width = rugpui::fit_label_width(self.form_labels(), window, cx);
         self.watch_scroll(cx);
         let chrome = theme(cx);
-        let list = self.render_list(&chrome, cx);
+        let list = self.render_list(&chrome, window, cx);
         let details = self.render_details(&chrome, cx);
         let footer = self.render_footer(&chrome, cx);
 
@@ -1624,6 +2279,16 @@ fn unique_id(prefix: &str, store: &DriverStore) -> String {
             return candidate;
         }
         index += 1;
+    }
+}
+
+/// A built-in's row in the dialect picker: the product's own name, which is
+/// not translated, except for generic SQL, which is no product's.
+fn builtin_label(dialect: Dialect) -> SharedString {
+    if dialect == Dialect::GENERIC {
+        ts!("driver.dialect_generic")
+    } else {
+        SharedString::new_static(dialect.product())
     }
 }
 
@@ -1718,6 +2383,117 @@ mod tests {
                 manager.read(cx).table_comments_input.read(cx).content(),
                 query
             );
+        });
+    }
+
+    /// The dialect picker lists the built-ins and every profile, stores a
+    /// profile by its id, and never loses a value that is neither.
+    #[gpui::test]
+    fn the_dialect_picker_offers_profiles_and_keeps_what_it_does_not_know(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("tidb.yml"),
+            "api: 1\nname: TiDB\nbase: mysql\n",
+        )
+        .expect("write");
+        std::fs::write(
+            dir.path().join("broken.yml"),
+            "api: 1\nname: B\nbase: nowhere\n",
+        )
+        .expect("write");
+        let manager = manager_over(Vec::new(), cx);
+        cx.update(|cx| {
+            manager.update(cx, |manager, cx| {
+                // This directory's profiles rather than whatever is on this
+                // machine; nothing is registered, the picker reads the report.
+                manager.profiles = Arc::new(dialects::load_from(dir.path()));
+                manager.fill_form(cx);
+            });
+        });
+
+        cx.update(|cx| {
+            manager.update(cx, |manager, cx| {
+                assert_eq!(manager.choice_of(""), Choice::Builtin(Dialect::GENERIC));
+                assert_eq!(
+                    manager.choice_of(" PostgreSQL"),
+                    Choice::Builtin(Dialect::POSTGRES),
+                    "an alias is the built-in's row"
+                );
+                let values: Vec<Option<String>> = manager
+                    .dialect_choices()
+                    .into_iter()
+                    .map(|(value, _)| value)
+                    .collect();
+                assert_eq!(values.len(), Dialect::ALL.len() + 2, "{values:?}");
+                assert!(values.contains(&Some("tidb".to_string())));
+                assert!(values.contains(&Some("broken".to_string())));
+
+                manager.pick_dialect(Some("tidb".to_string()), cx);
+                assert_eq!(manager.current().expect("H2").dialect, "tidb");
+                assert!(
+                    manager.chosen_dialect().is_some(),
+                    "a loaded profile exports"
+                );
+
+                manager.pick_dialect(Some("broken".to_string()), cx);
+                let driver = manager.current().cloned().expect("H2");
+                assert!(
+                    manager.profile_failure(&driver).is_some(),
+                    "shown on its row"
+                );
+                assert_eq!(manager.chosen_dialect(), None, "nothing to export");
+
+                // A value a hand-edited file holds stays as it was, row and all.
+                manager.dialect = "informix".to_string();
+                let last = manager.dialect_choices().pop().expect("a row");
+                assert_eq!(last.0, None);
+                manager.pick_dialect(None, cx);
+                assert_eq!(manager.current().expect("H2").dialect, "informix");
+            });
+        });
+    }
+
+    /// A profile's script is off until the user answers its question, and
+    /// what is allowed is the version the question was about.
+    #[gpui::test]
+    fn a_script_is_allowed_only_through_its_question(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("tidb.yml"),
+            "api: 1\nname: TiDB\nbase: mysql\nbridge:\n  script: tidb.groovy\n",
+        )
+        .expect("write");
+        std::fs::write(dir.path().join("tidb.groovy"), "// hooks\n").expect("write");
+        let manager = manager_over(Vec::new(), cx);
+        cx.update(|cx| {
+            manager.update(cx, |manager, cx| {
+                manager.profiles_dir = Some(dir.path().to_path_buf());
+                manager.reload_profiles();
+                manager.pick_dialect(Some("tidb".to_string()), cx);
+                let allowed = |manager: &DriverManager| {
+                    manager.chosen_script().map(|(_, script)| script.allowed)
+                };
+                assert_eq!(allowed(manager), Some(false), "a new script is off");
+
+                manager.ask_trust(cx);
+                let trust = manager.trusting.as_ref().expect("the question");
+                assert_eq!(trust.profile, "TiDB");
+                assert_eq!(trust.script.path, dir.path().join("tidb.groovy"));
+                manager.escape(cx);
+                assert!(manager.trusting.is_none(), "Escape keeps it off");
+                assert_eq!(allowed(manager), Some(false));
+
+                manager.ask_trust(cx);
+                manager.allow_script(cx);
+                assert_eq!(allowed(manager), Some(true));
+                assert!(dir.path().join("allowed.json").is_file());
+                assert!(!manager.status_is_error, "{:?}", manager.status);
+
+                manager.turn_script_off(cx);
+                assert_eq!(allowed(manager), Some(false), "turned off");
+            });
         });
     }
 
@@ -2057,6 +2833,40 @@ mod tests {
             ts!("driver.column_comments"),
             ts!("driver.use_column_comments"),
             ts!("driver.column_comments_hint"),
+            ts!("driver.dialect_generic"),
+            ts!("driver.dialect_profile", name = "TiDB", file = "tidb.yml"),
+            ts!("driver.dialect_profile_failed", file = "tidb.yml"),
+            ts!("driver.dialect_unknown", name = "x"),
+            ts!("driver.dialect_profile_hint", base = "mysql", path = "p"),
+            ts!(
+                "driver.dialect_profile_failed_hint",
+                path = "p",
+                error = "e"
+            ),
+            ts!("driver.dialect_profile_pending", files = "tidb.yml.new"),
+            ts!("driver.icon_unreadable", path = "p"),
+            ts!("driver.dialect_unknown_hint", name = "x"),
+            ts!("driver.dialect_profiles_problem", error = "e"),
+            ts!("driver.dialect_export"),
+            ts!("driver.dialect_folder"),
+            ts!("driver.dialect_exported", path = "p"),
+            ts!("driver.dialect_export_failed", error = "e"),
+            ts!("driver.dialect_folder_failed", error = "e"),
+            ts!("driver.dialect_failed_row"),
+            ts!("driver.dialect_script_on", file = "tidb.groovy"),
+            ts!("driver.dialect_script_off", file = "tidb.groovy"),
+            ts!("driver.dialect_script_allow"),
+            ts!("driver.dialect_script_disallow"),
+            ts!("driver.dialect_script_trust_title", name = "TiDB"),
+            ts!("driver.dialect_script_trust_file", file = "tidb.groovy"),
+            ts!("driver.dialect_script_trust_path", path = "p"),
+            ts!("driver.dialect_script_trust_warning"),
+            ts!("driver.dialect_script_trust_version"),
+            ts!("driver.dialect_script_trust_refuse"),
+            ts!("driver.dialect_script_trust_confirm"),
+            ts!("driver.dialect_script_allowed", file = "tidb.groovy"),
+            ts!("driver.dialect_script_turned_off", file = "tidb.groovy"),
+            ts!("driver.dialect_script_failed", error = "e"),
         ] {
             assert!(!label.is_empty(), "empty label");
             assert!(

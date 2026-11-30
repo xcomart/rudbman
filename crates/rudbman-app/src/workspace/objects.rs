@@ -129,6 +129,7 @@ impl Workspace {
 
         let panel =
             cx.new(|cx| StructPane::new(session, connection, target, &profile, &dialect, cx));
+        self.watch_structure(&panel, window, cx);
         // Subscribed to before the first read, the way a detail panel is: the
         // pane redraws its own body, but the shell has to redraw around it —
         // the tab strip's title and its dot are the shell's — and an
@@ -177,27 +178,7 @@ impl Workspace {
 
         let panel =
             cx.new(|cx| StructPane::creating(session, connection, target, &profile, &dialect, cx));
-        cx.subscribe(&panel, |workspace, _panel, event, cx| {
-            let crate::struct_pane::StructPaneEvent::Created(target) = event;
-            // A create opened from a catalog uses the session's default schema.
-            // Refresh that catalog when its exact schema was not specified.
-            let node = match (&target.schema, &target.catalog) {
-                (Some(schema), catalog) => NodeId::Schema {
-                    connection: target.connection,
-                    catalog: catalog.clone(),
-                    name: schema.clone(),
-                },
-                (None, Some(catalog)) => NodeId::Catalog {
-                    connection: target.connection,
-                    name: catalog.clone(),
-                },
-                (None, None) => NodeId::Connection(target.connection),
-            };
-            workspace
-                .explorer
-                .update(cx, |explorer, cx| explorer.reload(&node, cx));
-        })
-        .detach();
+        self.watch_structure(&panel, window, cx);
         // Observed for the reason `open_structure`'s is: the tab strip's title
         // and its dot are the shell's to redraw.
         cx.observe(&panel, |_workspace, _panel, cx| cx.notify())
@@ -208,6 +189,53 @@ impl Workspace {
         // The pane puts the keyboard on its name field, which §7.10 opens a new
         // table with.
         panel.update(cx, |panel, cx| panel.take_focus(window, cx));
+    }
+
+    /// Answers what a structure pane asks of the shell: a table it created is
+    /// read into the explorer, and a table it wants dropped goes through the
+    /// explorer's own drop question.
+    ///
+    /// Subscribed for both kinds of pane, because a create pane becomes an
+    /// editor of the table it made and can then be asked to drop it.
+    fn watch_structure(
+        &mut self,
+        panel: &Entity<StructPane>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.subscribe_in(panel, window, |workspace, _panel, event, window, cx| {
+            match event {
+                crate::struct_pane::StructPaneEvent::Created(target) => {
+                    // A create opened from a catalog uses the session's default
+                    // schema. Refresh that catalog when its exact schema was
+                    // not specified.
+                    let node = match (&target.schema, &target.catalog) {
+                        (Some(schema), catalog) => NodeId::Schema {
+                            connection: target.connection,
+                            catalog: catalog.clone(),
+                            name: schema.clone(),
+                        },
+                        (None, Some(catalog)) => NodeId::Catalog {
+                            connection: target.connection,
+                            name: catalog.clone(),
+                        },
+                        (None, None) => NodeId::Connection(target.connection),
+                    };
+                    workspace
+                        .explorer
+                        .update(cx, |explorer, cx| explorer.reload(&node, cx));
+                }
+                crate::struct_pane::StructPaneEvent::DropRequested(target) => {
+                    workspace.ask_removal(
+                        super::removal::Removal::Drop,
+                        vec![target.node()],
+                        window,
+                        cx,
+                    );
+                }
+            }
+        })
+        .detach();
     }
 
     /// Draws the ERD of one scope, or brings the open one to the front.

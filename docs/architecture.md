@@ -606,6 +606,8 @@ comart.rudbman.bridge/
 ├── codec/BatchWriter    the §4.6 encoder
 ├── meta/Describe.java   DatabaseMetaData lookups → JSON
 ├── meta/Ddl.java        DDL reconstruction (per dialect)
+├── meta/Vendor.java     what the bridge does differently per product; one
+│                        meta/<Product>Vendor.java each, held by its Dialect constant
 ├── job/Jobs.java        shared frame for job threads, progress and cancellation (§6). Introduced in M4
 ├── job/ExtractJob.java  script extraction (§6, M4)
 ├── job/BackupJob.java   §6, M6
@@ -1392,8 +1394,8 @@ gate with three clauses, and the machinery underneath is the data pane's own,
   hint is only ever allowed to *offer* editing, never to make a statement safe.
 - **What the drivers actually answer**, measured rather than assumed
   (`crates/rudbman-jdbc/tests/containers.rs` pins all of it, against all five
-  products the suite runs: pgjdbc 42.7.4, Connector/J 9.1.0, MariaDB
-  Connector/J 3.5.1, mssql-jdbc 12.8.1, and ojdbc11 23.6):
+  products the suite runs: pgjdbc 42.7.15, Connector/J 26.10.0, MariaDB
+  Connector/J 4.0.0, mssql-jdbc 13.6.2, and ojdbc11 23.26.4):
   * pgjdbc answers `""` for **both** schema and catalog on an ordinary column of
     an ordinary `public` table, so the gate can never lean on the schema, and
     only the MySQL family (MySQL and MariaDB) supplies a catalog at all.
@@ -1483,7 +1485,17 @@ clause, no bind parameters anywhere, and no undo on two of the six.
   the column to nullable when the clause is omitted. The old side is also what
   lets a column rename be spelled `CHANGE a b <definition>` on MySQL, which is
   the form that works before 8.0 as well as after, since the client cannot see
-  the server's version.
+  the server's version. **Restating means restating everything**, and a
+  column is more than the four fields the pane edits: an `AUTO_INCREMENT`, an
+  `ON UPDATE`, a comment, a character set and an `ENUM`'s values all go unless
+  they are written again — and JDBC reports an `enum('a','b')` as `ENUM` and a
+  string default without its quotes, so even the four fields cannot be sent
+  back as read. On the MySQL family the pane therefore reads each column out
+  of the server's own `SHOW CREATE TABLE`: type, nullability and default from
+  the clause, and the rest carried, unread, after every definition written for
+  that column. A column whose clause could not be read is not restated at
+  all: the change is refused by name rather than sent short. A default
+  changed alone is `ALTER COLUMN ... SET DEFAULT` there, and needs none of it.
 - **Where the products differ is a table, not a pile of branches.** Four
   families: the standard one (PostgreSQL, H2, generic) with an independent
   clause per attribute — `SET DATA TYPE`, `SET`/`DROP NOT NULL`,
@@ -1519,11 +1531,94 @@ clause, no bind parameters anywhere, and no undo on two of the six.
   have at all before 8.0.19. Neither spelling covers both, so the difference is
   a row in the per-dialect table — MariaDB's is MySQL's with one word replaced —
   and no emitter asks which of the two it is writing for.
-- **Order within a batch**: constraint drops, then column adds, then column
-  changes, then column drops, then the table rename. Constraints go first
-  because one naming a column blocks that column's drop; the renames go last —
-  both a column's and the table's — so that every statement before them names
-  its target the way the catalog still holds it, which is the same rule twice.
+- **Adding a constraint to a table that exists is the `CREATE` clause after
+  `ALTER TABLE t ADD`.** The same `TableConstraint` and the same clause writer
+  serve both paths (see "Creating a table" below), so a key, a unique
+  constraint or a reference added later is spelled exactly as one written into
+  the table's `CREATE`, including the MySQL family's refusal of a reference
+  with no column list. SQLite, whose `ALTER TABLE` has no constraint clause in
+  either direction, refuses the add by name as it refuses the drop.
+- **A constraint or an index that exists is edited as a drop and an add**,
+  since no product alters one in place, and the edit starts from everything
+  the catalog said of it. For a foreign key that includes its `ON DELETE`
+  and `ON UPDATE` actions, read from `imported_keys`' rules: an edit that
+  started without them would silently take a `CASCADE` off. The actions are
+  part of the generator's foreign key, and each product takes a different
+  set — Oracle has `ON DELETE CASCADE` and `SET NULL` and no `ON UPDATE` at
+  all, SQL Server has no `RESTRICT`, Db2's `ON UPDATE` can only refuse,
+  InnoDB refuses `SET DEFAULT`, Firebird has no `RESTRICT` — so a row of the
+  per-dialect table lists them, a profile's `alter.on_delete` and
+  `alter.on_update` replace them, the dialog offers only those, and the
+  generator refuses any other by name. `NO ACTION` is read as writing
+  nothing, and so is a `RESTRICT` the product has no word for, which is how
+  Oracle and SQL Server report their only refusal.
+- **The pane edits keys the way DDL tools do**: a list per kind, a selected
+  row, a toolbar with Add…, Edit… and Drop, and a dialog that is a working
+  copy until OK. The dialog shows a key's columns as a numbered list in key
+  order, with the arrows that reorder them, because the order is half of
+  what a key or an index is and a set of ticked boxes cannot show it.
+- **An index is a statement of its own**, `CREATE [UNIQUE] INDEX` or
+  `DROP INDEX`, never a clause of an `ALTER` — so SQLite, which can add no
+  constraint to a table that exists, makes and drops indexes like every other
+  product. The products agree that an index lives in its table's schema and
+  disagree about which name says so: PostgreSQL, SQL Server and the MySQL
+  family take the index's name bare and refuse a qualified one; Oracle, Db2 and
+  H2 read a bare name as one in the session's current schema, so there it is
+  qualified with the table's; SQLite puts that qualifier on the index and
+  refuses it on the table. A drop is `DROP INDEX s.i`, or `DROP INDEX i ON t`
+  on SQL Server and the MySQL family, where an index is named within its table.
+  Two rows of the per-dialect table, and two profile keys. An index is a name,
+  its columns in key order and `UNIQUE` or not, and nothing else: a sort
+  direction, an expression, a predicate, a method and included columns are
+  each spelled differently by every product that has them. Its name is
+  required, where a constraint's is not, since every product but PostgreSQL
+  refuses a `CREATE INDEX` without one and a drop has nothing else to go by.
+- **Only the indexes no constraint owns are offered for a drop.** A key's, a
+  unique constraint's and — on H2, Firebird and the MySQL family, which make
+  one for every reference — a foreign key's index cannot be dropped while the
+  constraint stands, and goes with the constraint in the pane. Where the
+  bridge reads the product's dictionary (the vendor hook that names each
+  index's constraint, which on H2 and Firebird answers for the references
+  too), the row says so; where it cannot, a unique index is the unique
+  constraint the pane already lists, and an index carrying a constraint's name
+  is that constraint's — the name the MySQL family gives the index it makes
+  for a named reference. An unnamed reference there gets an index named after
+  its column, which nothing marks, and the server's refusal to drop it is the
+  answer the user gets.
+- **A column is moved only where a statement does it**, and by as few
+  statements as there are. The batch hands the generator the order its other
+  statements leave and the order wanted; the columns of the longest run
+  already in order stay, and each of the rest is moved, in wanted order, to
+  just after the column it is wanted after — every move rewrites the table,
+  so the count matters. The MySQL family's statement is `MODIFY COLUMN
+  <definition> FIRST | AFTER p`, which **restates the whole column**, and a
+  restatement built from the four fields the pane models would drop an
+  `AUTO_INCREMENT`, a comment, a character set or a generation expression
+  from a column the user only asked to move. So the pane reads each column's
+  clause out of the server's own `SHOW CREATE TABLE` at load and a column the
+  batch does not otherwise change is restated from that; where the clauses
+  could not be read, it offers no move. Firebird's statement is
+  `ALTER COLUMN c POSITION n` and names only the place. Every other product
+  would have to rebuild the table, and a move there is refused by name. A
+  table being created is ordered on every product, since its order is just
+  the `CREATE TABLE`'s, and the staging keeps the order as a list of row
+  slots, so a moved column keeps its selection and its staged edits.
+- **Order within a batch**: constraint drops, then index drops, then column
+  adds, then column changes, then column drops, then column moves, then index
+  creates, then constraint adds, then the table rename. Constraints are dropped first
+  because one naming a column blocks that column's drop, and an index after
+  them because the MySQL family will not drop the index a reference still
+  uses; SQL Server will not drop a column an index covers, which is why both
+  come before any column statement. Indexes and constraints are made once
+  every column is in its final shape — a primary key wants its columns
+  `NOT NULL` already, and a key or an index over a renamed column names it by
+  its new name — the indexes first, so that a reference added on the MySQL
+  family uses the index made for it rather than making a second. On Db2 both
+  come after the `REORG` too, since a table in reorg pending refuses an index,
+  including the one a key is built on. The renames go
+  last — a column's inside its change, the table's at the very end — so that
+  every statement before them names its target the way the catalog still holds
+  it, which is the same rule twice.
 - **No transaction is pretended.** MySQL and Oracle commit implicitly at every
   DDL statement, so a batch cannot be rolled back there, and wrapping one in
   `setAutoCommit(false)` would produce a rollback that silently does nothing on
@@ -1569,15 +1664,16 @@ is the explorer's context menu on a schema — the place a table would appear �
 and the pane opens with nothing staged but its name field focused.
 
 - **The generator is a second entry point, not a special case of the first.**
-  `plan_create` takes a `TableCreate` and answers with one statement. Sharing
-  `ColumnDef` with `plan_alter` is the whole of what they have in common: an
-  `ALTER` is a batch of amendments to something that exists and has to be
-  ordered against itself, and a `CREATE` is one sentence.
-- **This is where constraints are born, and the only place.** `plan_alter`
-  drops constraints and never adds one, so without table-level clauses here a
-  table made by rudbman could never be given a key or a reference at all. The
-  create path therefore carries `PRIMARY KEY`, `UNIQUE` and `FOREIGN KEY`
-  clauses. They are also the easy half of the problem: unlike `ALTER`, whose
+  `plan_create` takes a `TableCreate` and answers with the `CREATE TABLE` and,
+  after it, a `CREATE INDEX` for each index the table is made with. Sharing
+  `ColumnDef` with `plan_alter` is most of what they have in common, the index
+  statement the rest: an `ALTER` is a batch of amendments to something that
+  exists and has to be ordered against itself, and a `CREATE` is one sentence
+  with its indexes after it.
+- **The table-level constraint clauses are written here first.** The create
+  path carries `PRIMARY KEY`, `UNIQUE` and `FOREIGN KEY` clauses, and
+  `plan_alter` reuses the same clause after `ALTER TABLE t ADD` for a table
+  that exists. They are also the easy half of the problem: unlike `ALTER`, whose
   every clause is spelled differently per product, a table-level constraint in
   a `CREATE TABLE` is standard everywhere rudbman speaks — **with one exception,
   and it was found by running it rather than by reading**. A `FOREIGN KEY` that
@@ -1608,12 +1704,17 @@ and the pane opens with nothing staged but its name field focused.
 - **A refused create keeps what was typed**, which is the one place the discard
   rule above does not reach — and it does not reach it for the same reason it
   exists. That rule discards because the statements before the failure are
-  committed and the snapshot's indices no longer describe anything. A create is
-  one statement: when it is refused nothing was committed, the snapshot is the
-  empty one it always was, and the staging was never keyed to it — a table
-  being defined is all additions. So a mistyped type in a thirty-column
-  definition costs the line it is on rather than the definition. The rule is
-  about what a committed statement invalidates, not about failure as such.
+  committed and the snapshot's indices no longer describe anything. The
+  `CREATE TABLE` is a create's first statement: when it is refused nothing was
+  committed, the snapshot is the empty one it always was, and the staging was
+  never keyed to it — a table being defined is all additions. So a mistyped
+  type in a thirty-column definition costs the line it is on rather than the
+  definition. The rule is about what a committed statement invalidates, not
+  about failure as such, and that is also why a batch stopped at one of the
+  `CREATE INDEX`es after it ends as a successful create does: the table is
+  made, a create sent again would be refused for that alone, and the pane
+  becomes the table's editor with the stopped statement reported like any
+  alter's.
 
 ---
 
@@ -1686,6 +1787,31 @@ A driver definition:
 `dialect` selects `rudbman-sql`'s keyword set, identifier quoting rules, DDL
 generator and paging syntax (`ROWNUM` vs `LIMIT` vs `FETCH FIRST`).
 
+Each dialect is one file, `crates/rudbman-sql/src/dialect/<product>.rs`: its
+lexical rules, word tables, completion functions and `ALTER TABLE` spellings,
+and the `Vendor` implementation that answers everything else asked per
+product — name folding, paging, plans, empty inserts, how statements and
+scripts are split, how the explorer spells a `DROP` or `TRUNCATE`
+(`DropSpelling`), the statement a restore enters its scope with, and the
+property a driver reads its login timeout from. The lexer, splitter,
+formatter and SQL writers, and the application's explorer, restore and
+connection code, ask the dialect rather than testing which product it is. A new product is a new file
+plus its registration in `dialect.rs` (an id, a constant and an entry in
+`Dialect::ALL`); the trait has no default for any answer that is not safe to
+assume, so the compiler lists what is left to decide.
+
+The bridge has the same arrangement on the Java side:
+`bridge/.../meta/<Product>Vendor.java`, held by the product's `Dialect`
+constant, answers what the catalog readers, DDL reconstruction, literals,
+scripts and backup job do differently per product. Its defaults are the
+portable path an unrecognized product already gets, which every caller has
+to stay useful under, so a new product overrides only where it differs.
+
+Profiles — products a user describes in `<config>/dialects/*.yml` on top of a
+built-in, with Groovy for the bridge's hooks data cannot express — are
+designed in [dialect-profiles.md](dialect-profiles.md) and not implemented
+yet.
+
 The built-in definitions are H2, PostgreSQL, MySQL, MariaDB, SQLite, Oracle
 Thin, SQL Server and IBM Db2. They are written to `drivers.json` the first
 time, and afterwards the file is taken at its word — a deleted built-in stays
@@ -1693,6 +1819,14 @@ deleted. Its `offered_builtins` list is what tells a deleted one from one
 released after the file was written: a built-in not on it is appended once on
 load and recorded, so Db2 reaches a configuration that predates it. A file
 without the list is read as having been offered the first seven.
+
+The definitions themselves are data: rudbkit's `drivers.yml`, compiled in and
+read through `rudbkit_core::builtins`. Each product — its name, driver class,
+Maven coordinate, URL template, port, dialect id and icon — is written there
+once for rudbman and rudbgen both, with the keys a dialect profile's `driver`
+section uses, and each application's list says which products it offers, in
+its picker's order and under which id. Both download the same driver version,
+and a rudbkit test holds a shipped profile that uses the same driver to it.
 
 ---
 
@@ -1739,7 +1873,11 @@ A connection profile (§8) gains an optional `tunnel` block:
   "auth": "agent | key | password",
   "key_path": "~/.ssh/id_ed25519",
   "remote_host": "db.internal", "remote_port": 5432,
-  "local_port": 0
+  "local_port": 0,
+  "jumps": [
+    { "id": "<uuid>", "host": "edge.example.com", "port": 22,
+      "username": "ops", "auth": { "kind": "password" } }
+  ]
 }
 ```
 
@@ -1747,8 +1885,15 @@ With `local_port: 0` the OS picks a free port — that is the default. A fixed
 port collides as soon as two sessions ask for the same one. The port that was
 actually bound is substituted into the `{host}:{port}` slot of the JDBC URL.
 
+`jumps` — left out when empty — lists SSH hosts to pass through before the
+bastion, in order, as OpenSSH's `ProxyJump` does. The first is reached over
+TCP, every later one and then the bastion through a `direct-tcpip` channel the
+host before opens, and each is logged in to with its own method. Every host key
+is checked under its own host and port.
+
 The tunnel's password and key passphrase also go into the `keyring`
-(service `rudbman`, account `<profile-id>:tunnel`).
+(service `rudbman`, account `<profile-id>:tunnel`), and each jump host's under
+`<profile-id>:jump:<hop-id>`.
 
 ### 9.3 Lifetime management
 
@@ -1817,7 +1962,7 @@ The full build is orchestrated in one place, `.github/workflows/release.yml`:
 jlink --add-modules \
     java.base,java.sql,java.sql.rowset,java.naming,java.transaction.xa,\
     java.security.jgss,java.security.sasl,java.management,java.logging,\
-    jdk.charsets,jdk.crypto.ec,jdk.crypto.cryptoki,jdk.unsupported,jdk.net \
+    java.desktop,jdk.charsets,jdk.crypto.ec,jdk.crypto.cryptoki,jdk.unsupported,jdk.net \
     --strip-debug --strip-native-commands --no-header-files --no-man-pages --compress=2 \
     --output runtime/
 ```
@@ -1833,6 +1978,10 @@ arrived in JDK 21 and errors out on the JDK 17 the release pins.
 - `java.naming` is JNDI/LDAP authentication
 - `java.security.jgss`/`sasl` are Kerberos integrated authentication
 - `java.transaction.xa` is referenced at load time by XA-capable drivers
+- `java.desktop` is for the Groovy runtime a dialect profile's script runs on
+  (`docs/dialect-profiles.md`, §5.3): Groovy's meta-classes read every class
+  through `java.beans`, and without it the first script fails with
+  `NoClassDefFoundError: java/beans/BeanInfo`
 - `--strip-native-commands` drops the launcher binaries (`java`, `keytool`,
   …). rudbman never runs them — the JVM is loaded in-process through the
   shared library (`bin/server/jvm.dll` / `lib/server/libjvm.*`, §4.1,
@@ -1841,9 +1990,9 @@ arrived in JDK 21 and errors out on the JDK 17 the release pins.
   `java.exe` exits 1, which is flagged as `Validation-Executable-Error`
 
 A missing module only shows up as a `NoClassDefFoundError` at connect time.
-The release build checks that the image's `MODULES` include `jdk.charsets` and
-`jdk.unsupported` (§10.3); the per-driver container tests run on a full JDK 17,
-not on this image.
+The release build checks that the image's `MODULES` include `jdk.charsets`,
+`jdk.unsupported` and `java.desktop` (§10.3); the per-driver container tests
+run on a full JDK 17, not on this image.
 
 Target output size: around 50MB per platform.
 
@@ -2044,9 +2193,13 @@ for "a usable tool".
    a pure module in `rudbman-erd`.
 5. **PNG export** — gpui's offscreen render path needs checking. Start with SVG
    only.
-6. **SSH agent forwarding and multi-hop jump hosts** — environments exist where
-   two or more bastions stack. M1 supports a single hop, and this expands once
-   the need is confirmed.
+6. **SSH agent forwarding and multi-hop jump hosts (jump hosts resolved)** —
+   a profile's tunnel lists jump hosts before the bastion, as OpenSSH's
+   `ProxyJump` does: `rudbkit-ssh` logs in to each through a `direct-tcpip`
+   channel the one before opens, checks every host key under its own host and
+   port, and keys the shared tunnel by the whole chain. Each hop's secret has a
+   keychain slot of its own, `<id>:jump:<hop-id>`. Agent forwarding is still
+   not offered.
 7. **LOB re-read strategy (resolved)** — fetch-time disk snapshots, as described
    in §4.6. The cursor may advance or close without invalidating displayed
    results. No key is needed for viewing/export, while writes retain §7.9's

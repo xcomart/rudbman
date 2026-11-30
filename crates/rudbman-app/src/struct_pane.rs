@@ -40,6 +40,40 @@
 //! together anyway. Every keystroke stages immediately, so moving the selection
 //! needs no commit step and nothing can be lost by clicking elsewhere.
 //!
+//! # Moving a column
+//!
+//! Two buttons under the form move the selected column one place, and the
+//! staging keeps the order as a list of slots ([`ColumnSlot`]), so a moved
+//! column keeps its selection and whatever is staged against it. A table being
+//! created can be ordered on every product — the order is the `CREATE
+//! TABLE`'s — and one that exists only where the generator has a statement for
+//! a move: the MySQL family, which restates the column, and Firebird, which
+//! names a position. Everywhere else the buttons give way to a line naming
+//! the product.
+//!
+//! # The MySQL family is read from its own `CREATE TABLE`
+//!
+//! The MySQL family moves, retypes and renames a column by restating all of
+//! it, so on those products [`load_structure`] reads every column out of
+//! `SHOW CREATE TABLE` as well: the type as the server spells it (an
+//! `enum('a','b')` JDBC would fold into `ENUM`, a character set), the default
+//! quoted as it has to go back, and the rest — `AUTO_INCREMENT`, a comment —
+//! carried untouched through every restatement. Where a column's clause could
+//! not be read, nothing that would restate it is sent: a move is not offered,
+//! and a retype or rename is refused by name.
+//!
+//! # Constraints and indexes: a list, a toolbar and a dialog
+//!
+//! The shape every DDL tool gives them: a row is picked, and **Add…**,
+//! **Edit…** and **Drop** under the list act on it — a double click edits. The
+//! first two open a modal dialog ([`StructPane::render_key_editor`]) that is a
+//! working copy until OK: a name, a kind, the key's columns as a numbered list
+//! in key order with buttons that reorder them — the order is half of what a
+//! key is, and a set of ticked boxes cannot show it — and for a foreign key
+//! its other side and its `ON DELETE` and `ON UPDATE` actions, of which only
+//! the ones the product takes are offered. An edit of a row the catalog
+//! reported is staged as its drop and its add.
+//!
 //! # The second mode: a table being created
 //!
 //! §7.10's create path is **this pane with an empty snapshot**, and that is
@@ -62,9 +96,9 @@
 //! * **The name.** The same field and the same staging slot, with a label that
 //!   says "the table's name" rather than "a new name for it" — and required,
 //!   where a rename left alone is the commonest thing to do with one.
-//! * **The constraints.** In alter mode the table only drops them; in create
-//!   mode it is the only place they can be born at all (§7.10), so the form
-//!   under it adds one.
+//! * **The drop.** Only a table that exists can be dropped, so the header's
+//!   drop button is drawn in [`Mode::Alter`] alone. It writes and sends
+//!   nothing itself: see [`StructPane::request_drop`].
 //! * **The refusals that only say "not finished yet".** See
 //!   [`StructPane::plan`].
 //! * **What an apply ends in.** A create that succeeds *becomes* the editor for
@@ -75,7 +109,7 @@
 //! either way, and the line saying this cannot be undone is as true of a
 //! `CREATE TABLE` as of an `ALTER`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use gpui::{
     AnyElement, App, Context, Div, DragMoveEvent, Entity, EventEmitter, FocusHandle, Focusable,
@@ -83,12 +117,16 @@ use gpui::{
     Window, div, prelude::*, px,
 };
 use rudbman_core::ConnectionProfile;
-use rudbman_jdbc::{DescribeRequest, Error as JdbcError, Session, StatementSpec};
-use rudbman_sql::{ConstraintDrop, ConstraintKind, Dialect, TableAlter, plan_alter};
+use rudbman_jdbc::{DdlSource, DescribeRequest, Error as JdbcError, Session, StatementSpec};
+use rudbman_sql::{
+    ColumnDef, ColumnOrder, ConstraintDrop, ConstraintKind, Dialect, MovedColumn,
+    ReferentialAction, TableAlter, TableConstraint, column_clause, column_definitions, plan_alter,
+    referential_actions,
+};
 use rugpui::{
     Button, ButtonVariant, Checkbox, DraggedThumb, Scrollbar, ScrollbarAxis, ScrollbarExt as _,
-    ScrollbarState, TextInput, Theme, form_row, hide_later, hide_now, modal, scroll_to, scrolled,
-    theme,
+    ScrollbarState, Segmented, Select, TextInput, Theme, form_row, hide_later, hide_now, modal,
+    scroll_to, scrolled, theme,
 };
 
 use crate::builder_sql;
@@ -99,8 +137,9 @@ use crate::icons;
 use crate::notice::{Notice, NoticeClock, render_notice};
 use crate::query::{QueryError, error_lines, note};
 use crate::struct_edit::{
-    ColumnDraft, ColumnField, ConstraintDraft, DraftValue, LoadedColumn, LoadedConstraint,
-    NewConstraintKind, PlanError, StructEdits, Structure,
+    ColumnDraft, ColumnField, ColumnSlot, ConstraintDraft, DraftValue, IndexDraft, LoadedColumn,
+    LoadedConstraint, LoadedIndex, LoadedReference, NewConstraintKind, PlanError, StructEdits,
+    Structure, Toward,
 };
 use crate::table_detail::{NOTHING, flag, items, number, text, type_of};
 
@@ -111,6 +150,12 @@ const BODY_SCROLLBAR: &str = "struct-body-scrollbar";
 pub enum StructPaneEvent {
     /// A new table was successfully committed.
     Created(ObjectTarget),
+    /// The user asked to drop the table this pane edits.
+    ///
+    /// The workspace answers with the explorer's own drop question, which
+    /// shows the statement and wants the table's name typed back; see
+    /// [`StructPane::request_drop`].
+    DropRequested(ObjectTarget),
 }
 
 impl EventEmitter<StructPaneEvent> for StructPane {}
@@ -164,6 +209,16 @@ enum Selection {
     Added(usize),
 }
 
+impl Selection {
+    /// The column this is, as the staging's column order names it.
+    fn slot(self) -> ColumnSlot {
+        match self {
+            Selection::Column(index) => ColumnSlot::Existing(index),
+            Selection::Added(position) => ColumnSlot::Added(position),
+        }
+    }
+}
+
 /// What a stopped batch left behind, and what to say about it.
 ///
 /// Two parts where the data pane's has three, because there is only one shape
@@ -192,10 +247,69 @@ mod tab {
     pub const NOT_NULL: isize = 23;
     /// "Has a default".
     pub const HAS_DEFAULT: isize = 24;
+    /// The first of the two move buttons.
+    pub const MOVE: isize = 25;
     /// The table's new name.
     pub const RENAME: isize = 30;
-    /// The first of the constraint form's three fields.
-    pub const CONSTRAINT: isize = 40;
+    /// The first of the key dialog's three fields.
+    pub const KEY: isize = 40;
+}
+
+/// A row of the constraint list or of the index list: one the catalog
+/// reported, by index into the structure's list, or one being added, by its
+/// position in the staging.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyRow {
+    /// Read from the catalog.
+    Loaded(usize),
+    /// Being added.
+    Added(usize),
+}
+
+/// Which of the two lists a row, a button or the dialog belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyList {
+    /// The primary key, unique constraints and foreign keys.
+    Constraints,
+    /// The indexes no constraint owns.
+    Indexes,
+}
+
+/// Which of the key dialog's dropdowns is open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyMenu {
+    /// The one that adds a column to the key.
+    Column,
+    /// A foreign key's `ON DELETE`.
+    OnDelete,
+    /// A foreign key's `ON UPDATE`.
+    OnUpdate,
+}
+
+/// The constraint or index the dialog is filling in.
+///
+/// A working copy, so that Cancel leaves the staging as it was: nothing is
+/// staged until OK. The name and a reference's two text fields are
+/// [`StructPane::key_fields`].
+#[derive(Clone, Debug, PartialEq)]
+struct KeyEditor {
+    /// Which list it goes in.
+    list: KeyList,
+    /// The row it edits, or `None` for a new one.
+    row: Option<KeyRow>,
+    /// The kind, for a constraint.
+    kind: NewConstraintKind,
+    /// `UNIQUE`, for an index.
+    unique: bool,
+    /// The columns, in key order — which the list in the dialog shows and the
+    /// arrows beside each change.
+    columns: Vec<String>,
+    /// A foreign key's `ON DELETE`, `None` for the server's default.
+    on_delete: Option<ReferentialAction>,
+    /// A foreign key's `ON UPDATE`, `None` for the default.
+    on_update: Option<ReferentialAction>,
+    /// The dropdown that is open, if one is.
+    menu: Option<KeyMenu>,
 }
 
 /// One table's structure, and whatever is staged against it.
@@ -242,19 +356,19 @@ pub struct StructPane {
     default_input: Entity<TextInput>,
     /// The table's new bare name — or, in [`Mode::Create`], its name.
     rename_input: Entity<TextInput>,
-    /// The kind of the constraint the create-mode form is filling in.
-    constraint_kind: NewConstraintKind,
-    /// The columns it covers, in the order they were ticked, which is the
-    /// key's own order.
-    constraint_columns: Vec<String>,
-    /// Its optional name, the table it references and the columns on the other
-    /// side of that reference.
+    /// The constraint row the toolbar under that list acts on.
+    selected_constraint: Option<KeyRow>,
+    /// The index row the toolbar under that list acts on.
+    selected_index: Option<KeyRow>,
+    /// The dialog that adds or edits a constraint or an index, while it is up.
+    editor: Option<KeyEditor>,
+    /// The dialog's three fields: the name, and a foreign key's referenced
+    /// table and columns.
     ///
-    /// Unwatched, unlike the four above: a constraint is added whole when the
-    /// button is pressed, so these are read once at that moment rather than
-    /// staged per keystroke. That is also why one form serves every constraint
-    /// — there is no selection to move and nothing to refill.
-    constraint_fields: [Entity<TextInput>; 3],
+    /// Read when OK is pressed rather than staged per keystroke — the dialog
+    /// is a working copy — and observed only so that OK lights up once what
+    /// it needs has been typed.
+    key_fields: [Entity<TextInput>; 3],
     /// What was last *put into* the four fields, or last read out of them.
     ///
     /// The guard that keeps refilling the form from staging an edit nobody
@@ -268,8 +382,8 @@ pub struct StructPane {
     filled: [String; 3],
     /// The same guard for the rename field.
     filled_rename: String,
-    /// Keeps the four field observations alive for as long as the pane.
-    _watch: [Subscription; 4],
+    /// Keeps the field observations alive for as long as the pane.
+    _watch: Vec<Subscription>,
     /// The generation of the newest load. Every delivery carries one, and one
     /// that is not this is an answer a later load has already replaced.
     ///
@@ -349,16 +463,16 @@ impl StructPane {
         let type_input = field(cx, tab::TYPE);
         let default_input = field(cx, tab::DEFAULT);
         let rename_input = field(cx, tab::RENAME);
-        let constraint_fields = [
-            field(cx, tab::CONSTRAINT),
-            field(cx, tab::CONSTRAINT + 1),
-            field(cx, tab::CONSTRAINT + 2),
+        let key_fields = [
+            field(cx, tab::KEY),
+            field(cx, tab::KEY + 1),
+            field(cx, tab::KEY + 2),
         ];
 
         // Observed rather than left alone: a `TextInput` emits nothing, so the
         // only way a keystroke reaches the staging buffer is for the pane to
         // watch the entity and read it back.
-        let watch = [
+        let mut watch = vec![
             Self::watch(&name_input, ColumnField::Name, cx),
             Self::watch(&type_input, ColumnField::Type, cx),
             Self::watch(&default_input, ColumnField::Default, cx),
@@ -367,6 +481,11 @@ impl StructPane {
                 pane.renamed(typed, cx);
             }),
         ];
+        watch.extend(
+            key_fields
+                .iter()
+                .map(|input| cx.observe(input, |_pane, _input, cx| cx.notify())),
+        );
 
         Self {
             target,
@@ -383,9 +502,10 @@ impl StructPane {
             type_input,
             default_input,
             rename_input,
-            constraint_kind: NewConstraintKind::default(),
-            constraint_columns: Vec::new(),
-            constraint_fields,
+            selected_constraint: None,
+            selected_index: None,
+            editor: None,
+            key_fields,
             filled: Default::default(),
             filled_rename: String::new(),
             _watch: watch,
@@ -524,7 +644,7 @@ impl StructPane {
     /// Whether the pane has a sheet of its own up — the batch preview — which
     /// the window's shortcuts must not act behind.
     pub fn modal_open(&self) -> bool {
-        self.preview.is_some()
+        self.preview.is_some() || self.editor.is_some()
     }
 
     /// Says, in the pane itself, why the gesture that was just tried is being
@@ -572,12 +692,12 @@ impl StructPane {
 
     /// Every field of the pane, for the focus question only.
     ///
-    /// The create-mode form's three are in here as well as the four that are
-    /// always drawn: a focus left on a field of a tab that has stopped being
-    /// rendered swallows every shortcut in the window, and which mode the pane
-    /// was in when it happened makes no difference to that.
+    /// The key dialog's three are in here as well as the four column and
+    /// name fields: a focus left on a field of a tab that has stopped being
+    /// rendered swallows every shortcut in the window, whichever block the
+    /// field was in.
     fn fields(&self) -> [&Entity<TextInput>; 7] {
-        let [name, references, referenced] = &self.constraint_fields;
+        let [name, references, referenced] = &self.key_fields;
         [
             &self.name_input,
             &self.type_input,
@@ -639,9 +759,12 @@ impl StructPane {
         self.select(None, cx);
 
         let target = self.target.clone();
+        let dialect = self.dialect;
         cx.spawn(async move |pane, cx| {
             let outcome = cx
-                .background_spawn(async move { load_structure(session.session(), &target) })
+                .background_spawn(
+                    async move { load_structure(session.session(), &target, &dialect) },
+                )
                 .await;
             pane.update(cx, |pane, cx| pane.deliver(generation, outcome, cx))
                 .ok();
@@ -661,9 +784,13 @@ impl StructPane {
             // A superseded load's answer, and one nothing on screen is keyed to.
             return;
         }
-        // Whatever was staged was staged against the structure being replaced.
+        // Whatever was staged was staged against the structure being replaced,
+        // and every row a selection points at is a row of that structure.
         self.edits.clear();
         self.selected = None;
+        self.selected_constraint = None;
+        self.selected_index = None;
+        self.editor = None;
         self.load = match outcome {
             Ok(structure) => Load::Ready(Box::new(structure)),
             Err(message) => Load::Failed(SharedString::from(message)),
@@ -882,98 +1009,377 @@ impl StructPane {
         cx.notify();
     }
 
-    /// Marks a constraint to be dropped, or takes the mark off.
-    fn toggle_constraint_drop(&mut self, index: usize, cx: &mut Context<Self>) {
-        if self.read_only {
-            return;
+    /// Selects a row of the constraint list or of the index list, for the
+    /// toolbar under it.
+    fn select_key(&mut self, list: KeyList, row: Option<KeyRow>, cx: &mut Context<Self>) {
+        match list {
+            KeyList::Constraints => self.selected_constraint = row,
+            KeyList::Indexes => self.selected_index = row,
         }
-        self.edits.toggle_constraint_drop(index);
         cx.notify();
     }
 
-    /// Which of the three the create-mode form is filling in.
-    ///
-    /// The column list survives the change and the two reference fields do
-    /// not stop existing either — they are simply not drawn on the two kinds
-    /// that have no other side — so a user who picked the columns and then
-    /// realized it was a unique constraint keeps the work.
-    fn set_constraint_kind(&mut self, kind: NewConstraintKind, cx: &mut Context<Self>) {
-        if self.read_only {
-            return;
+    /// The selected row of `list`.
+    fn selected_key(&self, list: KeyList) -> Option<KeyRow> {
+        match list {
+            KeyList::Constraints => self.selected_constraint,
+            KeyList::Indexes => self.selected_index,
         }
-        self.constraint_kind = kind;
-        cx.notify();
     }
 
-    /// Puts a column into the constraint being filled in, or takes it out.
+    /// Whether **Add…** can open the dialog for `list`.
     ///
-    /// Appended rather than inserted in column order: `PRIMARY KEY (a, b)` and
-    /// `PRIMARY KEY (b, a)` are two different indexes, so the order they were
-    /// ticked in is the one thing here that carries the user's intent.
-    fn toggle_constraint_column(&mut self, column: &str, cx: &mut Context<Self>) {
-        if self.read_only {
-            return;
-        }
-        match self
-            .constraint_columns
-            .iter()
-            .position(|held| held == column)
-        {
-            Some(at) => {
-                self.constraint_columns.remove(at);
+    /// An index can be made on every product. A constraint can be written into
+    /// any `CREATE TABLE`, and added to a table that exists where the product
+    /// has an `ALTER` for it — not SQLite.
+    fn can_add_key(&self, list: KeyList) -> bool {
+        self.read_only_reason().is_none()
+            && match list {
+                KeyList::Constraints => {
+                    self.mode == Mode::Create || adds_constraints(&self.dialect)
+                }
+                KeyList::Indexes => true,
             }
-            None => self.constraint_columns.push(column.to_string()),
-        }
-        cx.notify();
     }
 
-    /// Stages the constraint the form is holding, and empties the form.
+    /// Whether **Edit…** can open the dialog over `row`.
     ///
-    /// Nothing here judges what was filled in. A key over no columns and a
-    /// foreign key with no table to point at are both refusals the generator
-    /// makes in a sentence that names the constraint, and they arrive in the
-    /// statements block the moment the row is added — which is where every
-    /// other refusal in this pane is read.
-    fn add_constraint(&mut self, cx: &mut Context<Self>) {
-        if self.read_only {
-            return;
+    /// A row being added always can. One the catalog reported is edited as a
+    /// drop and an add, so a constraint needs a product that does both, and
+    /// neither a check constraint — which the dialog does not write — nor a
+    /// row marked to be dropped can be edited.
+    fn can_edit_key(&self, list: KeyList, row: KeyRow) -> bool {
+        if self.read_only_reason().is_some() {
+            return false;
         }
-        let [name, references, referenced_columns] = &self.constraint_fields;
-        let draft = ConstraintDraft {
-            kind: self.constraint_kind,
-            name: name.read(cx).content().to_string(),
-            columns: self.constraint_columns.clone(),
-            references: references.read(cx).content().to_string(),
-            referenced_columns: referenced_columns.read(cx).content().to_string(),
+        let Some(structure) = self.structure() else {
+            return false;
         };
-        self.edits.add_constraint(draft);
-        self.clear_constraint_form(cx);
-        cx.notify();
-    }
-
-    /// Empties the create-mode constraint form: its three fields and its ticks.
-    ///
-    /// The kind is left where it was, because it is the one part of a
-    /// constraint that a second one is likely to share: two unique constraints
-    /// in a row is ordinary and two of *anything* on the same columns is not.
-    fn clear_constraint_form(&mut self, cx: &mut Context<Self>) {
-        self.constraint_columns.clear();
-        for input in self.constraint_fields.clone() {
-            input.update(cx, |input, cx| input.set_content(String::new(), cx));
+        match (list, row) {
+            (KeyList::Constraints, KeyRow::Added(position)) => {
+                position < self.edits.added_constraints().len()
+            }
+            (KeyList::Indexes, KeyRow::Added(position)) => {
+                position < self.edits.added_indexes().len()
+            }
+            (KeyList::Constraints, KeyRow::Loaded(index)) => {
+                !self.edits.is_constraint_dropped(index)
+                    && self.edits.constraint_draft(structure, index).is_some()
+                    && drops_constraints(&self.dialect)
+                    && adds_constraints(&self.dialect)
+            }
+            (KeyList::Indexes, KeyRow::Loaded(index)) => {
+                index < structure.indexes.len() && !self.edits.is_index_dropped(index)
+            }
         }
     }
 
-    /// Takes a staged constraint back off the list.
+    /// Whether the third button can drop, keep or remove `row`.
+    fn can_drop_key(&self, list: KeyList, row: KeyRow) -> bool {
+        self.read_only_reason().is_none()
+            && match (list, row) {
+                (KeyList::Constraints, KeyRow::Loaded(_)) => drops_constraints(&self.dialect),
+                _ => true,
+            }
+    }
+
+    /// Opens the dialog over `row`, or over a new constraint or index when it
+    /// is `None`, filled from what the row says now.
+    fn open_key_editor(&mut self, list: KeyList, row: Option<KeyRow>, cx: &mut Context<Self>) {
+        let allowed = match row {
+            Some(row) => self.can_edit_key(list, row),
+            None => self.can_add_key(list),
+        };
+        let Some(structure) = self.structure().filter(|_| allowed) else {
+            return;
+        };
+        let (editor, texts) = match list {
+            KeyList::Constraints => {
+                let draft = match row {
+                    Some(KeyRow::Loaded(index)) => self.edits.constraint_draft(structure, index),
+                    Some(KeyRow::Added(position)) => {
+                        self.edits.added_constraints().get(position).cloned()
+                    }
+                    None => Some(ConstraintDraft {
+                        kind: self.default_constraint_kind(structure),
+                        ..ConstraintDraft::default()
+                    }),
+                };
+                let Some(draft) = draft else {
+                    return;
+                };
+                (
+                    KeyEditor {
+                        list,
+                        row,
+                        kind: draft.kind,
+                        unique: false,
+                        columns: draft.columns,
+                        on_delete: draft.on_delete,
+                        on_update: draft.on_update,
+                        menu: None,
+                    },
+                    [draft.name, draft.references, draft.referenced_columns],
+                )
+            }
+            KeyList::Indexes => {
+                let draft = match row {
+                    Some(KeyRow::Loaded(index)) => self.edits.index_draft(structure, index),
+                    Some(KeyRow::Added(position)) => {
+                        self.edits.added_indexes().get(position).cloned()
+                    }
+                    None => Some(IndexDraft::default()),
+                };
+                let Some(draft) = draft else {
+                    return;
+                };
+                (
+                    KeyEditor {
+                        list,
+                        row,
+                        kind: NewConstraintKind::default(),
+                        unique: draft.unique,
+                        columns: draft.columns,
+                        on_delete: None,
+                        on_update: None,
+                        menu: None,
+                    },
+                    [draft.name, String::new(), String::new()],
+                )
+            }
+        };
+        for (input, text) in self.key_fields.clone().into_iter().zip(texts) {
+            input.update(cx, |input, cx| input.set_content(text, cx));
+        }
+        if let Some(row) = row {
+            self.select_key(list, Some(row), cx);
+        }
+        self.editor = Some(editor);
+        cx.notify();
+    }
+
+    /// A new constraint's kind: a primary key while the table has none, and
+    /// otherwise a unique constraint, which is the next most common thing to
+    /// add.
+    fn default_constraint_kind(&self, structure: &Structure) -> NewConstraintKind {
+        let has_key = structure
+            .constraints
+            .iter()
+            .enumerate()
+            .any(|(index, constraint)| {
+                constraint.kind == ConstraintKind::PrimaryKey
+                    && !self.edits.is_constraint_dropped(index)
+            })
+            || self
+                .edits
+                .added_constraints()
+                .iter()
+                .any(|draft| draft.kind == NewConstraintKind::PrimaryKey);
+        if has_key {
+            NewConstraintKind::Unique
+        } else {
+            NewConstraintKind::PrimaryKey
+        }
+    }
+
+    /// Changes the dialog's working copy, and draws it again.
+    fn edit_key(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut KeyEditor)) {
+        if let Some(editor) = &mut self.editor {
+            change(editor);
+            cx.notify();
+        }
+    }
+
+    /// Whether the dialog holds enough for OK: a column at least, an index's
+    /// name — which every product but PostgreSQL requires — and a foreign
+    /// key's referenced table.
+    fn key_editor_ready(&self, cx: &App) -> bool {
+        let Some(editor) = &self.editor else {
+            return false;
+        };
+        let filled = |at: usize| !self.key_fields[at].read(cx).content().trim().is_empty();
+        !editor.columns.is_empty()
+            && match editor.list {
+                KeyList::Indexes => filled(0),
+                KeyList::Constraints => editor.kind != NewConstraintKind::ForeignKey || filled(1),
+            }
+    }
+
+    /// Stages what the dialog holds and closes it.
     ///
-    /// The only edit one has: a constraint is four short fields, and re-typing
-    /// them is quicker than a second selection state would be to use or to
-    /// explain.
-    fn remove_added_constraint(&mut self, position: usize, cx: &mut Context<Self>) {
-        if self.read_only {
+    /// A new row is added, a row being added is replaced, and a row the
+    /// catalog reported is edited — staged as its drop and the add of what
+    /// the dialog holds — or, when the dialog holds what was read, left alone.
+    fn confirm_key_editor(&mut self, cx: &mut Context<Self>) {
+        if self.read_only || !self.key_editor_ready(cx) {
             return;
         }
-        self.edits.remove_added_constraint(position);
+        let Some(editor) = self.editor.take() else {
+            return;
+        };
+        let [name, references, referenced] = self
+            .key_fields
+            .clone()
+            .map(|input| input.read(cx).content().trim().to_string());
+        let Load::Ready(structure) = &self.load else {
+            return;
+        };
+        match editor.list {
+            KeyList::Constraints => {
+                let foreign = editor.kind == NewConstraintKind::ForeignKey;
+                let draft = ConstraintDraft {
+                    kind: editor.kind,
+                    name,
+                    columns: editor.columns,
+                    references: if foreign { references } else { String::new() },
+                    referenced_columns: if foreign { referenced } else { String::new() },
+                    on_delete: editor.on_delete.filter(|_| foreign),
+                    on_update: editor.on_update.filter(|_| foreign),
+                };
+                match editor.row {
+                    None => {
+                        let position = self.edits.add_constraint(draft);
+                        self.selected_constraint = Some(KeyRow::Added(position));
+                    }
+                    Some(KeyRow::Added(position)) => {
+                        self.edits.set_added_constraint(position, draft);
+                    }
+                    Some(KeyRow::Loaded(index)) => {
+                        self.edits.replace_constraint(structure, index, draft);
+                    }
+                }
+            }
+            KeyList::Indexes => {
+                let draft = IndexDraft {
+                    name,
+                    columns: editor.columns,
+                    unique: editor.unique,
+                };
+                match editor.row {
+                    None => {
+                        let position = self.edits.add_index(draft);
+                        self.selected_index = Some(KeyRow::Added(position));
+                    }
+                    Some(KeyRow::Added(position)) => self.edits.set_added_index(position, draft),
+                    Some(KeyRow::Loaded(index)) => {
+                        self.edits.replace_index(structure, index, draft);
+                    }
+                }
+            }
+        }
         cx.notify();
+    }
+
+    /// Closes the dialog and stages nothing.
+    fn cancel_key_editor(&mut self, cx: &mut Context<Self>) {
+        self.editor = None;
+        cx.notify();
+    }
+
+    /// The third button: marks the selected row the catalog reported to be
+    /// dropped or takes the mark off, or takes a row being added back off the
+    /// list.
+    fn drop_key(&mut self, list: KeyList, cx: &mut Context<Self>) {
+        let Some(row) = self.selected_key(list) else {
+            return;
+        };
+        if !self.can_drop_key(list, row) {
+            return;
+        }
+        match (list, row) {
+            (KeyList::Constraints, KeyRow::Loaded(index)) => {
+                self.edits.toggle_constraint_drop(index);
+            }
+            (KeyList::Constraints, KeyRow::Added(position)) => {
+                self.edits.remove_added_constraint(position);
+                self.selected_constraint = None;
+            }
+            (KeyList::Indexes, KeyRow::Loaded(index)) => {
+                self.edits.toggle_index_drop(index);
+            }
+            (KeyList::Indexes, KeyRow::Added(position)) => {
+                self.edits.remove_added_index(position);
+                self.selected_index = None;
+            }
+        }
+        cx.notify();
+    }
+
+    /// Moves the selected column one place toward either end of the table.
+    ///
+    /// The selection goes with it: a moved column keeps its slot, so the form
+    /// stays on the column it was filled from.
+    fn move_selected(&mut self, toward: Toward, cx: &mut Context<Self>) {
+        if self.read_only || self.move_refusal().is_some() {
+            return;
+        }
+        let (Some(selected), Load::Ready(structure)) = (self.selected, &self.load) else {
+            return;
+        };
+        if self.edits.move_column(structure, selected.slot(), toward) {
+            cx.notify();
+        }
+    }
+
+    /// Why the selected column cannot be moved on this product, or `None`
+    /// when it can.
+    ///
+    /// A table being created can always be ordered — the order is that of its
+    /// `CREATE TABLE` — and one that exists only where the product has a
+    /// statement for a move. On a product that restates a column to move it,
+    /// the server's own clause for every column is wanted too, since restating
+    /// one without it would drop what the pane does not show.
+    fn move_refusal(&self) -> Option<SharedString> {
+        if self.mode == Mode::Create {
+            return None;
+        }
+        if !moves_columns(&self.dialect) {
+            return Some(ts!("struct.no_column_move", dialect = self.dialect.name()));
+        }
+        let unread = self.structure().is_some_and(|structure| {
+            restates_to_move(&self.dialect)
+                && structure
+                    .columns
+                    .iter()
+                    .any(|column| column.definition.is_none())
+        });
+        unread.then(|| ts!("struct.no_column_definition"))
+    }
+
+    /// Whether the header's drop button can be pressed at all.
+    ///
+    /// A table that exists, on a session that is still there and may write,
+    /// with nothing out on it. Staged edits do not gray it out: they refuse it
+    /// with a line saying why, the way a reload is refused.
+    fn can_drop(&self) -> bool {
+        self.mode == Mode::Alter
+            && self.read_only_reason().is_none()
+            && self.session.is_some()
+            && !self.is_loading()
+            && !self.applying
+    }
+
+    /// Asks the workspace to drop the table.
+    ///
+    /// Nothing here writes or sends the statement. A drop is the explorer's
+    /// command, with the confirmation that shows the statement and wants the
+    /// table's name typed back before it runs, and a second copy of that in
+    /// this pane would be a second place to keep right. The workspace closes
+    /// this tab once the table is gone.
+    ///
+    /// Refused while anything is staged, with the line a reload is refused
+    /// with: the edits would go with the table, and the user should be the
+    /// one to throw them away.
+    pub(crate) fn request_drop(&mut self, cx: &mut Context<Self>) {
+        if !self.can_drop() {
+            return;
+        }
+        if self.has_pending_edits() {
+            self.notice = Some(Notice::warn(ts!("struct.discard_first")));
+            cx.notify();
+            return;
+        }
+        cx.emit(StructPaneEvent::DropRequested(self.target.clone()));
     }
 
     /// Throws away everything staged.
@@ -987,7 +1393,9 @@ impl StructPane {
         // Nothing is left to be unfinished, so the question of whether to say
         // so goes back to where it started.
         self.apply_asked = false;
-        self.clear_constraint_form(cx);
+        self.selected_constraint = None;
+        self.selected_index = None;
+        self.editor = None;
         self.fill_rename(cx);
         self.select(None, cx);
     }
@@ -1132,15 +1540,22 @@ impl StructPane {
     /// constraint table starts offering drops — and the reading that comes back
     /// is what proves the server stored the shape that was asked for.
     ///
-    /// **A create that fails keeps its staging**, which is where this parts
-    /// company with the paragraph above and with an alter's own failure. The
-    /// reason an alter discards is that the statements before the one that
-    /// failed are committed, so the catalog has moved out from under indices
-    /// the staging holds. A create is one statement: if it failed, nothing ran,
-    /// nothing was committed, the snapshot is the same empty one it always was
-    /// and the staging is still describing exactly the table the user is trying
-    /// to make. Throwing away a table definition because a type had a typo in
-    /// it would be destroying the work for the reason it was worth keeping.
+    /// **A create whose `CREATE TABLE` fails keeps its staging**, which is
+    /// where this parts company with the paragraph above and with an alter's
+    /// own failure. The reason an alter discards is that the statements before
+    /// the one that failed are committed, so the catalog has moved out from
+    /// under indices the staging holds. The `CREATE TABLE` is a create's first
+    /// statement: if it failed, nothing ran, nothing was committed, the
+    /// snapshot is the same empty one it always was and the staging is still
+    /// describing exactly the table the user is trying to make. Throwing away
+    /// a table definition because a type had a typo in it would be destroying
+    /// the work for the reason it was worth keeping.
+    ///
+    /// The `CREATE INDEX`es that follow it are the other case. Once the table
+    /// statement is committed the table exists, and a create sent again would
+    /// be refused for that alone — so a batch that stopped at an index ends
+    /// the way a create that succeeded does, in the editor for the table it
+    /// made, with the stopped index said in red like any alter's.
     fn applied(
         &mut self,
         generation: u64,
@@ -1156,8 +1571,14 @@ impl StructPane {
             return;
         }
         // The name the batch was sent with, read before the discard that
-        // throws it away — and only on the ending that means the server has it.
-        if outcome.is_ok()
+        // throws it away — and only on the endings that mean the server has
+        // it: the whole batch, or the `CREATE TABLE` at its head and some of
+        // the indexes after it.
+        let made = match &outcome {
+            Ok(_) => true,
+            Err(failure) => failure.committed > 0,
+        };
+        if made
             && self.mode == Mode::Create
             && let Some(name) = self.edits.rename_to()
         {
@@ -1165,7 +1586,7 @@ impl StructPane {
             self.mode = Mode::Alter;
             cx.emit(StructPaneEvent::Created(self.target.clone()));
         }
-        let stale = outcome.is_ok() || self.mode == Mode::Alter;
+        let stale = made || self.mode == Mode::Alter;
         if stale {
             // Cleared before the reload, not after: `refresh` refuses while
             // anything is staged.
@@ -1336,15 +1757,29 @@ impl StructPane {
                         this.update(cx, |pane, cx| pane.discard(cx));
                     })
             })
-            .child(
+            .child({
+                let this = this.clone();
                 Button::new("struct-refresh", ts!("struct.refresh"))
                     .compact()
                     .variant(ButtonVariant::Secondary)
                     .disabled(loading)
                     .on_click(move |_, _window, cx| {
                         this.update(cx, |pane, cx| pane.refresh(cx));
-                    }),
-            )
+                    })
+            })
+            // The explorer's own label, because it opens the explorer's own
+            // question; see `request_drop`.
+            .when(self.mode == Mode::Alter, |header| {
+                header.child(
+                    Button::new("struct-drop-table", ts!("menu.drop_table"))
+                        .compact()
+                        .variant(ButtonVariant::Danger)
+                        .disabled(!self.can_drop())
+                        .on_click(move |_, _window, cx| {
+                            this.update(cx, |pane, cx| pane.request_drop(cx));
+                        }),
+                )
+            })
     }
 
     /// The one line that says why nothing here can be staged.
@@ -1402,8 +1837,8 @@ impl StructPane {
             )
     }
 
-    /// The four blocks: the columns, the form, the constraints, the name — and
-    /// the statements they add up to.
+    /// The five blocks: the columns, the form, the constraints, the indexes,
+    /// the name — and the statements they add up to.
     ///
     /// The name block moves to the front in [`Mode::Create`] and stays at the
     /// back in [`Mode::Alter`], which is the same rule read twice: it goes
@@ -1424,13 +1859,16 @@ impl StructPane {
             .children(creating.then(|| self.render_name(chrome, cx)))
             .child(self.render_columns(structure, chrome, cx))
             .child(self.render_editor(chrome, cx))
-            .child(self.render_constraints(structure, chrome, cx))
+            .child(self.render_keys(KeyList::Constraints, structure, chrome, cx))
+            .child(self.render_keys(KeyList::Indexes, structure, chrome, cx))
             .children((!creating).then(|| self.render_name(chrome, cx)))
             .children(self.render_statements(chrome, cx))
             .into_any_element()
     }
 
-    /// The columns: one row per snapshot column, then one per added column.
+    /// The columns: a row per snapshot column and per added column, in the
+    /// staged order — the snapshot's and then the added ones until something
+    /// is moved.
     ///
     /// A dropped row is struck through and stays where it is rather than
     /// vanishing, for §7.9's reason: a row that disappears when it is marked
@@ -1444,93 +1882,19 @@ impl StructPane {
         let this = cx.entity();
         let writable = self.read_only_reason().is_none();
 
-        let rows = (0..structure.columns.len()).map(|index| {
-            let draft = self.edits.draft(structure, index);
-            let dropped = self.edits.is_column_dropped(index);
-            let state = if dropped {
-                ts!("struct.state_dropped")
-            } else if self.edits.is_column_changed(index) {
-                ts!("struct.state_changed")
-            } else {
-                NOTHING
-            };
-            let label = if dropped {
-                ts!("struct.keep")
-            } else {
-                ts!("struct.drop")
-            };
-            let selector = this.clone();
-            let dropper = this.clone();
-            // The row's *index* in the id, never its name: an element id that
-            // changed while a name was being retyped would make gpui treat the
-            // row as a new one on every keystroke.
-            self.row(
-                ("struct-column", index),
-                &draft,
-                state,
-                dropped,
-                self.selected == Some(Selection::Column(index)),
-                index % 2 == 1,
-                chrome,
-                move |_window, cx| {
-                    selector.update(cx, |pane, cx| {
-                        pane.select(Some(Selection::Column(index)), cx);
-                    });
-                },
-                cx,
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .w(rugpui::scaled(84., cx))
-                    .px(px(4.))
-                    .children(writable.then(|| {
-                        Button::new(("struct-drop", index), label)
-                            .variant(ButtonVariant::Secondary)
-                            .on_click(move |_, _window, cx| {
-                                dropper.update(cx, |pane, cx| pane.toggle_drop(index, cx));
-                            })
-                    })),
-            )
-        });
-
-        let added = self
-            .edits
-            .added()
-            .iter()
-            .enumerate()
-            .map(|(position, draft)| {
-                let selector = this.clone();
-                let remover = this.clone();
-                self.row(
-                    ("struct-added", position),
-                    draft,
-                    ts!("struct.state_added"),
-                    false,
-                    self.selected == Some(Selection::Added(position)),
-                    (structure.columns.len() + position) % 2 == 1,
-                    chrome,
-                    move |_window, cx| {
-                        selector.update(cx, |pane, cx| {
-                            pane.select(Some(Selection::Added(position)), cx);
-                        });
-                    },
-                    cx,
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .w(rugpui::scaled(84., cx))
-                        .px(px(4.))
-                        .children(writable.then(|| {
-                            Button::new(("struct-remove", position), ts!("struct.remove"))
-                                .variant(ButtonVariant::Secondary)
-                                .on_click(move |_, _window, cx| {
-                                    remover.update(cx, |pane, cx| pane.remove_added(position, cx));
-                                })
-                        })),
-                )
+        let order = self.edits.column_order(structure);
+        let mut drawn = Vec::with_capacity(order.len());
+        for (place, slot) in order.into_iter().enumerate() {
+            drawn.push(match slot {
+                ColumnSlot::Existing(index) if index < structure.columns.len() => {
+                    self.existing_row(structure, index, place, writable, chrome, cx)
+                }
+                ColumnSlot::Added(position) if position < self.edits.added().len() => {
+                    self.added_row(position, place, writable, chrome, cx)
+                }
+                _ => continue,
             });
+        }
 
         let adder = this.clone();
         let add = writable.then(|| {
@@ -1565,13 +1929,117 @@ impl StructPane {
                     )
                     .child(div().flex_none().w(rugpui::scaled(84., cx))),
                 )
-                .children(rows)
-                .children(added)
+                .children(drawn)
                 .child(div().flex().flex_row().pt(px(6.)).children(add)),
             chrome,
             cx,
         )
         .into_any_element()
+    }
+
+    /// One of the snapshot's rows, drawn `place`th: its values as staged, and
+    /// its drop toggle.
+    fn existing_row(
+        &self,
+        structure: &Structure,
+        index: usize,
+        place: usize,
+        writable: bool,
+        chrome: &Theme,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        let this = cx.entity();
+        let draft = self.edits.draft(structure, index);
+        let dropped = self.edits.is_column_dropped(index);
+        let state = if dropped {
+            ts!("struct.state_dropped")
+        } else if self.edits.is_column_changed(index) {
+            ts!("struct.state_changed")
+        } else {
+            NOTHING
+        };
+        let label = if dropped {
+            ts!("struct.keep")
+        } else {
+            ts!("struct.drop")
+        };
+        let selector = this.clone();
+        let dropper = this.clone();
+        // The row's *index* in the id, never its name or its place: an
+        // element id that changed while a name was being retyped, or a
+        // column moved, would make gpui treat the row as a new one.
+        self.row(
+            ("struct-column", index),
+            &draft,
+            state,
+            dropped,
+            self.selected == Some(Selection::Column(index)),
+            place % 2 == 1,
+            chrome,
+            move |_window, cx| {
+                selector.update(cx, |pane, cx| {
+                    pane.select(Some(Selection::Column(index)), cx);
+                });
+            },
+            cx,
+        )
+        .child(
+            div()
+                .flex_none()
+                .w(rugpui::scaled(84., cx))
+                .px(px(4.))
+                .children(writable.then(|| {
+                    Button::new(("struct-drop", index), label)
+                        .variant(ButtonVariant::Secondary)
+                        .on_click(move |_, _window, cx| {
+                            dropper.update(cx, |pane, cx| pane.toggle_drop(index, cx));
+                        })
+                })),
+        )
+    }
+
+    /// One of the rows being added, drawn `place`th, and the button that
+    /// takes it back off the list.
+    fn added_row(
+        &self,
+        position: usize,
+        place: usize,
+        writable: bool,
+        chrome: &Theme,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        let this = cx.entity();
+        let selector = this.clone();
+        let remover = this.clone();
+        let draft = self.edits.added()[position].clone();
+        self.row(
+            ("struct-added", position),
+            &draft,
+            ts!("struct.state_added"),
+            false,
+            self.selected == Some(Selection::Added(position)),
+            place % 2 == 1,
+            chrome,
+            move |_window, cx| {
+                selector.update(cx, |pane, cx| {
+                    pane.select(Some(Selection::Added(position)), cx);
+                });
+            },
+            cx,
+        )
+        .child(
+            div()
+                .flex_none()
+                .w(rugpui::scaled(84., cx))
+                .px(px(4.))
+                .children(writable.then(|| {
+                    Button::new(("struct-remove", position), ts!("struct.remove"))
+                        .variant(ButtonVariant::Secondary)
+                        .on_click(move |_, _window, cx| {
+                            remover.update(cx, |pane, cx| pane.remove_added(position, cx));
+                        })
+                })),
+        )
     }
 
     /// One column row, up to the button at the end of it.
@@ -1681,6 +2149,7 @@ impl StructPane {
                                 }),
                         ),
                 )
+                .children(writable.then(|| self.render_move(chrome, cx)))
                 .when(!writable, |form| form.opacity(0.6)),
             chrome,
             cx,
@@ -1688,305 +2157,667 @@ impl StructPane {
         .into_any_element()
     }
 
-    /// The constraints: the ones the catalog reported, the ones being added,
-    /// and — in [`Mode::Create`] — the form that adds one.
+    /// The selected column's two move buttons, or the line saying why there
+    /// are none.
     ///
-    /// The two lists are drawn one after the other rather than switched
-    /// between, because in each mode the other one is empty: an alter can only
-    /// drop and a create has nothing read to drop. That is the same trick the
-    /// column table has already been playing with its snapshot rows and its
-    /// added ones.
+    /// The line rather than nothing, for §7.8's reason, and only for a table
+    /// that exists: the order of a table being created is the order of its
+    /// `CREATE TABLE`, which every product takes. A button is disabled at the
+    /// end it points to, and for a dropped column, which goes nowhere.
+    fn render_move(&self, chrome: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(reason) = self.move_refusal() {
+            return div()
+                .text_size(rugpui::TextSize::Xs.size(cx))
+                .text_color(chrome.text_muted)
+                .child(reason)
+                .into_any_element();
+        }
+        let movable = |toward| match (self.selected, self.structure()) {
+            (Some(selected), Some(structure)) => {
+                self.edits.can_move(structure, selected.slot(), toward)
+            }
+            _ => false,
+        };
+        let buttons = [
+            (
+                "struct-move-up",
+                ts!("struct.move_up"),
+                Toward::Front,
+                tab::MOVE,
+            ),
+            (
+                "struct-move-down",
+                ts!("struct.move_down"),
+                Toward::Back,
+                tab::MOVE + 1,
+            ),
+        ]
+        .map(|(id, label, toward, tab_index)| {
+            let this = cx.entity();
+            Button::new(id, label)
+                .variant(ButtonVariant::Secondary)
+                .disabled(!movable(toward))
+                .tab_index(tab_index)
+                .on_click(move |_, _window, cx| {
+                    this.update(cx, |pane, cx| pane.move_selected(toward, cx));
+                })
+        });
+        div()
+            .flex()
+            .flex_row()
+            .gap(px(8.))
+            .children(buttons)
+            .into_any_element()
+    }
+
+    /// The constraints or the indexes: one row per entry the catalog
+    /// reported and per entry being added, and a toolbar under them.
     ///
-    /// The drop toggle is drawn disabled where the dialect cannot drop a
-    /// constraint at all rather than left out, and a line underneath says which
-    /// product and why: §7.8's rule that a surface documents itself, and the
-    /// same sentence the generator would have refused with.
-    fn render_constraints(
+    /// The shape every DDL tool gives these lists: pick a row, then **Add…**,
+    /// **Edit…** or **Drop** — and a double click edits. The dialog the first
+    /// two open is [`StructPane::render_key_editor`]. A row the catalog
+    /// reported keeps its place when it is marked, struck through, for the
+    /// column table's reason, and says in its last cell what is staged
+    /// against it.
+    ///
+    /// What a product cannot do is said under the toolbar rather than left to
+    /// a button that does nothing: SQLite neither drops nor adds a constraint
+    /// on a table that exists. The indexes no constraint owns are the only
+    /// ones listed, and an index a constraint is built on goes with it.
+    fn render_keys(
         &self,
+        list: KeyList,
         structure: &Structure,
         chrome: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let this = cx.entity();
         let writable = self.read_only_reason().is_none();
-        let droppable = drops_constraints(&self.dialect);
         let creating = self.mode == Mode::Create;
-        let added = self.edits.added_constraints();
+        let selected = self.selected_key(list);
+        let rows = self.key_rows(list, structure);
 
-        let loaded = structure
-            .constraints
-            .iter()
-            .enumerate()
-            .map(|(index, constraint)| {
-                let dropped = self.edits.is_constraint_dropped(index);
-                let this = this.clone();
-                let label = if dropped {
-                    ts!("struct.keep")
-                } else {
-                    ts!("struct.drop")
-                };
-                constraint_row(
-                    kind_name(constraint.kind),
-                    &constraint.name,
-                    SharedString::from(constraint.columns.join(", ")),
-                    dropped,
-                    index % 2 == 1,
-                    chrome,
-                    cx,
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .w(rugpui::scaled(84., cx))
-                        .px(px(4.))
-                        .children(writable.then(|| {
-                            Button::new(("struct-drop-constraint", index), label)
-                                .variant(ButtonVariant::Secondary)
-                                .disabled(!droppable)
-                                .on_click(move |_, _window, cx| {
-                                    this.update(cx, |pane, cx| {
-                                        pane.toggle_constraint_drop(index, cx);
-                                    });
-                                })
-                        })),
-                )
-            });
-
-        let staged = added.iter().enumerate().map(|(position, draft)| {
-            let this = this.clone();
+        let drawn = rows.iter().enumerate().map(|(place, entry)| {
+            let this = cx.entity();
+            let row = entry.row;
+            let id = match (list, row) {
+                (KeyList::Constraints, KeyRow::Loaded(index)) => ("struct-constraint", index),
+                (KeyList::Constraints, KeyRow::Added(position)) => {
+                    ("struct-constraint-new", position)
+                }
+                (KeyList::Indexes, KeyRow::Loaded(index)) => ("struct-index", index),
+                (KeyList::Indexes, KeyRow::Added(position)) => ("struct-index-new", position),
+            };
+            let is_selected = selected == Some(row);
             constraint_row(
-                SharedString::new_static(draft.kind.keyword()),
-                &draft.name,
-                reference_summary(draft),
+                entry.kind.clone(),
+                &entry.name,
+                entry.columns.clone(),
+                entry.struck,
                 false,
-                (structure.constraints.len() + position) % 2 == 1,
                 chrome,
                 cx,
             )
-            .child(
-                div()
-                    .flex_none()
-                    .w(rugpui::scaled(84., cx))
-                    .px(px(4.))
-                    .children(writable.then(|| {
-                        Button::new(("struct-remove-constraint", position), ts!("struct.remove"))
-                            .variant(ButtonVariant::Secondary)
-                            .on_click(move |_, _window, cx| {
-                                this.update(cx, |pane, cx| {
-                                    pane.remove_added_constraint(position, cx);
-                                });
-                            })
-                    })),
-            )
+            .child(cell(entry.state.clone(), true, chrome, cx))
+            .id(id)
+            .tab_index(0)
+            .border_1()
+            .border_color(gpui::transparent_black())
+            .focus(|style| style.border_color(chrome.accent))
+            .cursor_pointer()
+            .when(place % 2 == 1 && !is_selected, |div| div.bg(chrome.surface))
+            .when(is_selected, |div| div.bg(chrome.surface_hover))
+            .on_click(move |event, _window, cx| {
+                let twice = event.click_count() >= 2;
+                this.update(cx, |pane, cx| {
+                    pane.select_key(list, Some(row), cx);
+                    if twice {
+                        pane.open_key_editor(list, Some(row), cx);
+                    }
+                });
+            })
         });
 
-        let listing = if structure.constraints.is_empty() && added.is_empty() {
+        let listing = if rows.is_empty() {
             div()
                 .text_size(rugpui::TextSize::Xs.size(cx))
                 .text_color(chrome.text_muted)
                 .child(ts!("struct.empty"))
+                .into_any_element()
         } else {
             div()
                 .flex()
                 .flex_col()
                 .w_full()
-                .child(
-                    headings(
-                        [
-                            ts!("struct.kind"),
-                            ts!("struct.name"),
-                            ts!("struct.columns"),
-                        ],
-                        chrome,
-                        cx,
-                    )
-                    .child(div().flex_none().w(rugpui::scaled(84., cx))),
-                )
-                .children(loaded)
-                .children(staged)
-                .children((!droppable && !structure.constraints.is_empty()).then(|| {
-                    div()
-                        .pt(px(6.))
-                        .text_size(rugpui::TextSize::Xs.size(cx))
-                        .text_color(chrome.text_muted)
-                        .child(ts!(
-                            "struct.no_constraint_drop",
-                            dialect = self.dialect.name()
-                        ))
-                }))
+                .child(headings(
+                    [
+                        ts!("struct.kind"),
+                        ts!("struct.name"),
+                        ts!("struct.columns"),
+                        ts!("struct.state"),
+                    ],
+                    chrome,
+                    cx,
+                ))
+                .children(drawn)
+                .into_any_element()
         };
 
+        let drop_label = match selected {
+            Some(KeyRow::Added(_)) => ts!("struct.remove"),
+            Some(KeyRow::Loaded(index))
+                if match list {
+                    KeyList::Constraints => self.edits.is_constraint_dropped(index),
+                    KeyList::Indexes => self.edits.is_index_dropped(index),
+                } =>
+            {
+                ts!("struct.keep")
+            }
+            _ => ts!("struct.drop"),
+        };
+        let slot: usize = match list {
+            KeyList::Constraints => 0,
+            KeyList::Indexes => 1,
+        };
+        let toolbar = writable.then(|| {
+            let (adder, editor, dropper) = (cx.entity(), cx.entity(), cx.entity());
+            div()
+                .flex()
+                .flex_row()
+                .gap(px(8.))
+                .child(
+                    Button::new(("struct-key-add", slot), ts!("struct.add_key"))
+                        .variant(ButtonVariant::Secondary)
+                        .disabled(!self.can_add_key(list))
+                        .on_click(move |_, _window, cx| {
+                            adder.update(cx, |pane, cx| pane.open_key_editor(list, None, cx));
+                        }),
+                )
+                .child(
+                    Button::new(("struct-key-edit", slot), ts!("struct.edit_key"))
+                        .variant(ButtonVariant::Secondary)
+                        .disabled(!selected.is_some_and(|row| self.can_edit_key(list, row)))
+                        .on_click(move |_, _window, cx| {
+                            editor.update(cx, |pane, cx| {
+                                let row = pane.selected_key(list);
+                                pane.open_key_editor(list, row, cx);
+                            });
+                        }),
+                )
+                .child(
+                    Button::new(("struct-key-drop", slot), drop_label)
+                        .variant(ButtonVariant::Secondary)
+                        .disabled(!selected.is_some_and(|row| self.can_drop_key(list, row)))
+                        .on_click(move |_, _window, cx| {
+                            dropper.update(cx, |pane, cx| pane.drop_key(list, cx));
+                        }),
+                )
+        });
+
+        let mut notes = Vec::new();
+        if writable && list == KeyList::Constraints {
+            if !drops_constraints(&self.dialect) && !structure.constraints.is_empty() {
+                notes.push(ts!(
+                    "struct.no_constraint_drop",
+                    dialect = self.dialect.name()
+                ));
+            }
+            if !creating && !adds_constraints(&self.dialect) {
+                notes.push(ts!(
+                    "struct.no_constraint_add",
+                    dialect = self.dialect.name()
+                ));
+            }
+        }
+
+        let title = match list {
+            KeyList::Constraints => ts!("struct.constraints"),
+            KeyList::Indexes => ts!("struct.indexes"),
+        };
         let body = div()
             .flex()
             .flex_col()
-            .gap(px(10.))
-            .child(listing)
-            .children(
-                (creating && writable).then(|| self.render_add_constraint(structure, chrome, cx)),
-            );
-
-        section(ts!("struct.constraints"), body, chrome, cx).into_any_element()
-    }
-
-    /// The form that gives a table being created a key or a reference.
-    ///
-    /// The only place a constraint can be born (§7.10): `plan_alter` drops them
-    /// and never adds one, so without this a table made by rudbman could never
-    /// be given a key at all.
-    ///
-    /// Four controls and no more. The kind is three buttons carrying their own
-    /// SQL keywords; the columns are ticked off the columns being defined,
-    /// because a constraint over a column this table does not have is not a
-    /// thing anyone means; the name is optional, and says so, since an unnamed
-    /// constraint is ordinary and the server names it. Only a foreign key draws
-    /// the last two, and those are free text: the pane has no catalog browser
-    /// and §7.10's create path does not want one, so the other side of a
-    /// reference reaches the server as it was typed — which is the rule a
-    /// column's type has followed all along.
-    fn render_add_constraint(
-        &self,
-        structure: &Structure,
-        chrome: &Theme,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let this = cx.entity();
-        let [name, references, referenced_columns] = self.constraint_fields.clone();
-        let candidates = self.constraint_candidates(structure);
-
-        let kinds = NewConstraintKind::ALL
-            .into_iter()
-            .enumerate()
-            .map(|(at, kind)| {
-                let this = this.clone();
-                let chosen = self.constraint_kind == kind;
-                Button::new(
-                    ("struct-constraint-kind", at),
-                    // The SQL keyword, untranslated: it is what the clause under
-                    // the form says.
-                    SharedString::new_static(kind.keyword()),
-                )
-                .variant(if chosen {
-                    ButtonVariant::Primary
-                } else {
-                    ButtonVariant::Secondary
-                })
-                .on_click(move |_, _window, cx| {
-                    this.update(cx, |pane, cx| pane.set_constraint_kind(kind, cx));
-                })
-            });
-
-        let columns = candidates.iter().cloned().enumerate().map(|(at, column)| {
-            let this = this.clone();
-            let ticked = self.constraint_columns.contains(&column);
-            Checkbox::new(
-                ("struct-constraint-column", at),
-                SharedString::from(column.clone()),
-            )
-            .checked(ticked)
-            .on_toggle(move |_checked, _window, cx| {
-                let column = column.clone();
-                this.update(cx, |pane, cx| pane.toggle_constraint_column(&column, cx));
-            })
-        });
-
-        let adder = this.clone();
-        div()
-            .flex()
-            .flex_col()
             .gap(px(8.))
-            .pt(px(6.))
-            .border_t_1()
-            .border_color(chrome.border)
-            .child(
+            .child(listing)
+            .children(toolbar)
+            .children(notes.into_iter().map(|note| {
                 div()
                     .text_size(rugpui::TextSize::Xs.size(cx))
                     .text_color(chrome.text_muted)
-                    .child(ts!("struct.new_constraint")),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .flex_none()
-                            .w(rugpui::scaled(120., cx))
-                            .text_size(rugpui::TextSize::Xs.size(cx))
-                            .text_color(chrome.text_muted)
-                            .child(ts!("struct.kind")),
-                    )
-                    .children(kinds),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(12.))
-                    .child(
-                        div()
-                            .flex_none()
-                            .w(rugpui::scaled(120., cx))
-                            .text_size(rugpui::TextSize::Xs.size(cx))
-                            .text_color(chrome.text_muted)
-                            .child(ts!("struct.columns")),
-                    )
-                    .when(candidates.is_empty(), |row| {
-                        row.child(
-                            div()
-                                .text_size(rugpui::TextSize::Xs.size(cx))
-                                .text_color(chrome.text_muted)
-                                .child(ts!("struct.empty")),
-                        )
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .flex_wrap()
-                            .gap(px(12.))
-                            .children(columns),
-                    ),
-            )
-            .child(form_row(ts!("struct.constraint_name"), name))
-            .when(
-                self.constraint_kind == NewConstraintKind::ForeignKey,
-                |form| {
-                    form.child(form_row(ts!("struct.references"), references))
-                        .child(form_row(
-                            ts!("struct.referenced_columns"),
-                            referenced_columns,
-                        ))
-                },
-            )
-            .child(
-                div().flex().flex_row().child(
-                    Button::new("struct-add-constraint", ts!("struct.add_constraint"))
-                        .variant(ButtonVariant::Secondary)
-                        .on_click(move |_, _window, cx| {
-                            adder.update(cx, |pane, cx| pane.add_constraint(cx));
-                        }),
-                ),
-            )
+                    .child(note)
+            }));
+        section(title, body, chrome, cx).into_any_element()
     }
 
-    /// The columns a constraint can be put over: everything the table will
-    /// have, in the order the column table draws it.
+    /// What each row of a list says: the staged edit where there is one,
+    /// and what the catalog read where there is not.
+    fn key_rows(&self, list: KeyList, structure: &Structure) -> Vec<KeyEntry> {
+        let state = |dropped: bool, replaced: bool| {
+            if dropped {
+                ts!("struct.state_dropped")
+            } else if replaced {
+                ts!("struct.state_changed")
+            } else {
+                NOTHING
+            }
+        };
+        match list {
+            KeyList::Constraints => {
+                let loaded = structure
+                    .constraints
+                    .iter()
+                    .enumerate()
+                    .map(|(index, constraint)| {
+                        let dropped = self.edits.is_constraint_dropped(index);
+                        let draft = self.edits.constraint_draft(structure, index);
+                        KeyEntry {
+                            row: KeyRow::Loaded(index),
+                            kind: kind_name(constraint.kind),
+                            name: draft.as_ref().map_or_else(
+                                || constraint.name.clone(),
+                                |draft| draft.name.clone(),
+                            ),
+                            columns: draft.as_ref().map_or_else(
+                                || SharedString::from(constraint.columns.join(", ")),
+                                reference_summary,
+                            ),
+                            state: state(dropped, self.edits.is_constraint_replaced(index)),
+                            struck: dropped,
+                        }
+                    });
+                let added =
+                    self.edits
+                        .added_constraints()
+                        .iter()
+                        .enumerate()
+                        .map(|(position, draft)| KeyEntry {
+                            row: KeyRow::Added(position),
+                            kind: SharedString::new_static(draft.kind.keyword()),
+                            name: draft.name.clone(),
+                            columns: reference_summary(draft),
+                            state: ts!("struct.state_added"),
+                            struck: false,
+                        });
+                loaded.chain(added).collect()
+            }
+            KeyList::Indexes => {
+                let loaded = structure.indexes.iter().enumerate().map(|(index, _)| {
+                    let dropped = self.edits.is_index_dropped(index);
+                    let draft = self.edits.index_draft(structure, index).unwrap_or_default();
+                    KeyEntry {
+                        row: KeyRow::Loaded(index),
+                        kind: index_kind(draft.unique),
+                        columns: SharedString::from(draft.columns.join(", ")),
+                        name: draft.name,
+                        state: state(dropped, self.edits.is_index_replaced(index)),
+                        struck: dropped,
+                    }
+                });
+                let added =
+                    self.edits
+                        .added_indexes()
+                        .iter()
+                        .enumerate()
+                        .map(|(position, draft)| KeyEntry {
+                            row: KeyRow::Added(position),
+                            kind: index_kind(draft.unique),
+                            name: draft.name.clone(),
+                            columns: SharedString::from(draft.columns.join(", ")),
+                            state: ts!("struct.state_added"),
+                            struck: false,
+                        });
+                loaded.chain(added).collect()
+            }
+        }
+    }
+
+    /// The dialog that adds or edits a constraint or an index, while it is
+    /// up.
     ///
-    /// The snapshot's own columns first and the added ones after, which in
-    /// [`Mode::Create`] means only the added ones — the snapshot is empty. A
-    /// column with no name yet is left out because there is nothing to tick,
-    /// and a constraint already staged goes on naming whatever it was given: a
-    /// column renamed underneath one is visible in the statement, which is
-    /// where §7.10 puts every question of this kind.
+    /// A name; for a new constraint, its kind; the key's columns as a
+    /// numbered list in key order, each with the arrows that move it and the
+    /// button that takes it out, and a dropdown that adds one of the columns
+    /// the table will have; and for a foreign key, the referenced table and
+    /// columns and the `ON DELETE` and `ON UPDATE` actions, of which only the
+    /// ones the product takes are offered. OK is lit once the key has a
+    /// column — and an index a name, a foreign key a table to point at.
+    fn render_key_editor(&self, chrome: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let editor = self.editor.as_ref()?;
+        let structure = self.structure()?;
+        let this = cx.entity();
+        let [name, references, referenced] = self.key_fields.clone();
+        let constraint = editor.list == KeyList::Constraints;
+        let foreign = constraint && editor.kind == NewConstraintKind::ForeignKey;
+        let muted = |text: SharedString, cx: &App| {
+            div()
+                .text_size(rugpui::TextSize::Xs.size(cx))
+                .text_color(chrome.text_muted)
+                .child(text)
+        };
+        let label_width = rugpui::scaled(120., cx);
+        let labeled = |label: SharedString, control: AnyElement, cx: &App| {
+            div()
+                .flex()
+                .flex_row()
+                .items_start()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex_none()
+                        .w(label_width)
+                        .pt(px(4.))
+                        .text_size(rugpui::TextSize::Xs.size(cx))
+                        .text_color(chrome.text_muted)
+                        .child(label),
+                )
+                .child(div().flex_1().min_w_0().child(control))
+        };
+
+        let mut body = div().flex().flex_col().gap(px(10.));
+
+        if constraint {
+            let control = match editor.row {
+                Some(KeyRow::Loaded(_)) => {
+                    muted(SharedString::new_static(editor.kind.keyword()), cx).into_any_element()
+                }
+                _ => {
+                    let kinds = this.clone();
+                    let chosen = NewConstraintKind::ALL
+                        .iter()
+                        .position(|kind| *kind == editor.kind)
+                        .unwrap_or(0);
+                    Segmented::new("struct-key-kind")
+                        .options(
+                            NewConstraintKind::ALL.map(|kind| {
+                                (kind.keyword(), SharedString::new_static(kind.keyword()))
+                            }),
+                        )
+                        .selected(chosen)
+                        .on_select(move |at, _window, cx| {
+                            let kind = NewConstraintKind::ALL[at.min(2)];
+                            kinds.update(cx, |pane, cx| pane.edit_key(cx, |e| e.kind = kind));
+                        })
+                        .into_any_element()
+                }
+            };
+            body = body.child(labeled(ts!("struct.kind"), control, cx));
+        }
+
+        let name_label = if constraint {
+            ts!("struct.constraint_name")
+        } else {
+            ts!("struct.name")
+        };
+        body = body.child(form_row(name_label, name.clone()).label_width(label_width));
+
+        if !constraint {
+            let unique = this.clone();
+            body = body.child(labeled(
+                SharedString::default(),
+                // The SQL keyword, untranslated, as `NOT NULL` is.
+                Checkbox::new("struct-key-unique", SharedString::new_static("UNIQUE"))
+                    .checked(editor.unique)
+                    .on_toggle(move |checked, _window, cx| {
+                        unique.update(cx, |pane, cx| pane.edit_key(cx, |e| e.unique = checked));
+                    })
+                    .into_any_element(),
+                cx,
+            ));
+        }
+
+        // The key's columns, in key order.
+        let count = editor.columns.len();
+        let members = editor.columns.iter().enumerate().map(|(at, column)| {
+            let (up, down, out) = (this.clone(), this.clone(), this.clone());
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.))
+                .py(px(2.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(rugpui::TextSize::Sm.size(cx))
+                        .text_color(chrome.text)
+                        .child(SharedString::from(format!("{}. {column}", at + 1))),
+                )
+                .child(
+                    Button::new(("struct-key-up", at), ts!("struct.move_up"))
+                        .variant(ButtonVariant::Secondary)
+                        .disabled(at == 0)
+                        .on_click(move |_, _window, cx| {
+                            up.update(cx, |pane, cx| {
+                                pane.edit_key(cx, |e| e.columns.swap(at, at - 1));
+                            });
+                        }),
+                )
+                .child(
+                    Button::new(("struct-key-down", at), ts!("struct.move_down"))
+                        .variant(ButtonVariant::Secondary)
+                        .disabled(at + 1 >= count)
+                        .on_click(move |_, _window, cx| {
+                            down.update(cx, |pane, cx| {
+                                pane.edit_key(cx, |e| e.columns.swap(at, at + 1));
+                            });
+                        }),
+                )
+                .child(
+                    Button::new(("struct-key-out", at), ts!("struct.remove"))
+                        .variant(ButtonVariant::Secondary)
+                        .on_click(move |_, _window, cx| {
+                            out.update(cx, |pane, cx| {
+                                pane.edit_key(cx, |e| {
+                                    e.columns.remove(at);
+                                });
+                            });
+                        }),
+                )
+        });
+        let remaining: Vec<String> = self
+            .constraint_candidates(structure)
+            .into_iter()
+            .filter(|column| !editor.columns.contains(column))
+            .collect();
+        let (picker, opener) = (this.clone(), this.clone());
+        let choices = remaining.clone();
+        let add_column = Select::new("struct-key-column")
+            .chevron_icon(icons::CHEVRON_DOWN)
+            .options(remaining.iter().cloned().map(SharedString::from))
+            .selected(None::<SharedString>)
+            .placeholder(ts!("struct.add_key_column"))
+            .open(editor.menu == Some(KeyMenu::Column))
+            .width(rugpui::scaled(220., cx))
+            .on_select(move |at, _label, _window, cx| {
+                let Some(column) = choices.get(at).cloned() else {
+                    return;
+                };
+                picker.update(cx, |pane, cx| {
+                    pane.edit_key(cx, |e| {
+                        e.columns.push(column);
+                        e.menu = None;
+                    });
+                });
+            })
+            .on_open_change(move |open, _window, cx| {
+                opener.update(cx, |pane, cx| {
+                    pane.edit_key(cx, |e| e.menu = open.then_some(KeyMenu::Column));
+                });
+            });
+        let column_block = div()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .when(count == 0, |block| {
+                block.child(muted(ts!("struct.no_key_columns"), cx))
+            })
+            .children(members)
+            .child(div().pt(px(4.)).child(add_column));
+        body = body.child(labeled(
+            ts!("struct.key_columns"),
+            column_block.into_any_element(),
+            cx,
+        ));
+
+        if foreign {
+            body = body
+                .child(
+                    form_row(ts!("struct.references"), references.clone()).label_width(label_width),
+                )
+                .child(
+                    form_row(ts!("struct.referenced_columns"), referenced.clone())
+                        .label_width(label_width),
+                );
+            let taken = referential_actions(&self.dialect);
+            for (menu, label, current, actions) in [
+                (
+                    KeyMenu::OnDelete,
+                    "ON DELETE",
+                    editor.on_delete,
+                    taken.on_delete,
+                ),
+                (
+                    KeyMenu::OnUpdate,
+                    "ON UPDATE",
+                    editor.on_update,
+                    taken.on_update,
+                ),
+            ] {
+                // The clause itself is SQL, untranslated; a product with no
+                // such clause at all — Oracle's ON UPDATE — offers no choice.
+                let label = SharedString::new_static(label);
+                if actions.is_empty() {
+                    body = body.child(labeled(
+                        label,
+                        muted(
+                            ts!("struct.no_action_clause", dialect = self.dialect.name()),
+                            cx,
+                        )
+                        .into_any_element(),
+                        cx,
+                    ));
+                    continue;
+                }
+                let mut options = vec![ts!("struct.action_default")];
+                options.extend(
+                    actions
+                        .iter()
+                        .map(|a| SharedString::new_static(a.keyword())),
+                );
+                let picked = actions.to_vec();
+                let (chooser, opener) = (this.clone(), this.clone());
+                let select = Select::new(match menu {
+                    KeyMenu::OnDelete => "struct-key-on-delete",
+                    _ => "struct-key-on-update",
+                })
+                .chevron_icon(icons::CHEVRON_DOWN)
+                .options(options)
+                .selected(Some(current.map_or_else(
+                    || ts!("struct.action_default"),
+                    |action| SharedString::new_static(action.keyword()),
+                )))
+                .open(editor.menu == Some(menu))
+                .width(rugpui::scaled(220., cx))
+                .on_select(move |at, _label, _window, cx| {
+                    let action = at.checked_sub(1).and_then(|at| picked.get(at).copied());
+                    chooser.update(cx, |pane, cx| {
+                        pane.edit_key(cx, |e| {
+                            match menu {
+                                KeyMenu::OnDelete => e.on_delete = action,
+                                _ => e.on_update = action,
+                            }
+                            e.menu = None;
+                        });
+                    });
+                })
+                .on_open_change(move |open, _window, cx| {
+                    opener.update(cx, |pane, cx| {
+                        pane.edit_key(cx, |e| e.menu = open.then_some(menu));
+                    });
+                });
+                body = body.child(labeled(label, select.into_any_element(), cx));
+            }
+        }
+
+        let (cancel, confirm) = (this.clone(), this.clone());
+        body = body.child(
+            div()
+                .flex()
+                .flex_row()
+                .justify_end()
+                .gap(px(8.))
+                .pt(px(4.))
+                .child(
+                    Button::new("struct-key-cancel", ts!("common.cancel"))
+                        .variant(ButtonVariant::Secondary)
+                        .on_click(move |_, _window, cx| {
+                            cancel.update(cx, |pane, cx| pane.cancel_key_editor(cx));
+                        }),
+                )
+                .child(
+                    Button::new("struct-key-ok", ts!("struct.key_ok"))
+                        .variant(ButtonVariant::Primary)
+                        .disabled(!self.key_editor_ready(cx))
+                        .on_click(move |_, _window, cx| {
+                            confirm.update(cx, |pane, cx| pane.confirm_key_editor(cx));
+                        }),
+                ),
+        );
+
+        let title = match (editor.list, editor.row) {
+            (KeyList::Constraints, None) => ts!("struct.add_constraint_title"),
+            (KeyList::Constraints, Some(_)) => ts!("struct.edit_constraint_title"),
+            (KeyList::Indexes, None) => ts!("struct.add_index_title"),
+            (KeyList::Indexes, Some(_)) => ts!("struct.edit_index_title"),
+        };
+        let (dismiss, enter) = (this.clone(), this);
+        let focus = name.read(cx).focus_handle(cx);
+        Some(
+            modal(
+                "struct-key-modal",
+                title,
+                rugpui::scaled(560., cx),
+                body,
+                move |_window, cx| {
+                    dismiss.update(cx, |pane, cx| pane.cancel_key_editor(cx));
+                },
+            )
+            .initial_focus(&focus)
+            .escape_dismisses(true)
+            .on_confirm(move |_window, cx| {
+                enter.update(cx, |pane, cx| pane.confirm_key_editor(cx));
+            })
+            .into_any_element(),
+        )
+    }
+
+    /// The columns a constraint or an index can be put over: everything the
+    /// table will have once the batch has run, in the order the column table
+    /// draws it.
+    ///
+    /// In the order the column table draws them, which in [`Mode::Create`]
+    /// means only the added ones — the snapshot is empty. A snapshot column
+    /// goes by its effective name and a dropped one not at all, because the constraint adds come after every column statement and
+    /// name the columns as the batch leaves them. A column with no name yet is
+    /// left out because there is nothing to offer, and a constraint already
+    /// staged goes on naming whatever it was given: a column renamed
+    /// underneath one is visible in the statement, which is where §7.10 puts
+    /// every question of this kind.
     fn constraint_candidates(&self, structure: &Structure) -> Vec<String> {
-        structure
-            .columns
-            .iter()
-            .map(|column| column.name.clone())
-            .chain(self.edits.added().iter().map(|draft| draft.name.clone()))
+        self.edits
+            .column_order(structure)
+            .into_iter()
+            .filter_map(|slot| match slot {
+                ColumnSlot::Existing(index) if !self.edits.is_column_dropped(index) => {
+                    Some(self.edits.draft(structure, index).name)
+                }
+                ColumnSlot::Added(position) => self
+                    .edits
+                    .added()
+                    .get(position)
+                    .map(|draft| draft.name.clone()),
+                ColumnSlot::Existing(_) => None,
+            })
             .filter(|name| !name.is_empty())
             .collect()
     }
@@ -2231,6 +3062,7 @@ impl Render for StructPane {
         let failure = self.render_apply_error(&chrome, cx);
         let body = self.render_body(&chrome, cx);
         let preview = self.render_apply_preview(&chrome, cx);
+        let key_editor = self.render_key_editor(&chrome, cx);
 
         div()
             .id("struct-pane")
@@ -2266,6 +3098,7 @@ impl Render for StructPane {
             .child(body)
             // Last, so it draws over everything else including the notice
             // (architecture document, §7.8).
+            .children(key_editor)
             .children(preview)
     }
 }
@@ -2365,12 +3198,40 @@ fn reference_summary(draft: &ConstraintDraft) -> SharedString {
     if draft.kind != NewConstraintKind::ForeignKey || draft.references.is_empty() {
         return SharedString::from(columns);
     }
-    let other = if draft.referenced_columns.is_empty() {
+    let mut other = if draft.referenced_columns.is_empty() {
         draft.references.clone()
     } else {
         format!("{} ({})", draft.references, draft.referenced_columns)
     };
+    for (event, action) in [("DELETE", draft.on_delete), ("UPDATE", draft.on_update)] {
+        if let Some(action) = action {
+            other.push_str(&format!(" ON {event} {}", action.keyword()));
+        }
+    }
     SharedString::from(format!("{columns} → {other}"))
+}
+
+/// One row of a key list, as [`StructPane::key_rows`] reads it.
+struct KeyEntry {
+    /// Which row it is.
+    row: KeyRow,
+    /// Its kind, as SQL spells it.
+    kind: SharedString,
+    /// Its name, or empty for none.
+    name: String,
+    /// What it covers — and, for a foreign key, what it points at.
+    columns: SharedString,
+    /// What is staged against it.
+    state: SharedString,
+    /// Whether it is marked to be dropped.
+    struck: bool,
+}
+
+/// An index's kind, as the statement that makes it spells it.
+///
+/// Untranslated, for [`kind_name`]'s reason.
+fn index_kind(unique: bool) -> SharedString {
+    SharedString::new_static(if unique { "UNIQUE INDEX" } else { "INDEX" })
 }
 
 /// The empty snapshot a table being created is edited against.
@@ -2393,6 +3254,7 @@ fn blank_structure(target: &ObjectTarget) -> Structure {
         table,
         columns: Vec::new(),
         constraints: Vec::new(),
+        indexes: Vec::new(),
     }
 }
 
@@ -2423,6 +3285,48 @@ fn drops_constraints(dialect: &Dialect) -> bool {
         name: "c".to_string(),
     });
     plan_alter(&probe, dialect).is_ok()
+}
+
+/// Whether this dialect can add a constraint to a table that exists.
+///
+/// Asked of the generator for [`drops_constraints`]' reason, with a probe of
+/// the same cost.
+fn adds_constraints(dialect: &Dialect) -> bool {
+    let mut probe = TableAlter::new(["t"]);
+    probe.add_constraints.push(TableConstraint::unique(["c"]));
+    plan_alter(&probe, dialect).is_ok()
+}
+
+/// Two columns trading places, as a probe of what the generator writes.
+fn swap_probe(definition: Option<&str>) -> TableAlter {
+    let mut probe = TableAlter::new(["t"]);
+    let mut first = MovedColumn::new(ColumnDef::new("b", "int"));
+    if let Some(definition) = definition {
+        first = first.with_definition(definition);
+    }
+    probe.order = Some(ColumnOrder {
+        current: vec!["a".to_string(), "b".to_string()],
+        wanted: vec![first, MovedColumn::new(ColumnDef::new("a", "int"))],
+    });
+    probe
+}
+
+/// Whether this dialect can move a column of a table that exists.
+///
+/// Asked of the generator for [`drops_constraints`]' reason: the MySQL family
+/// and Firebird can, and a second list saying so here could disagree with the
+/// one that writes the statements.
+fn moves_columns(dialect: &Dialect) -> bool {
+    plan_alter(&swap_probe(None), dialect).is_ok()
+}
+
+/// Whether this dialect moves a column by restating it, and so wants the
+/// server's own clause for it — which is what the probe's marker, restated
+/// back, says.
+fn restates_to_move(dialect: &Dialect) -> bool {
+    const MARKER: &str = "\u{1}restated";
+    plan_alter(&swap_probe(Some(MARKER)), dialect)
+        .is_ok_and(|batch| batch.iter().any(|statement| statement.contains(MARKER)))
 }
 
 /// A batch that stopped: what the driver refused, and how much of the batch is
@@ -2512,8 +3416,8 @@ pub(crate) fn apply_alter(
     }
 }
 
-/// Reads one table's structure: its columns, and the constraints that can be
-/// dropped.
+/// Reads one table's structure: its columns, the constraints that can be
+/// dropped, and the indexes no constraint owns.
 ///
 /// **Blocks**, and is called from `cx.background_spawn` with a
 /// [`SessionHandle`]. Every request goes through the session's own worker
@@ -2523,7 +3427,11 @@ pub(crate) fn apply_alter(
 /// Four `DESCRIBE`s and no more, because four is what JDBC's
 /// `DatabaseMetaData` answers: there is no call for check constraints at all,
 /// so a [`Structure`] read this way never holds one (§7.10).
-pub fn load_structure(session: &Session, target: &ObjectTarget) -> Result<Structure, String> {
+pub fn load_structure(
+    session: &Session,
+    target: &ObjectTarget,
+    dialect: &Dialect,
+) -> Result<Structure, String> {
     let scoped = |kind: &str| {
         let mut request = DescribeRequest::new(kind).with_table(&target.name);
         request.catalog = target.catalog.clone();
@@ -2542,15 +3450,105 @@ pub fn load_structure(session: &Session, target: &ObjectTarget) -> Result<Struct
     let imported = items(session, &scoped("imported_keys"))?;
     let indexes = items(session, &scoped("indexes"))?;
 
+    let mut constraints = constraints_of(&primary, &imported, &indexes);
+    for constraint in &mut constraints {
+        if let Some(reference) = &mut constraint.reference {
+            let taken = referential_actions(dialect);
+            reference.on_delete = as_written(reference.on_delete, taken.on_delete);
+            reference.on_update = as_written(reference.on_update, taken.on_update);
+        }
+    }
+    let mut columns = columns_of(&columns);
+    if restates_to_move(dialect) {
+        read_definitions(session, target, &mut columns);
+    }
     Ok(Structure {
         table: builder_sql::table_parts(
             target.catalog.as_deref(),
             target.schema.as_deref(),
             &target.name,
         ),
-        columns: columns_of(&columns),
-        constraints: constraints_of(&primary, &imported, &indexes),
+        columns,
+        indexes: indexes_of(&indexes, &constraints),
+        constraints,
     })
+}
+
+/// A rule `imported_keys` reported, as the action an edit should write back.
+///
+/// `NO ACTION` is what writing nothing says on every product, so it is `None`,
+/// and so is a `RESTRICT` the product has no word for: Oracle and SQL Server
+/// report their only refusal as JDBC's `importedKeyRestrict`, and writing
+/// `RESTRICT` there would be refused. Anything else the product takes is kept.
+fn as_written(
+    action: Option<ReferentialAction>,
+    taken: &[ReferentialAction],
+) -> Option<ReferentialAction> {
+    match action {
+        Some(ReferentialAction::NoAction) | None => None,
+        Some(action) if taken.contains(&action) => Some(action),
+        Some(ReferentialAction::Restrict) => None,
+        Some(action) => Some(action),
+    }
+}
+
+/// Reads each column from the server's own `CREATE TABLE`, for a product that
+/// restates a column to move, retype or rename it.
+///
+/// The clause replaces what `DESCRIBE columns` said of the column's type,
+/// nullability and default — JDBC folds an `enum('a','b')` into `ENUM` and
+/// reports a string default without its quotes, neither of which can be sent
+/// back — and what the four fields do not hold is carried in
+/// [`LoadedColumn::extra_sql`].
+///
+/// Not a failure when it cannot: the table is still worth showing and every
+/// other edit still works, and a column left without its clause is one the
+/// pane will not restate — it declines to move it ([`StructPane::move_refusal`])
+/// and refuses to retype or rename it ([`PlanError::NoServerDefinition`]).
+/// Matched by name as the catalog spells it, and then without regard to case,
+/// which is how the MySQL family compares column names.
+fn read_definitions(session: &Session, target: &ObjectTarget, columns: &mut [LoadedColumn]) {
+    let ddl = match session.describe_ddl(
+        target.catalog.as_deref(),
+        target.schema.as_deref(),
+        &target.name,
+        DdlSource::Native,
+    ) {
+        Ok(result) => result.ddl,
+        Err(error) => {
+            log::warn!(
+                "reading {}'s own DDL for column moves: {error}",
+                target.name
+            );
+            return;
+        }
+    };
+    let clauses = column_definitions(&ddl);
+    for column in columns {
+        let Some((_, clause)) = clauses
+            .iter()
+            .find(|(name, _)| *name == column.name)
+            .or_else(|| {
+                clauses
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case(&column.name))
+            })
+        else {
+            continue;
+        };
+        // The clause is the column, where it can be read as one: its type as
+        // the server spells it — `enum('a','b')`, a character set — its
+        // default quoted as it has to be sent back, and the rest carried.
+        // One that cannot is left unread, and the column is not restated.
+        let Some(parts) = column_clause(clause) else {
+            continue;
+        };
+        column.type_sql = parts.type_sql;
+        column.not_null = parts.not_null;
+        column.default_sql = parts.default_sql;
+        column.extra_sql = parts.extra_sql;
+        column.definition = Some(clause.clone());
+    }
 }
 
 /// The columns of one `DESCRIBE columns` answer, in ordinal order.
@@ -2577,6 +3575,10 @@ fn columns_of(items: &[Item]) -> Vec<LoadedColumn> {
                     // needs: no default at all, rather than a default of the
                     // empty string.
                     default_sql: text(column, "default").map(str::to_owned),
+                    // Read from the server's own DDL afterwards, on the products
+                    // that restate a column to move, retype or rename it.
+                    extra_sql: None,
+                    definition: None,
                 },
             )
         })
@@ -2591,7 +3593,7 @@ fn columns_of(items: &[Item]) -> Vec<LoadedColumn> {
 /// the unique indexes — so that a reload does not reshuffle the table and the
 /// indices the staging buffer holds go on meaning what they meant.
 ///
-/// Three rules worth stating:
+/// Four rules worth stating:
 ///
 /// * **An unnamed primary key is kept.** A driver that reports no `PK_NAME`
 ///   still leaves a droppable key on MySQL, whose `DROP PRIMARY KEY` names no
@@ -2605,6 +3607,17 @@ fn columns_of(items: &[Item]) -> Vec<LoadedColumn> {
 ///   offer a `DROP CONSTRAINT` against a name the server does not know as a
 ///   constraint. Matched by name and, for the drivers that name the index and
 ///   the key differently, by covering exactly the key's columns.
+/// * **A unique index goes by the constraint it enforces, where the bridge can
+///   say.** PostgreSQL, Oracle, SQL Server, Db2, Firebird and H2 rows carry
+///   `constraint`, read from the product's dictionary: the name a drop has to
+///   send — H2 names a constraint's index `<constraint>_INDEX_<n>` — or `null`
+///   for a unique index made by `CREATE UNIQUE INDEX`, which enforces no
+///   constraint, cannot be dropped as one, and is not offered. A row without
+///   the field comes from a product that drops a unique constraint as the
+///   index it is (the MySQL family, CockroachDB), where every unique index is
+///   droppable that way. A row naming one of the table's foreign keys is that
+///   key's index — H2 and Firebird make one for every key — and is not a
+///   unique constraint whatever its uniqueness says.
 fn constraints_of(primary: &[Item], imported: &[Item], indexes: &[Item]) -> Vec<LoadedConstraint> {
     let mut constraints = Vec::new();
 
@@ -2619,32 +3632,59 @@ fn constraints_of(primary: &[Item], imported: &[Item], indexes: &[Item]) -> Vec<
             kind: ConstraintKind::PrimaryKey,
             name: key_name.clone(),
             columns: key_columns.clone(),
+            reference: None,
         });
     }
 
-    let mut foreign: BTreeMap<&str, Vec<(i64, String)>> = BTreeMap::new();
+    let mut foreign: BTreeMap<&str, Vec<&Item>> = BTreeMap::new();
     for row in imported {
-        let (Some(name), Some(column)) = (text(row, "fk_name"), text(row, "fk_column")) else {
+        let (Some(name), Some(_)) = (text(row, "fk_name"), text(row, "fk_column")) else {
             continue;
         };
-        foreign
-            .entry(name)
-            .or_default()
-            .push((number(row, "seq").unwrap_or(0), column.to_string()));
+        foreign.entry(name).or_default().push(row);
     }
-    for (name, mut members) in foreign {
-        members.sort_by_key(|(seq, _)| *seq);
+    for (name, mut rows) in foreign {
+        rows.sort_by_key(|row| number(row, "seq").unwrap_or(0));
+        let first = rows[0];
+        let column = |row: &&Item, key: &str| text(row, key).unwrap_or_default().to_string();
         constraints.push(LoadedConstraint {
             kind: ConstraintKind::ForeignKey,
             name: name.to_string(),
-            columns: members.into_iter().map(|(_, column)| column).collect(),
+            columns: rows.iter().map(|row| column(row, "fk_column")).collect(),
+            reference: Some(LoadedReference {
+                table: builder_sql::table_parts(
+                    text(first, "pk_catalog"),
+                    text(first, "pk_schema"),
+                    text(first, "pk_table").unwrap_or_default(),
+                ),
+                columns: rows.iter().map(|row| column(row, "pk_column")).collect(),
+                on_delete: number(first, "delete_rule").and_then(ReferentialAction::from_jdbc),
+                on_update: number(first, "update_rule").and_then(ReferentialAction::from_jdbc),
+            }),
         });
     }
 
+    let references: BTreeSet<&str> = imported
+        .iter()
+        .filter_map(|row| text(row, "fk_name"))
+        .collect();
     let mut unique: BTreeMap<&str, Vec<(i64, String)>> = BTreeMap::new();
     for row in indexes {
-        let (Some(name), Some(column)) = (text(row, "name"), text(row, "column")) else {
+        let (Some(index), Some(column)) = (text(row, "name"), text(row, "column")) else {
             continue;
+        };
+        let name = match row.get("constraint") {
+            None => index,
+            // A foreign key's index, on H2 or Firebird: unique only when the
+            // key took over one somebody made, and listed above as the key.
+            Some(serde_json::Value::String(constraint))
+                if references.contains(constraint.as_str()) =>
+            {
+                continue;
+            }
+            Some(serde_json::Value::String(constraint)) => constraint.as_str(),
+            // A unique index that enforces no constraint.
+            Some(_) => continue,
         };
         if flag(row, "non_unique").unwrap_or(true) || name == key_name {
             continue;
@@ -2664,10 +3704,70 @@ fn constraints_of(primary: &[Item], imported: &[Item], indexes: &[Item]) -> Vec<
             kind: ConstraintKind::Unique,
             name: name.to_string(),
             columns,
+            reference: None,
         });
     }
 
     constraints
+}
+
+/// The indexes of one `DESCRIBE indexes` answer that no constraint owns: the
+/// ones a `DROP INDEX` can drop.
+///
+/// In name order, for [`constraints_of`]' reason. An index is a constraint's,
+/// and left out, in three cases:
+///
+/// * **The bridge names the constraint.** A row whose `constraint` is a string
+///   is the index of that key, unique constraint or — on H2 and Firebird,
+///   which make one for every foreign key — reference, and the products refuse
+///   to drop it while the constraint stands.
+/// * **The bridge cannot say, and the index is unique.** A row without the
+///   field comes from a product that drops a unique constraint as the index
+///   it is, and [`constraints_of`] has listed every such index already.
+/// * **It carries a constraint's name.** The MySQL family names the index it
+///   makes for a foreign key after the key, and will not drop it while the
+///   key needs it.
+///
+/// A row with no column is a table statistic, as [`constraints_of`] has it.
+fn indexes_of(indexes: &[Item], constraints: &[LoadedConstraint]) -> Vec<LoadedIndex> {
+    /// Whether an index is unique, and its columns beside their ordinals.
+    type Found = (bool, Vec<(i64, String)>);
+
+    let named: BTreeSet<&str> = constraints
+        .iter()
+        .map(|constraint| constraint.name.as_str())
+        .collect();
+    let mut found: BTreeMap<&str, Found> = BTreeMap::new();
+    for row in indexes {
+        let (Some(name), Some(column)) = (text(row, "name"), text(row, "column")) else {
+            continue;
+        };
+        let unique = !flag(row, "non_unique").unwrap_or(true);
+        let owned = match row.get("constraint") {
+            Some(serde_json::Value::String(_)) => true,
+            Some(_) => false,
+            None => unique,
+        };
+        if owned || named.contains(name) {
+            continue;
+        }
+        found
+            .entry(name)
+            .or_insert_with(|| (unique, Vec::new()))
+            .1
+            .push((number(row, "ordinal").unwrap_or(0), column.to_string()));
+    }
+    found
+        .into_iter()
+        .map(|(name, (unique, mut members))| {
+            members.sort_by_key(|(ordinal, _)| *ordinal);
+            LoadedIndex {
+                name: name.to_string(),
+                columns: members.into_iter().map(|(_, column)| column).collect(),
+                unique,
+            }
+        })
+        .collect()
 }
 
 /// One key's columns, in the order the sequence member gives them.
@@ -2737,11 +3837,39 @@ mod tests {
         window
     }
 
+    /// Opens the key dialog over `row`, or over a new entry, lets `fill` set
+    /// its parts, types `texts` into its three fields — `None` leaves one as
+    /// it is — and presses OK, as a user would.
+    fn stage_key(
+        pane: &mut StructPane,
+        list: KeyList,
+        row: Option<KeyRow>,
+        fill: impl FnOnce(&mut KeyEditor),
+        texts: [Option<&str>; 3],
+        cx: &mut Context<StructPane>,
+    ) {
+        pane.open_key_editor(list, row, cx);
+        assert!(pane.editor.is_some(), "the dialog opened");
+        pane.edit_key(cx, fill);
+        for (input, text) in pane.key_fields.clone().into_iter().zip(texts) {
+            if let Some(text) = text {
+                input.update(cx, |input, cx| input.set_content(text.to_string(), cx));
+            }
+        }
+        pane.confirm_key_editor(cx);
+    }
+
+    /// Selects `row` of `list` and presses the toolbar's third button.
+    fn drop_row(pane: &mut StructPane, list: KeyList, row: KeyRow, cx: &mut Context<StructPane>) {
+        pane.select_key(list, Some(row), cx);
+        pane.drop_key(list, cx);
+    }
+
     /// The fixture table, read through the pane's own loader.
     #[test]
     fn a_table_is_read_as_its_columns_and_its_droppable_constraints() {
         let connected = crate::explorer::tests::h2_fixture("struct-load");
-        let structure = load_structure(connected.session(), &target("PERSON"))
+        let structure = load_structure(connected.session(), &target("PERSON"), &Dialect::H2)
             .unwrap_or_else(|error| panic!("PERSON: {error}"));
 
         assert_eq!(structure.table, ["APP", "PERSON"]);
@@ -2763,8 +3891,9 @@ mod tests {
         assert_eq!(structure.columns[3].type_sql, "NUMERIC(12,2)");
         assert!(!structure.columns[2].not_null);
 
-        // One primary key, one foreign key, one unique index — and the index
-        // behind the primary key is *not* a fourth.
+        // One primary key and one foreign key. The index behind the primary
+        // key is *not* a third, and neither is `UX_PERSON_EMAIL`: it was made
+        // by `CREATE UNIQUE INDEX`, enforces no constraint, and H2 says so.
         let kinds: Vec<ConstraintKind> = structure
             .constraints
             .iter()
@@ -2772,19 +3901,98 @@ mod tests {
             .collect();
         assert_eq!(
             kinds,
-            [
-                ConstraintKind::PrimaryKey,
-                ConstraintKind::ForeignKey,
-                ConstraintKind::Unique
-            ],
+            [ConstraintKind::PrimaryKey, ConstraintKind::ForeignKey],
             "{:?}",
             structure.constraints
         );
         assert_eq!(structure.constraints[0].columns, ["ID"]);
         assert_eq!(structure.constraints[1].name, "FK_PERSON_TEAM");
         assert_eq!(structure.constraints[1].columns, ["TEAM_ID"]);
-        assert_eq!(structure.constraints[2].name, "UX_PERSON_EMAIL");
-        assert_eq!(structure.constraints[2].columns, ["EMAIL"]);
+
+        // `UX_PERSON_EMAIL` is the one index no constraint owns. The key's
+        // index and the one H2 made for the foreign key are the constraints',
+        // and H2 would refuse to drop either.
+        assert_eq!(
+            structure.indexes,
+            [LoadedIndex {
+                name: "UX_PERSON_EMAIL".to_string(),
+                columns: vec!["EMAIL".to_string()],
+                unique: true,
+            }]
+        );
+    }
+
+    /// The indexes offered for a `DROP INDEX` are the ones no constraint owns,
+    /// whether the bridge can say which those are or not.
+    #[test]
+    fn only_the_indexes_no_constraint_owns_are_offered_for_a_drop() {
+        // A product that names each index's constraint: PostgreSQL's shape,
+        // and H2's, whose foreign key has an index of its own.
+        let primary = list(&[r#"{"column":"ID","seq":1,"name":"t_pkey"}"#]);
+        let imported = list(&[r#"{"fk_name":"t_team_fk","fk_column":"TEAM","seq":1}"#]);
+        let indexes = list(&[
+            r#"{"name":"t_pkey","column":"ID","ordinal":1,"non_unique":false,"constraint":"t_pkey"}"#,
+            r#"{"name":"t_code_key","column":"CODE","ordinal":1,"non_unique":false,"constraint":"t_code_key"}"#,
+            r#"{"name":"t_team_fk_index_2","column":"TEAM","ordinal":1,"non_unique":true,"constraint":"t_team_fk"}"#,
+            r#"{"name":"t_one_ref","column":"REF","ordinal":1,"non_unique":false,"constraint":null}"#,
+            r#"{"name":"t_by_both","column":"B","ordinal":2,"non_unique":true,"constraint":null}"#,
+            r#"{"name":"t_by_both","column":"A","ordinal":1,"non_unique":true,"constraint":null}"#,
+            r#"{"type":0,"cardinality":12}"#,
+        ]);
+        let constraints = constraints_of(&primary, &imported, &indexes);
+        let names: Vec<&str> = constraints.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["t_pkey", "t_team_fk", "t_code_key"]);
+        assert_eq!(
+            indexes_of(&indexes, &constraints),
+            [
+                LoadedIndex {
+                    name: "t_by_both".to_string(),
+                    columns: vec!["A".to_string(), "B".to_string()],
+                    unique: false,
+                },
+                LoadedIndex {
+                    name: "t_one_ref".to_string(),
+                    columns: vec!["REF".to_string()],
+                    unique: true,
+                },
+            ]
+        );
+
+        // A product that cannot say: the MySQL family. Its unique indexes are
+        // its unique constraints, and the index it made for a foreign key goes
+        // by the key's name.
+        let primary = list(&[r#"{"column":"id","seq":1,"name":"PRIMARY"}"#]);
+        let imported = list(&[r#"{"fk_name":"fk_team","fk_column":"team","seq":1}"#]);
+        let indexes = list(&[
+            r#"{"name":"PRIMARY","column":"id","ordinal":1,"non_unique":false}"#,
+            r#"{"name":"uq_code","column":"code","ordinal":1,"non_unique":false}"#,
+            r#"{"name":"fk_team","column":"team","ordinal":1,"non_unique":true}"#,
+            r#"{"name":"ix_note","column":"note","ordinal":1,"non_unique":true}"#,
+        ]);
+        let constraints = constraints_of(&primary, &imported, &indexes);
+        assert_eq!(
+            indexes_of(&indexes, &constraints),
+            [LoadedIndex {
+                name: "ix_note".to_string(),
+                columns: vec!["note".to_string()],
+                unique: false,
+            }]
+        );
+    }
+
+    /// A foreign key that took over a unique index somebody made is still a
+    /// foreign key, and its index is neither a unique constraint nor an index
+    /// that can be dropped.
+    #[test]
+    fn a_unique_index_a_foreign_key_owns_is_neither_constraint_nor_index() {
+        let imported = list(&[r#"{"fk_name":"FK_LEAD","fk_column":"LEAD","seq":1}"#]);
+        let indexes = list(&[
+            r#"{"name":"UX_LEAD","column":"LEAD","ordinal":1,"non_unique":false,"constraint":"FK_LEAD"}"#,
+        ]);
+        let constraints = constraints_of(&[], &imported, &indexes);
+        let kinds: Vec<ConstraintKind> = constraints.iter().map(|c| c.kind).collect();
+        assert_eq!(kinds, [ConstraintKind::ForeignKey]);
+        assert!(indexes_of(&indexes, &constraints).is_empty());
     }
 
     /// The primary key's own index is the same constraint under two names, and
@@ -2817,6 +4025,112 @@ mod tests {
         assert_eq!(constraints[0].columns, ["ID", "LINE"], "in KEY_SEQ order");
         assert_eq!(constraints[1].name, "UX_CODE");
         assert_eq!(constraints[1].kind, ConstraintKind::Unique);
+    }
+
+    /// Where the bridge says which constraint an index enforces, the unique
+    /// constraint goes by that name, and a unique index that enforces none is
+    /// not offered: `DROP CONSTRAINT` could not drop it.
+    #[test]
+    fn a_unique_index_goes_by_the_constraint_it_enforces() {
+        let primary = list(&[r#"{"column":"ID","seq":1,"name":"PK_ORDERS"}"#]);
+        let indexes = list(&[
+            r#"{"name":"PRIMARY_KEY_4","column":"ID","ordinal":1,"non_unique":false,"constraint":"PK_ORDERS"}"#,
+            r#"{"name":"UQ_CODE_INDEX_2","column":"CODE","ordinal":1,"non_unique":false,"constraint":"UQ_CODE"}"#,
+            r#"{"name":"UQ_CODE_INDEX_2","column":"REGION","ordinal":2,"non_unique":false,"constraint":"UQ_CODE"}"#,
+            r#"{"name":"UX_EMAIL","column":"EMAIL","ordinal":1,"non_unique":false,"constraint":null}"#,
+            r#"{"name":"IX_NOTE","column":"NOTE","ordinal":1,"non_unique":true,"constraint":null}"#,
+        ]);
+
+        let constraints = constraints_of(&primary, &[], &indexes);
+        assert_eq!(
+            constraints,
+            [
+                LoadedConstraint {
+                    kind: ConstraintKind::PrimaryKey,
+                    name: "PK_ORDERS".to_string(),
+                    columns: vec!["ID".to_string()],
+                    reference: None,
+                },
+                LoadedConstraint {
+                    kind: ConstraintKind::Unique,
+                    name: "UQ_CODE".to_string(),
+                    columns: vec!["CODE".to_string(), "REGION".to_string()],
+                    reference: None,
+                },
+            ]
+        );
+    }
+
+    /// On H2, a unique constraint is read under its own name and its drop goes
+    /// through, and a unique index that enforces no constraint is not offered.
+    #[gpui::test]
+    fn an_h2_unique_constraint_is_dropped_by_its_own_name(cx: &mut TestAppContext) {
+        let connected = crate::explorer::tests::h2_fixture("struct-h2-unique");
+        connected
+            .session()
+            .execute(&StatementSpec::new(
+                "alter table APP.TEAM add constraint UQ_TEAM_NAME unique (NAME)",
+            ))
+            .expect("the constraint is added");
+
+        let person = pane(&connected, target("PERSON"), cx);
+        person
+            .update(cx, |pane, _window, _cx| {
+                let names: Vec<String> = pane
+                    .structure()
+                    .expect("the structure arrived")
+                    .constraints
+                    .iter()
+                    .map(|constraint| constraint.name.clone())
+                    .collect();
+                assert!(
+                    !names.iter().any(|name| name == "UX_PERSON_EMAIL"),
+                    "a CREATE UNIQUE INDEX is not a constraint: {names:?}"
+                );
+            })
+            .expect("the window is open");
+
+        let window = pane(&connected, target("TEAM"), cx);
+        window
+            .update(cx, |pane, _window, cx| {
+                let structure = pane.structure().expect("the structure arrived");
+                let index = structure
+                    .constraints
+                    .iter()
+                    .position(|constraint| {
+                        constraint.kind == ConstraintKind::Unique
+                            && constraint.name == "UQ_TEAM_NAME"
+                            && constraint.columns == ["NAME"]
+                    })
+                    .unwrap_or_else(|| panic!("{:?}", structure.constraints));
+                drop_row(pane, KeyList::Constraints, KeyRow::Loaded(index), cx);
+                assert_eq!(
+                    pane.plan(),
+                    Some(Ok(vec![
+                        "ALTER TABLE APP.TEAM DROP CONSTRAINT UQ_TEAM_NAME".to_string()
+                    ]))
+                );
+                pane.apply(cx);
+                pane.confirm_apply(cx);
+            })
+            .expect("the window is open");
+        cx.run_until_parked();
+
+        window
+            .update(cx, |pane, _window, _cx| {
+                assert!(pane.apply_error.is_none(), "the drop was refused");
+                let structure = pane.structure().expect("the reload arrived");
+                assert!(
+                    structure
+                        .constraints
+                        .iter()
+                        .all(|constraint| constraint.kind != ConstraintKind::Unique),
+                    "{:?}",
+                    structure.constraints
+                );
+            })
+            .expect("the window is open");
+        connected.close().expect("close");
     }
 
     /// A primary key a driver would not name is still a primary key: MySQL's
@@ -2880,6 +4194,11 @@ mod tests {
         assert!(drops_constraints(&Dialect::MYSQL));
         assert!(drops_constraints(&Dialect::ORACLE));
         assert!(!drops_constraints(&Dialect::SQLITE));
+        // The same products can add one to a table that exists.
+        assert!(adds_constraints(&Dialect::POSTGRES));
+        assert!(adds_constraints(&Dialect::MYSQL));
+        assert!(adds_constraints(&Dialect::ORACLE));
+        assert!(!adds_constraints(&Dialect::SQLITE));
     }
 
     /// The block under the tables is the staged state turned into statements,
@@ -2931,6 +4250,411 @@ mod tests {
                 assert_eq!(pane.plan(), None);
             })
             .expect("the window is open");
+        connected.close().expect("close");
+    }
+
+    /// The constraint dialog works on a table that exists: it offers the
+    /// columns as the batch leaves them, and what it adds is an `ADD` after
+    /// every column statement — which a real server takes, and the reload
+    /// reads back.
+    #[gpui::test]
+    fn an_existing_table_is_given_a_key_from_the_form(cx: &mut TestAppContext) {
+        let connected = crate::explorer::tests::h2_fixture("struct-add-constraint");
+        let window = pane(&connected, target("TEAM"), cx);
+
+        window
+            .update(cx, |pane, _window, cx| {
+                let structure = pane.structure().expect("the structure arrived").clone();
+                assert_eq!(pane.constraint_candidates(&structure), ["ID", "NAME"]);
+
+                // A renamed column is offered by its new name, a dropped one
+                // not at all, and an added one once it has a name.
+                pane.select(Some(Selection::Column(1)), cx);
+                pane.typed(ColumnField::Name, "TITLE".to_string(), cx);
+                assert_eq!(pane.constraint_candidates(&structure), ["ID", "TITLE"]);
+                pane.toggle_drop(1, cx);
+                assert_eq!(pane.constraint_candidates(&structure), ["ID"]);
+                pane.discard(cx);
+
+                pane.add_column(cx);
+                pane.typed(ColumnField::Name, "LEAD_ID".to_string(), cx);
+                pane.typed(ColumnField::Type, "INT".to_string(), cx);
+                assert_eq!(
+                    pane.constraint_candidates(&structure),
+                    ["ID", "NAME", "LEAD_ID"]
+                );
+
+                stage_key(
+                    pane,
+                    KeyList::Constraints,
+                    None,
+                    |editor| {
+                        editor.kind = NewConstraintKind::ForeignKey;
+                        editor.columns = vec!["LEAD_ID".to_string()];
+                    },
+                    [Some("FK_TEAM_LEAD"), Some("APP.PERSON"), Some("ID")],
+                    cx,
+                );
+                assert_eq!(pane.edits.added_constraints().len(), 1);
+                assert!(pane.editor.is_none(), "OK closed the dialog");
+                assert_eq!(pane.selected_constraint, Some(KeyRow::Added(0)));
+                assert_eq!(
+                    pane.plan(),
+                    Some(Ok(vec![
+                        "ALTER TABLE APP.TEAM ADD COLUMN LEAD_ID INT".to_string(),
+                        "ALTER TABLE APP.TEAM ADD CONSTRAINT FK_TEAM_LEAD FOREIGN KEY (LEAD_ID) \
+                         REFERENCES APP.PERSON (ID)"
+                            .to_string(),
+                    ]))
+                );
+
+                pane.apply(cx);
+                pane.confirm_apply(cx);
+            })
+            .expect("the window is open");
+        cx.run_until_parked();
+
+        window
+            .update(cx, |pane, _window, _cx| {
+                assert!(pane.apply_error.is_none(), "the batch ran");
+                assert!(!pane.has_pending_edits());
+                let structure = pane.structure().expect("the reload arrived");
+                assert!(
+                    structure.constraints.iter().any(|constraint| {
+                        constraint.kind == ConstraintKind::ForeignKey
+                            && constraint.name == "FK_TEAM_LEAD"
+                            && constraint.columns == ["LEAD_ID"]
+                            && constraint.reference.as_ref().is_some_and(|reference| {
+                                reference.table == ["APP", "PERSON"] && reference.columns == ["ID"]
+                            })
+                    }),
+                    "{:?}",
+                    structure.constraints
+                );
+            })
+            .expect("the window is open");
+        connected.close().expect("close");
+    }
+
+    /// The products that can move a column are the generator's to say, and
+    /// the one family that restates to do it is told apart from the one that
+    /// names a position.
+    #[test]
+    fn only_the_products_with_a_statement_offer_a_move() {
+        for dialect in [Dialect::MYSQL, Dialect::MARIADB] {
+            assert!(moves_columns(&dialect), "{}", dialect.name());
+            assert!(restates_to_move(&dialect), "{}", dialect.name());
+        }
+        for dialect in [
+            Dialect::GENERIC,
+            Dialect::H2,
+            Dialect::POSTGRES,
+            Dialect::SQLITE,
+            Dialect::ORACLE,
+            Dialect::MSSQL,
+            Dialect::DB2,
+        ] {
+            assert!(!moves_columns(&dialect), "{}", dialect.name());
+            assert!(!restates_to_move(&dialect), "{}", dialect.name());
+        }
+    }
+
+    /// A table being created is ordered on every product, H2 among them: the
+    /// buttons move the selected column, the selection goes with it, and the
+    /// `CREATE TABLE` is written in the new order. An existing H2 table has no
+    /// statement for it, and the pane says so instead.
+    #[gpui::test]
+    fn the_columns_of_a_new_table_are_ordered_and_an_h2_table_is_not(cx: &mut TestAppContext) {
+        let connected = crate::explorer::tests::h2_fixture("struct-order");
+        let window = create_pane(&connected, false, cx);
+        window
+            .update(cx, |pane, _window, cx| {
+                stage_new_table(pane, cx);
+                assert_eq!(pane.move_refusal(), None);
+                pane.select(Some(Selection::Added(1)), cx);
+                pane.move_selected(Toward::Front, cx);
+                assert_eq!(pane.selected, Some(Selection::Added(1)), "it went with it");
+                let structure = pane.structure().expect("blank").clone();
+                assert_eq!(pane.constraint_candidates(&structure), ["BODY", "ID"]);
+                assert!(
+                    !pane
+                        .edits
+                        .can_move(&structure, ColumnSlot::Added(1), Toward::Front)
+                );
+                let Some(Ok(batch)) = pane.plan() else {
+                    panic!("the create plans: {:?}", pane.plan());
+                };
+                assert!(
+                    batch[0].contains("BODY varchar(40),\n  ID integer NOT NULL"),
+                    "{batch:?}"
+                );
+            })
+            .expect("the window is open");
+        connected.close().expect("close");
+
+        let connected = crate::explorer::tests::h2_fixture("struct-order-h2");
+        let window = pane(&connected, target("TEAM"), cx);
+        window
+            .update(cx, |pane, _window, cx| {
+                assert_eq!(
+                    pane.move_refusal(),
+                    Some(ts!("struct.no_column_move", dialect = Dialect::H2.name()))
+                );
+                pane.select(Some(Selection::Column(1)), cx);
+                pane.move_selected(Toward::Front, cx);
+                assert!(
+                    !pane.has_pending_edits(),
+                    "nothing is staged where nothing can run"
+                );
+            })
+            .expect("the window is open");
+        connected.close().expect("close");
+    }
+
+    /// The index dialog makes an index on a table that exists, the reload reads
+    /// it back as one no constraint owns, and its drop toggle drops it again.
+    #[gpui::test]
+    fn an_index_is_made_and_dropped_from_the_form(cx: &mut TestAppContext) {
+        let connected = crate::explorer::tests::h2_fixture("struct-index");
+        let window = pane(&connected, target("TEAM"), cx);
+
+        window
+            .update(cx, |pane, _window, cx| {
+                assert!(pane.structure().expect("loaded").indexes.is_empty());
+                // Ticked in this order, which is the index's.
+                // In this order, which is the index's.
+                stage_key(
+                    pane,
+                    KeyList::Indexes,
+                    None,
+                    |editor| {
+                        editor.columns = vec!["NAME".to_string(), "ID".to_string()];
+                        editor.unique = true;
+                    },
+                    [Some("IX_TEAM_NAME"), None, None],
+                    cx,
+                );
+                assert_eq!(pane.edits.added_indexes().len(), 1);
+                assert!(pane.editor.is_none());
+                assert_eq!(
+                    pane.plan(),
+                    Some(Ok(vec![
+                        "CREATE UNIQUE INDEX APP.IX_TEAM_NAME ON APP.TEAM (NAME, ID)".to_string()
+                    ]))
+                );
+                pane.apply(cx);
+                pane.confirm_apply(cx);
+            })
+            .expect("the window is open");
+        cx.run_until_parked();
+
+        window
+            .update(cx, |pane, _window, cx| {
+                assert!(pane.apply_error.is_none(), "the batch ran");
+                let structure = pane.structure().expect("the reload arrived");
+                assert_eq!(
+                    structure.indexes,
+                    [LoadedIndex {
+                        name: "IX_TEAM_NAME".to_string(),
+                        columns: vec!["NAME".to_string(), "ID".to_string()],
+                        unique: true,
+                    }]
+                );
+                drop_row(pane, KeyList::Indexes, KeyRow::Loaded(0), cx);
+                assert_eq!(
+                    pane.plan(),
+                    Some(Ok(vec!["DROP INDEX APP.IX_TEAM_NAME".to_string()]))
+                );
+                pane.apply(cx);
+                pane.confirm_apply(cx);
+            })
+            .expect("the window is open");
+        cx.run_until_parked();
+
+        window
+            .update(cx, |pane, _window, _cx| {
+                assert!(pane.apply_error.is_none(), "the drop ran");
+                assert!(pane.structure().expect("reloaded").indexes.is_empty());
+            })
+            .expect("the window is open");
+        connected.close().expect("close");
+    }
+
+    /// An existing foreign key is edited as a drop and an add, and the dialog
+    /// starts from all of it — so the `ON DELETE CASCADE` it was made with is
+    /// still there after a rename, on the server as well as in the statement.
+    /// An existing index is made again the same way, in its new column order.
+    #[gpui::test]
+    fn an_existing_key_is_edited_without_losing_what_it_was(cx: &mut TestAppContext) {
+        let connected = crate::explorer::tests::h2_fixture("struct-key-edit");
+        let window = pane(&connected, target("PERSON"), cx);
+
+        window
+            .update(cx, |pane, _window, cx| {
+                let reference = KeyRow::Loaded(1);
+                pane.open_key_editor(KeyList::Constraints, Some(reference), cx);
+                let editor = pane.editor.clone().expect("the dialog opened");
+                assert_eq!(editor.kind, NewConstraintKind::ForeignKey);
+                assert_eq!(editor.columns, ["TEAM_ID"]);
+                assert_eq!(editor.on_delete, Some(ReferentialAction::Cascade));
+                assert_eq!(pane.key_fields[0].read(cx).content(), "FK_PERSON_TEAM");
+                assert_eq!(pane.key_fields[1].read(cx).content(), "APP.TEAM");
+                assert_eq!(pane.key_fields[2].read(cx).content(), "ID");
+                pane.cancel_key_editor(cx);
+                assert!(!pane.has_pending_edits(), "Cancel stages nothing");
+
+                stage_key(
+                    pane,
+                    KeyList::Constraints,
+                    Some(reference),
+                    |_| {},
+                    [Some("FK_PERSON_TEAM2"), None, None],
+                    cx,
+                );
+                stage_key(
+                    pane,
+                    KeyList::Indexes,
+                    Some(KeyRow::Loaded(0)),
+                    |editor| editor.columns = vec!["SALARY".to_string(), "EMAIL".to_string()],
+                    [None, None, None],
+                    cx,
+                );
+                let Some(Ok(batch)) = pane.plan() else {
+                    panic!("{:?}", pane.plan());
+                };
+                assert_eq!(
+                    batch[0],
+                    "ALTER TABLE APP.PERSON DROP CONSTRAINT FK_PERSON_TEAM"
+                );
+                assert_eq!(batch[1], "DROP INDEX APP.UX_PERSON_EMAIL");
+                assert_eq!(
+                    batch[2],
+                    "CREATE UNIQUE INDEX APP.UX_PERSON_EMAIL ON APP.PERSON (SALARY, EMAIL)"
+                );
+                assert!(
+                    batch[3].starts_with(
+                        "ALTER TABLE APP.PERSON ADD CONSTRAINT FK_PERSON_TEAM2 FOREIGN KEY \
+                         (TEAM_ID) REFERENCES APP.TEAM (ID) ON DELETE CASCADE"
+                    ),
+                    "{batch:?}"
+                );
+                pane.apply(cx);
+                pane.confirm_apply(cx);
+            })
+            .expect("the window is open");
+        cx.run_until_parked();
+
+        window
+            .update(cx, |pane, _window, _cx| {
+                assert!(pane.apply_error.is_none(), "the batch ran");
+                let structure = pane.structure().expect("the reload arrived");
+                let reference = structure
+                    .constraints
+                    .iter()
+                    .find(|constraint| constraint.name == "FK_PERSON_TEAM2")
+                    .and_then(|constraint| constraint.reference.clone())
+                    .unwrap_or_else(|| panic!("{:?}", structure.constraints));
+                assert_eq!(reference.on_delete, Some(ReferentialAction::Cascade));
+                assert_eq!(structure.indexes[0].columns, ["SALARY", "EMAIL"]);
+            })
+            .expect("the window is open");
+        connected.close().expect("close");
+    }
+
+    /// OK is lit only once the dialog holds a statement's worth: a column, an
+    /// index's name, a foreign key's table. The toolbar's buttons follow the
+    /// selection, and a dropped row cannot be edited.
+    #[gpui::test]
+    fn the_key_dialog_asks_for_what_a_statement_needs(cx: &mut TestAppContext) {
+        let connected = crate::explorer::tests::h2_fixture("struct-key-ready");
+        let window = pane(&connected, target("TEAM"), cx);
+
+        window
+            .update(cx, |pane, _window, cx| {
+                pane.open_key_editor(KeyList::Indexes, None, cx);
+                assert!(!pane.key_editor_ready(cx), "no column yet");
+                pane.edit_key(cx, |editor| editor.columns.push("NAME".to_string()));
+                assert!(!pane.key_editor_ready(cx), "an index needs a name");
+                pane.key_fields[0]
+                    .update(cx, |input, cx| input.set_content("IX_A".to_string(), cx));
+                assert!(pane.key_editor_ready(cx));
+                pane.cancel_key_editor(cx);
+
+                pane.open_key_editor(KeyList::Constraints, None, cx);
+                pane.edit_key(cx, |editor| {
+                    editor.kind = NewConstraintKind::ForeignKey;
+                    editor.columns.push("ID".to_string());
+                });
+                assert!(!pane.key_editor_ready(cx), "a reference needs a table");
+                pane.key_fields[1].update(cx, |input, cx| {
+                    input.set_content("APP.PERSON".to_string(), cx)
+                });
+                assert!(pane.key_editor_ready(cx));
+                // A unique constraint needs no name and no table.
+                pane.edit_key(cx, |editor| editor.kind = NewConstraintKind::Unique);
+                pane.key_fields[1].update(cx, |input, cx| input.set_content(String::new(), cx));
+                assert!(pane.key_editor_ready(cx));
+                pane.confirm_key_editor(cx);
+                assert_eq!(
+                    pane.plan(),
+                    Some(Ok(vec!["ALTER TABLE APP.TEAM ADD UNIQUE (ID)".to_string()])),
+                    "a reference's fields are not carried into another kind"
+                );
+
+                let key = KeyRow::Loaded(0);
+                assert!(pane.can_edit_key(KeyList::Constraints, key));
+                drop_row(pane, KeyList::Constraints, key, cx);
+                assert!(!pane.can_edit_key(KeyList::Constraints, key), "it is going");
+                pane.open_key_editor(KeyList::Constraints, Some(key), cx);
+                assert!(pane.editor.is_none());
+            })
+            .expect("the window is open");
+        connected.close().expect("close");
+    }
+
+    /// The header's drop button asks the workspace and writes nothing itself,
+    /// and a pane holding staged edits refuses it the way a reload is refused.
+    #[gpui::test]
+    fn the_drop_button_asks_the_shell_and_only_from_a_clean_pane(cx: &mut TestAppContext) {
+        let connected = crate::explorer::tests::h2_fixture("struct-drop-request");
+        let window = pane(&connected, target("TEAM"), cx);
+        let asked = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let pane = window.update(cx, |_pane, _window, cx| cx.entity()).unwrap();
+        let _subscription = cx.update(|cx| {
+            let asked = asked.clone();
+            cx.subscribe(&pane, move |_pane, event, _cx| {
+                if let StructPaneEvent::DropRequested(target) = event {
+                    asked.borrow_mut().push(target.clone());
+                }
+            })
+        });
+
+        window
+            .update(cx, |pane, _window, cx| {
+                assert!(pane.can_drop());
+                pane.add_column(cx);
+                pane.request_drop(cx);
+                assert_eq!(
+                    pane.notice.as_ref().map(|notice| notice.text.clone()),
+                    Some(ts!("struct.discard_first"))
+                );
+                pane.discard(cx);
+                pane.request_drop(cx);
+            })
+            .expect("the window is open");
+        cx.run_until_parked();
+        assert_eq!(*asked.borrow(), [target("TEAM")]);
+
+        // A detached pane has no session to drop over.
+        window
+            .update(cx, |pane, _window, cx| {
+                pane.detach(cx);
+                assert!(!pane.can_drop());
+                pane.request_drop(cx);
+            })
+            .expect("the window is open");
+        cx.run_until_parked();
+        assert_eq!(asked.borrow().len(), 1);
         connected.close().expect("close");
     }
 
@@ -3042,6 +4766,7 @@ mod tests {
                 pane.add_column(cx);
                 pane.renamed("SQUAD".to_string(), cx);
                 assert!(!pane.has_pending_edits(), "nothing may be staged");
+                assert!(!pane.can_drop(), "nor dropped");
             })
             .expect("the window is open");
         connected.close().expect("close");
@@ -3215,7 +4940,7 @@ mod tests {
         connected.close().expect("close");
     }
 
-    /// The constraint form is the only place a table gets a key or a reference,
+    /// The constraint dialog is the only place a table gets a key or a reference,
     /// and both reach the statement.
     #[gpui::test]
     fn a_key_and_a_reference_reach_the_create_statement(cx: &mut TestAppContext) {
@@ -3226,38 +4951,53 @@ mod tests {
             .update(cx, |pane, _window, cx| {
                 stage_new_table(pane, cx);
 
-                // Only the columns being defined can be ticked, which in create
+                // Only the columns being defined can be offered, which in create
                 // mode is the whole of what the table will have.
                 let structure = pane.structure().expect("loaded").clone();
                 assert_eq!(pane.constraint_candidates(&structure), ["ID", "BODY"]);
 
-                // A named primary key over ID.
-                pane.set_constraint_kind(NewConstraintKind::PrimaryKey, cx);
-                pane.toggle_constraint_column("ID", cx);
-                pane.constraint_fields[0]
-                    .update(cx, |input, cx| input.set_content("NOTE_PK".to_string(), cx));
-                pane.add_constraint(cx);
-                assert!(
-                    pane.constraint_columns.is_empty(),
-                    "the form emptied itself for the next one"
-                );
+                // A named primary key over ID — the kind a new constraint
+                // starts as while the table has no key.
+                pane.open_key_editor(KeyList::Constraints, None, cx);
                 assert_eq!(
-                    pane.constraint_fields[0].read(cx).content(),
-                    "",
-                    "and so did its name field"
+                    pane.editor.as_ref().map(|editor| editor.kind),
+                    Some(NewConstraintKind::PrimaryKey)
+                );
+                pane.cancel_key_editor(cx);
+                stage_key(
+                    pane,
+                    KeyList::Constraints,
+                    None,
+                    |editor| editor.columns = vec!["ID".to_string()],
+                    [Some("NOTE_PK"), None, None],
+                    cx,
                 );
 
-                // An unnamed foreign key from BODY to a table named as free
-                // text, with the other side left to that table's own key.
-                pane.set_constraint_kind(NewConstraintKind::ForeignKey, cx);
-                pane.toggle_constraint_column("BODY", cx);
-                pane.toggle_constraint_column("ID", cx);
-                pane.toggle_constraint_column("BODY", cx);
-                assert_eq!(pane.constraint_columns, ["ID"], "ticked, and unticked");
-                pane.constraint_fields[1].update(cx, |input, cx| {
-                    input.set_content("APP.TEAM".to_string(), cx)
-                });
-                pane.add_constraint(cx);
+                // An unnamed foreign key from ID to a table named as free
+                // text, with the other side left to that table's own key; a
+                // new constraint is now a unique one until told otherwise.
+                pane.open_key_editor(KeyList::Constraints, None, cx);
+                assert_eq!(
+                    pane.editor.as_ref().map(|editor| editor.kind),
+                    Some(NewConstraintKind::Unique)
+                );
+                assert_eq!(
+                    pane.key_fields[0].read(cx).content(),
+                    "",
+                    "a new one starts empty"
+                );
+                pane.cancel_key_editor(cx);
+                stage_key(
+                    pane,
+                    KeyList::Constraints,
+                    None,
+                    |editor| {
+                        editor.kind = NewConstraintKind::ForeignKey;
+                        editor.columns = vec!["ID".to_string()];
+                    },
+                    [Some(""), Some("APP.TEAM"), Some("")],
+                    cx,
+                );
 
                 assert_eq!(
                     pane.plan(),
@@ -3279,9 +5019,8 @@ mod tests {
                     "a name, two columns, two keys"
                 );
 
-                // Taken back off, which is the only edit a staged constraint
-                // has.
-                pane.remove_added_constraint(0, cx);
+                // Taken back off by the toolbar's third button.
+                drop_row(pane, KeyList::Constraints, KeyRow::Added(0), cx);
                 assert_eq!(pane.edits.added_constraints().len(), 1);
                 assert_eq!(
                     pane.edits.added_constraints()[0].kind,
@@ -3308,19 +5047,26 @@ mod tests {
         let _subscription = cx.update(|cx| {
             let created = created.clone();
             cx.subscribe(&pane, move |_pane, event, _cx| {
-                let StructPaneEvent::Created(target) = event;
-                created.borrow_mut().push(target.clone());
+                if let StructPaneEvent::Created(target) = event {
+                    created.borrow_mut().push(target.clone());
+                }
             })
         });
 
         window
             .update(cx, |pane, _window, cx| {
                 stage_new_table(pane, cx);
-                pane.set_constraint_kind(NewConstraintKind::PrimaryKey, cx);
-                pane.toggle_constraint_column("ID", cx);
-                pane.constraint_fields[0]
-                    .update(cx, |input, cx| input.set_content("NOTE_PK".to_string(), cx));
-                pane.add_constraint(cx);
+                stage_key(
+                    pane,
+                    KeyList::Constraints,
+                    None,
+                    |editor| {
+                        editor.kind = NewConstraintKind::PrimaryKey;
+                        editor.columns = vec!["ID".to_string()];
+                    },
+                    [Some("NOTE_PK"), None, None],
+                    cx,
+                );
 
                 pane.apply(cx);
                 assert_eq!(
@@ -3400,8 +5146,9 @@ mod tests {
         let _subscription = cx.update(|cx| {
             let created = created.clone();
             cx.subscribe(&pane, move |_pane, event, _cx| {
-                let StructPaneEvent::Created(target) = event;
-                created.borrow_mut().push(target.clone());
+                if let StructPaneEvent::Created(target) = event {
+                    created.borrow_mut().push(target.clone());
+                }
             })
         });
 
@@ -3458,6 +5205,71 @@ mod tests {
         connected.close().expect("close");
     }
 
+    /// A create whose table is made and one of whose indexes is refused has
+    /// made the table: the pane becomes its editor, as a create that succeeded
+    /// does, and says which statement stopped.
+    #[gpui::test]
+    fn a_create_stopped_at_an_index_has_made_the_table(cx: &mut TestAppContext) {
+        let connected = crate::explorer::tests::h2_fixture("struct-create-index");
+        let window = create_pane(&connected, false, cx);
+        let created = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let pane = window.update(cx, |_pane, _window, cx| cx.entity()).unwrap();
+        let _subscription = cx.update(|cx| {
+            let created = created.clone();
+            cx.subscribe(&pane, move |_pane, event, _cx| {
+                if let StructPaneEvent::Created(target) = event {
+                    created.borrow_mut().push(target.clone());
+                }
+            })
+        });
+
+        window
+            .update(cx, |pane, _window, cx| {
+                stage_new_table(pane, cx);
+                stage_key(
+                    pane,
+                    KeyList::Indexes,
+                    None,
+                    |editor| editor.columns = vec!["BODY".to_string()],
+                    [Some("IX_NOTE_BODY"), None, None],
+                    cx,
+                );
+                // An index whose name is already taken in the schema: H2
+                // refuses the second statement after taking the first.
+                stage_key(
+                    pane,
+                    KeyList::Indexes,
+                    None,
+                    |editor| editor.columns = vec!["ID".to_string()],
+                    [Some("IX_NOTE_BODY"), None, None],
+                    cx,
+                );
+                pane.apply(cx);
+                assert_eq!(pane.preview.as_ref().map(Vec::len), Some(3));
+                pane.confirm_apply(cx);
+            })
+            .expect("the window is open");
+        cx.run_until_parked();
+
+        window
+            .update(cx, |pane, _window, _cx| {
+                assert!(pane.apply_error.is_some(), "the second index was refused");
+                assert_eq!(pane.mode, Mode::Alter, "the table was made");
+                assert_eq!(pane.target.name, "NOTE");
+                assert_eq!(created.borrow().len(), 1, "the explorer hears of it");
+                assert!(!pane.has_pending_edits());
+                let structure = pane.structure().expect("the reload arrived");
+                assert_eq!(
+                    columns_named(structure),
+                    ["ID INTEGER", "BODY CHARACTER VARYING(40)"]
+                );
+                let names: Vec<&str> = structure.indexes.iter().map(|i| i.name.as_str()).collect();
+                assert_eq!(names, ["IX_NOTE_BODY"], "the first index was made");
+            })
+            .expect("the window is open");
+        connected.close().expect("close");
+    }
+
     /// A read-only profile creates nothing either: the same flag, in the same
     /// words, on the mode that would have written a table rather than changed
     /// one.
@@ -3472,11 +5284,20 @@ mod tests {
                 assert!(pane.structure().is_some(), "the empty pane still draws");
 
                 stage_new_table(pane, cx);
-                pane.toggle_constraint_column("ID", cx);
-                pane.set_constraint_kind(NewConstraintKind::ForeignKey, cx);
-                pane.add_constraint(cx);
+                pane.open_key_editor(KeyList::Constraints, None, cx);
+                assert!(pane.editor.is_none(), "a read-only pane opens no dialog");
+                pane.editor = Some(KeyEditor {
+                    list: KeyList::Constraints,
+                    row: None,
+                    kind: NewConstraintKind::PrimaryKey,
+                    unique: false,
+                    columns: vec!["ID".to_string()],
+                    on_delete: None,
+                    on_update: None,
+                    menu: None,
+                });
+                pane.confirm_key_editor(cx);
                 assert!(!pane.has_pending_edits(), "nothing may be staged");
-                assert!(pane.constraint_columns.is_empty());
 
                 // And past the form, in case it were ever gone round.
                 pane.edits.set_rename(Some("NOTE".to_string()));
@@ -3492,7 +5313,7 @@ mod tests {
         // Read straight off the session and not through the pane: a table that
         // was never made answers no columns, which is how the catalog says a
         // table is not there.
-        let made = load_structure(connected.session(), &target("NOTE"))
+        let made = load_structure(connected.session(), &target("NOTE"), &Dialect::H2)
             .map(|structure| !structure.columns.is_empty())
             .unwrap_or(false);
         assert!(!made, "a table was created over a read-only connection");
@@ -3559,7 +5380,7 @@ mod tests {
     /// the table itself.
     fn server_columns(connected: &Connected, table: &str) -> Vec<String> {
         columns_named(
-            &load_structure(connected.session(), &target(table))
+            &load_structure(connected.session(), &target(table), &Dialect::H2)
                 .unwrap_or_else(|error| panic!("{table}: {error}")),
         )
     }
@@ -3865,7 +5686,31 @@ mod tests {
                 pane.select(Some(Selection::Column(1)), cx);
                 pane.typed(ColumnField::Type, "BIGINT".to_string(), cx);
                 pane.toggle_drop(2, cx);
-                pane.toggle_constraint_drop(1, cx);
+                drop_row(pane, KeyList::Constraints, KeyRow::Loaded(1), cx);
+                drop_row(pane, KeyList::Indexes, KeyRow::Loaded(0), cx);
+                stage_key(
+                    pane,
+                    KeyList::Indexes,
+                    None,
+                    |editor| {
+                        editor.columns = vec!["EMAIL".to_string()];
+                        editor.unique = true;
+                    },
+                    [Some("UX_EMAIL_2"), None, None],
+                    cx,
+                );
+                // A key changed, and the dialog left up over the foreign key
+                // once its drop mark is off, so both draw.
+                stage_key(
+                    pane,
+                    KeyList::Constraints,
+                    Some(KeyRow::Loaded(0)),
+                    |editor| editor.columns.push("EMAIL".to_string()),
+                    [None, None, None],
+                    cx,
+                );
+                drop_row(pane, KeyList::Constraints, KeyRow::Loaded(1), cx);
+                pane.open_key_editor(KeyList::Constraints, Some(KeyRow::Loaded(1)), cx);
                 pane.renamed("HUMAN".to_string(), cx);
                 pane.add_column(cx);
                 pane.typed(ColumnField::Name, "MEMO".to_string(), cx);
@@ -3922,7 +5767,7 @@ mod tests {
     }
 
     /// And every state of the create mode draws, which is a different set of
-    /// elements: the name block moves to the front, the constraint form appears
+    /// elements: the name block moves to the front, the constraint dialog appears
     /// under a table that may have nothing in it, and its last two fields exist
     /// on one of the three kinds only.
     #[gpui::test]
@@ -3932,23 +5777,63 @@ mod tests {
         let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
         vcx.run_until_parked();
 
-        // The pane as it opens: no columns to tick, no constraints to list.
+        // The pane as it opens, with the dialog over a new foreign key that
+        // has no column to offer yet.
         window
             .update(&mut vcx, |pane, _window, cx| {
-                pane.set_constraint_kind(NewConstraintKind::ForeignKey, cx);
+                pane.open_key_editor(KeyList::Constraints, None, cx);
+                pane.edit_key(cx, |editor| {
+                    editor.kind = NewConstraintKind::ForeignKey;
+                    editor.menu = Some(KeyMenu::OnDelete);
+                });
             })
+            .expect("the window is open");
+        vcx.run_until_parked();
+        window
+            .update(&mut vcx, |pane, _window, cx| pane.cancel_key_editor(cx))
             .expect("the window is open");
         vcx.run_until_parked();
 
         window
             .update(&mut vcx, |pane, _window, cx| {
                 stage_new_table(pane, cx);
-                pane.toggle_constraint_column("ID", cx);
-                pane.set_constraint_kind(NewConstraintKind::Unique, cx);
-                pane.add_constraint(cx);
-                pane.set_constraint_kind(NewConstraintKind::ForeignKey, cx);
-                pane.toggle_constraint_column("BODY", cx);
-                pane.add_constraint(cx);
+                stage_key(
+                    pane,
+                    KeyList::Constraints,
+                    None,
+                    |editor| {
+                        editor.kind = NewConstraintKind::Unique;
+                        editor.columns = vec!["ID".to_string()];
+                    },
+                    [None, None, None],
+                    cx,
+                );
+                stage_key(
+                    pane,
+                    KeyList::Constraints,
+                    None,
+                    |editor| {
+                        editor.kind = NewConstraintKind::ForeignKey;
+                        editor.columns = vec!["BODY".to_string()];
+                        editor.on_delete = Some(ReferentialAction::Cascade);
+                    },
+                    [None, Some("APP.TEAM"), Some("NAME")],
+                    cx,
+                );
+                stage_key(
+                    pane,
+                    KeyList::Indexes,
+                    None,
+                    |editor| editor.columns = vec!["BODY".to_string()],
+                    [Some("IX_BODY"), None, None],
+                    cx,
+                );
+                // The dialog over the index, with the column dropdown open.
+                pane.open_key_editor(KeyList::Indexes, Some(KeyRow::Added(0)), cx);
+                pane.edit_key(cx, |editor| editor.menu = Some(KeyMenu::Column));
+                // The move buttons, which a new table has on every product.
+                pane.select(Some(Selection::Added(0)), cx);
+                pane.move_selected(Toward::Back, cx);
             })
             .expect("the window is open");
         vcx.run_until_parked();
@@ -3995,15 +5880,31 @@ mod tests {
             ts!("struct.no_selection"),
             ts!("struct.name"),
             ts!("struct.has_default"),
+            ts!("struct.move_up"),
+            ts!("struct.move_down"),
+            ts!("struct.no_column_move", dialect = "PostgreSQL"),
+            ts!("struct.no_column_definition"),
             ts!("struct.constraints"),
             ts!("struct.kind"),
             ts!("struct.empty"),
             ts!("struct.no_constraint_drop", dialect = "SQLite"),
-            ts!("struct.new_constraint"),
+            ts!("struct.no_constraint_add", dialect = "SQLite"),
             ts!("struct.constraint_name"),
             ts!("struct.references"),
             ts!("struct.referenced_columns"),
-            ts!("struct.add_constraint"),
+            ts!("struct.add_key"),
+            ts!("struct.edit_key"),
+            ts!("struct.key_ok"),
+            ts!("struct.key_columns"),
+            ts!("struct.no_key_columns"),
+            ts!("struct.add_key_column"),
+            ts!("struct.action_default"),
+            ts!("struct.no_action_clause", dialect = "Oracle"),
+            ts!("struct.add_constraint_title"),
+            ts!("struct.edit_constraint_title"),
+            ts!("struct.add_index_title"),
+            ts!("struct.edit_index_title"),
+            ts!("struct.indexes"),
             ts!("struct.rename_table"),
             ts!("struct.new_name"),
             ts!("struct.new_table"),
@@ -4019,6 +5920,7 @@ mod tests {
             ts!("struct.apply_stopped", number = 2, total = 3, committed = 1),
             ts!("menu.view_structure"),
             ts!("menu.new_table"),
+            ts!("menu.drop_table"),
         ] {
             assert!(!label.is_empty(), "empty label");
             assert!(!label.starts_with("struct."), "untranslated {label:?}");
@@ -4035,9 +5937,13 @@ mod tests {
         assert_eq!(NewConstraintKind::PrimaryKey.keyword(), "PRIMARY KEY");
         assert_eq!(NewConstraintKind::Unique.keyword(), "UNIQUE");
         assert_eq!(NewConstraintKind::ForeignKey.keyword(), "FOREIGN KEY");
+        assert_eq!(index_kind(false), "INDEX");
+        assert_eq!(index_kind(true), "UNIQUE INDEX");
         // The scope is named in the create-mode heading, so a language that
         // dropped the placeholder would lose the schema.
         assert!(ts!("struct.new_table_in", scope = "APP").contains("APP"));
+        assert!(ts!("struct.no_constraint_add", dialect = "SQLite").contains("SQLite"));
+        assert!(ts!("struct.no_column_move", dialect = "PostgreSQL").contains("PostgreSQL"));
     }
 
     /// Nothing is asked for from the constructor: the host has a tab to open

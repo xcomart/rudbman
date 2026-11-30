@@ -29,6 +29,11 @@
 //! and it is rugpui's rather than any one application's.
 
 pub use rugpui_shell::icons::icon;
+use std::path::{Path, PathBuf};
+
+use gpui::App;
+use rudbkit_core::dialects::{IconRef, icon_ref};
+use rugpui::ImagePath;
 use rugpui_shell::icons::{IconSet, WINDOW_CONTROL_ICONS};
 
 /// The button at the end of the tab strip that lists every open tab.
@@ -149,6 +154,143 @@ pub const CHEVRON_RIGHT: &str = "icons/chevron-right.svg";
 /// rather than as a different mark.
 pub const CHEVRON_DOWN: &str = "icons/chevron-down.svg";
 
+// --- driver marks ------------------------------------------------------------
+
+/// The mark of a driver whose product this build has no logo for: a database
+/// cylinder.
+pub const GENERIC_DRIVER: &str = "icons/drivers/generic.png";
+
+/// The products' own logos, by the stem a driver definition's `icon` names,
+/// drawn beside a driver in the connection dialog's picker and the driver
+/// manager's list. Unlike the glyphs above they are color images, drawn with
+/// [`img`](gpui::img) as they are: a tinted `svg` would make every product's
+/// mark the same gray shape. Each is a 64 px square with the logo trimmed and
+/// centered; `../assets/drivers/README.md` says where each came from.
+const DRIVER_MARKS: &[(&str, &[u8])] = &[
+    (
+        "icons/drivers/altibase.png",
+        include_bytes!("../assets/drivers/altibase.png"),
+    ),
+    (
+        "icons/drivers/cockroachdb.png",
+        include_bytes!("../assets/drivers/cockroachdb.png"),
+    ),
+    (
+        "icons/drivers/cubrid.png",
+        include_bytes!("../assets/drivers/cubrid.png"),
+    ),
+    (
+        "icons/drivers/db2.png",
+        include_bytes!("../assets/drivers/db2.png"),
+    ),
+    (
+        "icons/drivers/firebird.png",
+        include_bytes!("../assets/drivers/firebird.png"),
+    ),
+    (
+        "icons/drivers/generic.png",
+        include_bytes!("../assets/drivers/generic.png"),
+    ),
+    (
+        "icons/drivers/h2.png",
+        include_bytes!("../assets/drivers/h2.png"),
+    ),
+    (
+        "icons/drivers/mariadb.png",
+        include_bytes!("../assets/drivers/mariadb.png"),
+    ),
+    (
+        "icons/drivers/mongodb.png",
+        include_bytes!("../assets/drivers/mongodb.png"),
+    ),
+    (
+        "icons/drivers/mssql.png",
+        include_bytes!("../assets/drivers/mssql.png"),
+    ),
+    (
+        "icons/drivers/mysql.png",
+        include_bytes!("../assets/drivers/mysql.png"),
+    ),
+    (
+        "icons/drivers/oracle.png",
+        include_bytes!("../assets/drivers/oracle.png"),
+    ),
+    (
+        "icons/drivers/postgresql.png",
+        include_bytes!("../assets/drivers/postgresql.png"),
+    ),
+    (
+        "icons/drivers/sqlite.png",
+        include_bytes!("../assets/drivers/sqlite.png"),
+    ),
+    (
+        "icons/drivers/tidb.png",
+        include_bytes!("../assets/drivers/tidb.png"),
+    ),
+];
+
+/// The images `driver` may be drawn with, best first.
+///
+/// A driver on a dialect profile wears the icon the profile's `driver`
+/// section names, so that a definition offered by an older version of the
+/// profile follows the newer's; then the definition's own `icon`; then the
+/// mark of the built-in dialect it names. An icon is the name of a mark this
+/// build ships or an image file ([`rudbkit_core::dialects::icon_ref`]), a
+/// relative one taken from `profiles`, the profiles' folder. A name this build
+/// has no mark for gives way to the next, and so does `generic`, which names
+/// no product: a Db2 definition from before Db2 had a mark gets it.
+fn driver_images(driver: &rudbman_core::DriverDef, profiles: &Path) -> Vec<ImagePath> {
+    let report = rudbman_core::dialects::current();
+    let profile = report
+        .entry_for(&driver.dialect)
+        .filter(|entry| entry.failure().is_none())
+        .and_then(|entry| entry.driver.as_ref()?.icon.clone());
+    let dialect = rudbkit_core::dialects::built_in(&driver.dialect).map(|dialect| match dialect {
+        "postgres" => "postgresql",
+        other => other,
+    });
+    [profile.as_deref(), driver.icon.as_deref(), dialect]
+        .into_iter()
+        .flatten()
+        .filter_map(|icon| match icon_ref(icon, profiles) {
+            IconRef::File(path) => Some(ImagePath::from(path)),
+            IconRef::Mark("generic") => None,
+            IconRef::Mark(stem) => driver_mark(stem).map(ImagePath::from),
+        })
+        .collect()
+}
+
+/// The image `driver` is drawn with: the first of its images (see
+/// [`driver_images`]) that can be read, or [`GENERIC_DRIVER`].
+pub fn driver_icon(driver: &rudbman_core::DriverDef, cx: &mut App) -> ImagePath {
+    let profiles = rudbman_core::dialects_dir().unwrap_or_default();
+    driver_images(driver, &profiles)
+        .into_iter()
+        .find(|image| rugpui::image_loads(image, cx))
+        .unwrap_or_else(|| ImagePath::from(GENERIC_DRIVER))
+}
+
+/// An image file `driver`'s icon names that cannot be read as an image: what
+/// the driver manager says, since another mark is drawn in its place.
+pub fn unreadable_icon(driver: &rudbman_core::DriverDef, cx: &mut App) -> Option<PathBuf> {
+    let profiles = rudbman_core::dialects_dir().unwrap_or_default();
+    driver_images(driver, &profiles)
+        .into_iter()
+        .find_map(|image| match &image {
+            ImagePath::File(path) if !rugpui::image_loads(&image, cx) => Some(path.to_path_buf()),
+            _ => None,
+        })
+}
+
+/// The asset path of the mark whose stem is `stem`, if this build has it.
+fn driver_mark(stem: &str) -> Option<&'static str> {
+    DRIVER_MARKS.iter().map(|(path, _)| *path).find(|path| {
+        path.strip_prefix("icons/drivers/")
+            .and_then(|file| file.strip_suffix(".png"))
+            == Some(stem)
+    })
+}
+
 /// rudbman's own icons, paired with the bytes [`ICONS`] hands back for them.
 const OWN: &[(&str, &[u8])] = &[
     (COMMIT, include_bytes!("../assets/icons/commit.svg")),
@@ -213,7 +355,7 @@ const OWN: &[(&str, &[u8])] = &[
 /// answers the missing paths with `None` and paints nothing, so the explorer
 /// tree grows a column of blank arrows and every dropdown loses its chevron.
 /// The `rugpui/` segment in those paths keeps them clear of rudbman's own.
-pub const ICONS: IconSet = IconSet::new(&[OWN, WINDOW_CONTROL_ICONS, rugpui::ICONS]);
+pub const ICONS: IconSet = IconSet::new(&[OWN, DRIVER_MARKS, WINDOW_CONTROL_ICONS, rugpui::ICONS]);
 
 #[cfg(test)]
 mod tests {
@@ -247,6 +389,96 @@ mod tests {
     }
 
     #[test]
+    fn every_driver_mark_is_a_png_and_every_built_in_has_one() {
+        for (name, bytes) in DRIVER_MARKS {
+            assert!(
+                bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+                "{name} is not a PNG"
+            );
+        }
+        for driver in rudbman_core::DriverDef::builtins() {
+            let icon = driver
+                .icon
+                .as_deref()
+                .expect("every built-in names an icon");
+            assert!(driver_mark(icon).is_some(), "{}: no mark {icon}", driver.id);
+        }
+    }
+
+    fn driver(icon: Option<&str>, dialect: &str) -> rudbman_core::DriverDef {
+        rudbman_core::DriverDef {
+            icon: icon.map(str::to_string),
+            dialect: dialect.to_string(),
+            ..rudbman_core::DriverDef::default()
+        }
+    }
+
+    #[test]
+    fn a_driver_without_a_mark_of_its_own_takes_its_dialects() {
+        let base = std::path::Path::new("/config/dialects");
+        let images = |icon, dialect| driver_images(&driver(icon, dialect), base);
+        let mark = |stem: &'static str| ImagePath::from(stem);
+        assert_eq!(
+            images(Some("oracle"), "generic"),
+            [mark("icons/drivers/oracle.png")]
+        );
+        assert_eq!(
+            images(None, "PostgreSQL"),
+            [mark("icons/drivers/postgresql.png")]
+        );
+        assert_eq!(
+            images(Some("nothing"), "mssql"),
+            [mark("icons/drivers/mssql.png")]
+        );
+        assert_eq!(images(None, "generic"), []);
+        assert_eq!(images(None, "nosuch"), []);
+        assert_eq!(
+            images(Some("generic"), "db2"),
+            [mark("icons/drivers/db2.png")]
+        );
+        assert_eq!(
+            images(Some("acme.svg"), "mysql"),
+            [
+                ImagePath::from(base.join("acme.svg")),
+                mark("icons/drivers/mysql.png")
+            ],
+            "a file, from the profiles' folder, before the dialect's mark"
+        );
+    }
+
+    /// An icon file that is an image is drawn; one that is not gives way, and
+    /// is what the driver manager reports.
+    #[gpui::test]
+    fn an_icon_file_is_drawn_or_reported(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let good = dir.path().join("good.svg");
+        std::fs::write(
+            &good,
+            "<svg xmlns='http://www.w3.org/2000/svg' width='8' height='8'><rect width='8' height='8'/></svg>",
+        )
+        .expect("write");
+        let bad = dir.path().join("bad.png");
+        std::fs::write(&bad, "not an image").expect("write");
+        let good_icon = good.display().to_string();
+        let bad_icon = bad.display().to_string();
+        cx.update(|cx| {
+            let drawn = driver_icon(&driver(Some(&good_icon), "nosuch"), cx);
+            assert_eq!(drawn, ImagePath::from(good.clone()));
+            assert_eq!(
+                unreadable_icon(&driver(Some(&good_icon), "nosuch"), cx),
+                None
+            );
+
+            let fallback = driver_icon(&driver(Some(&bad_icon), "nosuch"), cx);
+            assert_eq!(fallback, ImagePath::from(GENERIC_DRIVER));
+            assert_eq!(
+                unreadable_icon(&driver(Some(&bad_icon), "nosuch"), cx),
+                Some(bad.clone())
+            );
+        });
+    }
+
+    #[test]
     fn an_unknown_path_is_not_an_error() {
         assert!(
             ICONS
@@ -277,7 +509,7 @@ mod tests {
         }
         assert_eq!(
             ICONS.len(),
-            OWN.len() + WINDOW_CONTROL_ICONS.len() + rugpui::ICONS.len()
+            OWN.len() + DRIVER_MARKS.len() + WINDOW_CONTROL_ICONS.len() + rugpui::ICONS.len()
         );
     }
 
