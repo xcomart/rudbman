@@ -1362,14 +1362,10 @@ impl Render for ExtractDialog {
                     "extract-modal",
                     ts!("extract.title"),
                     rugpui::scaled(DIALOG_WIDTH, cx),
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(14.))
-                        .child(body)
-                        .child(footer),
+                    body,
                     on_dismiss,
                 )
+                .footer(footer)
                 // A press beside the card is the least deliberate gesture
                 // there is, so while a job runs it is the one that does
                 // nothing at all — not even ask; `Escape` asks (see

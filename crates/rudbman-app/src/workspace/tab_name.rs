@@ -116,32 +116,30 @@ impl Workspace {
                     .text_size(rugpui::TextSize::Sm.size(cx))
                     .text_color(theme.text_muted)
                     .child(ts!("tab_name.hint")),
-            )
+            );
+        let footer = div()
+            .flex()
+            .justify_end()
+            .gap(px(8.))
             .child(
-                div()
-                    .flex()
-                    .justify_end()
-                    .gap(px(8.))
-                    .child(
-                        Button::new("tab-name-cancel", ts!("common.cancel"))
-                            .variant(ButtonVariant::Secondary)
-                            .on_click({
-                                let this = this.clone();
-                                move |_, window, cx| {
-                                    this.update(cx, |workspace, cx| {
-                                        workspace.finish_tab_name(false, window, cx)
-                                    });
-                                }
-                            }),
-                    )
-                    .child(Button::new("tab-name-save", ts!("common.save")).on_click(
+                Button::new("tab-name-cancel", ts!("common.cancel"))
+                    .variant(ButtonVariant::Secondary)
+                    .on_click({
+                        let this = this.clone();
                         move |_, window, cx| {
                             this.update(cx, |workspace, cx| {
-                                workspace.finish_tab_name(true, window, cx)
+                                workspace.finish_tab_name(false, window, cx)
                             });
-                        },
-                    )),
-            );
+                        }
+                    }),
+            )
+            .child(Button::new("tab-name-save", ts!("common.save")).on_click(
+                move |_, window, cx| {
+                    this.update(cx, |workspace, cx| {
+                        workspace.finish_tab_name(true, window, cx)
+                    });
+                },
+            ));
         Some(
             modal(
                 "tab-name-dialog",
@@ -154,6 +152,7 @@ impl Workspace {
                     });
                 },
             )
+            .footer(footer)
             .into_any_element(),
         )
     }

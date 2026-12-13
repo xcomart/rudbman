@@ -702,7 +702,13 @@ impl Render for LobDialog {
                     .text_size(rugpui::TextSize::Xs.size(cx))
                     .text_color(chrome.text_muted)
                     .child(message)
-            }))
+            }));
+        // The question and the buttons stay under the value, however short
+        // the window: it is the editor that gives up height.
+        let footer = div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
             .children(self.confirm_close.then(|| {
                 div()
                     .flex()
@@ -753,13 +759,16 @@ impl Render for LobDialog {
         div()
             .absolute()
             .inset_0()
-            .child(modal(
-                "lob-dialog",
-                self.title.clone(),
-                rugpui::scaled(760., cx),
-                body,
-                move |_, cx| this.update(cx, |dialog, cx| dialog.request_close(cx)),
-            ))
+            .child(
+                modal(
+                    "lob-dialog",
+                    self.title.clone(),
+                    rugpui::scaled(760., cx),
+                    body,
+                    move |_, cx| this.update(cx, |dialog, cx| dialog.request_close(cx)),
+                )
+                .footer(footer),
+            )
             .children(menu)
     }
 }

@@ -694,37 +694,33 @@ impl Workspace {
                 "close-question",
                 title,
                 rugpui::scaled(460., cx),
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(12.))
-                    .child(
-                        div()
-                            .relative()
-                            .flex()
-                            .flex_col()
-                            .min_h_0()
-                            .child(
-                                div()
-                                    .id("close-question-body")
-                                    .track_scroll(&self.close_scroll)
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(4.))
-                                    .max_h(rugpui::scaled(240., cx))
-                                    .overflow_y_scroll()
-                                    .restrict_scroll_to_axis()
-                                    .children(body.into_iter().map(line)),
-                            )
-                            .with_scrollbar("close-question-scrollbar", &self.close_scroll),
-                    )
-                    .child(buttons),
+                div().flex().flex_col().gap(px(12.)).child(
+                    div()
+                        .relative()
+                        .flex()
+                        .flex_col()
+                        .min_h_0()
+                        .child(
+                            div()
+                                .id("close-question-body")
+                                .track_scroll(&self.close_scroll)
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.))
+                                .max_h(rugpui::scaled(240., cx))
+                                .overflow_y_scroll()
+                                .restrict_scroll_to_axis()
+                                .children(body.into_iter().map(line)),
+                        )
+                        .with_scrollbar("close-question-scrollbar", &self.close_scroll),
+                ),
                 move |window, cx| {
                     dismiss.update(cx, |workspace, cx| {
                         workspace.answer_close(CloseAnswer::Cancel, window, cx);
                     });
                 },
             )
+            .footer(buttons)
             // The default answer takes the keyboard: Save over a file — it
             // loses nothing — and Cancel over a connection, whose other answer
             // rolls a transaction back. `Escape` is Cancel either way.

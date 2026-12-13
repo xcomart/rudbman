@@ -1838,35 +1838,33 @@ impl Workspace {
                             .child(pending.request.preview.clone()),
                     )
                     .with_scrollbar("confirm-preview-scrollbar", &self.confirm_scroll),
+            );
+        let footer = div()
+            .flex()
+            .flex_row()
+            .justify_end()
+            .gap(px(8.))
+            .child(
+                Button::new("confirm-cancel", ts!("common.cancel"))
+                    .variant(ButtonVariant::Secondary)
+                    .focus_handle(&self.confirm_focus)
+                    .on_click({
+                        let this = this.clone();
+                        move |_, window, cx| {
+                            this.update(cx, |workspace, cx| {
+                                workspace.answer_confirm(false, window, cx);
+                            });
+                        }
+                    }),
             )
             .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .justify_end()
-                    .gap(px(8.))
-                    .child(
-                        Button::new("confirm-cancel", ts!("common.cancel"))
-                            .variant(ButtonVariant::Secondary)
-                            .focus_handle(&self.confirm_focus)
-                            .on_click({
-                                let this = this.clone();
-                                move |_, window, cx| {
-                                    this.update(cx, |workspace, cx| {
-                                        workspace.answer_confirm(false, window, cx);
-                                    });
-                                }
-                            }),
-                    )
-                    .child(
-                        Button::new("confirm-run", ts!("query.confirm_run"))
-                            .variant(ButtonVariant::Danger)
-                            .on_click(move |_, window, cx| {
-                                this.update(cx, |workspace, cx| {
-                                    workspace.answer_confirm(true, window, cx);
-                                });
-                            }),
-                    ),
+                Button::new("confirm-run", ts!("query.confirm_run"))
+                    .variant(ButtonVariant::Danger)
+                    .on_click(move |_, window, cx| {
+                        this.update(cx, |workspace, cx| {
+                            workspace.answer_confirm(true, window, cx);
+                        });
+                    }),
             );
 
         Some(
@@ -1881,6 +1879,7 @@ impl Workspace {
                     });
                 },
             )
+            .footer(footer)
             // On Cancel: the question is whether to write, and an `Enter`
             // meant for the editor behind it must not be what says yes.
             .initial_focus(&self.confirm_focus)

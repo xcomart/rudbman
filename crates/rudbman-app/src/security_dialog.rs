@@ -38,8 +38,8 @@ use rudbman_sql::{
     create_user,
 };
 use rugpui::{
-    Button, ButtonVariant, Checkbox, Segmented, Select, SelectOption, SmoothScrollExt, TextInput,
-    Theme, form_row, modal, theme,
+    Button, ButtonVariant, Checkbox, ScrollbarExt as _, Segmented, Select, SelectOption,
+    SmoothScrollExt, TextInput, Theme, form_row, modal, theme,
 };
 
 use crate::connection::SessionHandle;
@@ -58,8 +58,14 @@ const DIALOG_WIDTH: f32 = 880.;
 const LIST_WIDTH: f32 = 230.;
 
 /// Height of the list and of the tab area beside it, fixed so that moving
-/// from a short tab to a long one does not move the buttons under them.
+/// from a short tab to a long one does not move the buttons under them —
+/// while the window has room for it. A shorter window takes it down to
+/// [`BODY_MIN_HEIGHT`], the buttons staying in view, and only past that does
+/// the whole dialog scroll.
 const BODY_HEIGHT: f32 = 440.;
+
+/// The least the list and the tabs give up to a short window.
+const BODY_MIN_HEIGHT: f32 = 140.;
 
 /// The levels the privilege form offers, in its order. A role is granted on
 /// its own tab, and a column is an object's privilege with a column named.
@@ -1119,22 +1125,29 @@ impl SecurityDialog {
             rows.push(muted(ts!("security.none"), cx).into_any_element());
         }
 
+        // As tall as the row it sits in, which is what gives up height to a
+        // short window; the bar is drawn over the box around the scroll area.
         div()
-            .id("security-list")
-            .track_scroll(&self.list_scroll)
-            .flex()
-            .flex_col()
-            .gap(px(1.))
+            .relative()
             .flex_none()
             .w(rugpui::scaled(LIST_WIDTH, cx))
-            .h(rugpui::scaled(BODY_HEIGHT, cx))
-            .pr(px(4.))
             .border_r_1()
             .border_color(chrome.border)
-            .overflow_y_scroll()
-            .smooth_scroll(&self.list_scroll)
-            .restrict_scroll_to_axis()
-            .children(rows)
+            .child(
+                div()
+                    .id("security-list")
+                    .track_scroll(&self.list_scroll)
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.))
+                    .pr(px(4.))
+                    .overflow_y_scroll()
+                    .smooth_scroll(&self.list_scroll)
+                    .restrict_scroll_to_axis()
+                    .children(rows),
+            )
+            .with_scrollbar("security-list-scrollbar", &self.list_scroll)
     }
 
     /// The right side.
@@ -1208,17 +1221,23 @@ impl SecurityDialog {
             }
         };
         div()
-            .id("security-detail")
-            .track_scroll(&self.body_scroll)
-            .flex()
-            .flex_col()
+            .relative()
             .flex_1()
             .min_w_0()
-            .h(rugpui::scaled(BODY_HEIGHT, cx))
-            .overflow_y_scroll()
-            .smooth_scroll(&self.body_scroll)
-            .restrict_scroll_to_axis()
-            .child(body)
+            .child(
+                div()
+                    .id("security-detail")
+                    .track_scroll(&self.body_scroll)
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .pr(px(10.))
+                    .overflow_y_scroll()
+                    .smooth_scroll(&self.body_scroll)
+                    .restrict_scroll_to_axis()
+                    .child(body),
+            )
+            .with_scrollbar("security-detail-scrollbar", &self.body_scroll)
             .into_any_element()
     }
 
@@ -2125,13 +2144,14 @@ impl SecurityDialog {
             .iter()
             .any(|change| matches!(change, Change::Drop { .. }));
         let running = self.is_running();
-        div()
+        let review = div()
             .id("security-review")
             .track_scroll(&self.body_scroll)
+            .size_full()
             .flex()
             .flex_col()
             .gap(px(8.))
-            .h(rugpui::scaled(BODY_HEIGHT, cx))
+            .pr(px(10.))
             .overflow_y_scroll()
             .smooth_scroll(&self.body_scroll)
             .restrict_scroll_to_axis()
@@ -2167,7 +2187,15 @@ impl SecurityDialog {
                             .when(drop, |line| line.text_color(chrome.danger))
                             .child(SharedString::from(step.sql.clone()))
                     })),
-            )
+            );
+        div()
+            .relative()
+            .flex()
+            .flex_col()
+            .h(rugpui::scaled(BODY_HEIGHT, cx))
+            .min_h(rugpui::scaled(BODY_MIN_HEIGHT, cx))
+            .child(review)
+            .with_scrollbar("security-review-scrollbar", &self.body_scroll)
     }
 
     /// The message strip, the question being asked, and the buttons.
@@ -2401,6 +2429,7 @@ impl SecurityDialog {
             .flex_col()
             .flex_none()
             .gap(px(10.))
+            .debug_selector(|| "security-footer".to_string())
             .child(div().h(px(1.)).w_full().flex_none().bg(chrome.border))
             .children(notice)
             .children(question)
@@ -2448,7 +2477,8 @@ impl Render for SecurityDialog {
                 .flex()
                 .flex_row()
                 .gap(px(14.))
-                .min_h_0()
+                .h(rugpui::scaled(BODY_HEIGHT, cx))
+                .min_h(rugpui::scaled(BODY_MIN_HEIGHT, cx))
                 .child(self.render_list(&chrome, cx))
                 .child(self.render_detail(&chrome, cx))
                 .into_any_element(),
@@ -2485,14 +2515,12 @@ impl Render for SecurityDialog {
                     "security-modal",
                     title,
                     rugpui::scaled(DIALOG_WIDTH, cx),
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(14.))
-                        .child(body)
-                        .child(footer),
+                    // The row gives up height to a short window, down to its
+                    // least, before the body scrolls; the buttons stay below.
+                    body,
                     on_dismiss,
                 )
+                .footer(footer)
                 // A press beside the card could throw staged changes away, so
                 // it does nothing; `Escape` and "Close" ask first.
                 .backdrop_dismisses(false),
@@ -2735,6 +2763,37 @@ mod tests {
                 assert!(dialog.account(&Key::user("ANN")).is_some());
             })
             .expect("the window is open");
+    }
+
+    /// A window too short for the dialog takes height from the list and the
+    /// tabs, and the buttons stay under them in view; shorter still, the
+    /// body scrolls above the buttons.
+    #[gpui::test]
+    fn a_short_window_keeps_the_buttons_in_view(cx: &mut TestAppContext) {
+        let connected = crate::restore::tests::h2("security-dialog-short", &[]);
+        let window = dialog(&connected, cx);
+        let mut cx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let mut layout = |height: f32| {
+            cx.simulate_resize(gpui::size(px(1000.), px(height)));
+            cx.run_until_parked();
+            let body = cx.debug_bounds("modal-body").expect("the body is drawn");
+            let footer = cx
+                .debug_bounds("security-footer")
+                .expect("the buttons are drawn");
+            assert!(
+                footer.top() >= body.bottom(),
+                "at {height} px the buttons {footer:?} sit under the body {body:?}"
+            );
+            assert!(
+                footer.bottom() <= px(height),
+                "at {height} px the buttons {footer:?} are in the window"
+            );
+            body
+        };
+        let tall = layout(900.);
+        let short = layout(480.);
+        assert!(short.size.height < tall.size.height, "{short:?} {tall:?}");
+        layout(260.);
     }
 
     #[gpui::test]

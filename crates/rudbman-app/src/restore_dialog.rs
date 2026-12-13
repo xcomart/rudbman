@@ -873,14 +873,10 @@ impl Render for RestoreDialog {
                     "restore-modal",
                     ts!("restore.title"),
                     rugpui::scaled(DIALOG_WIDTH, cx),
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(14.))
-                        .child(body)
-                        .child(footer),
+                    body,
                     on_dismiss,
                 )
+                .footer(footer)
                 .backdrop_dismisses(!self.is_running())
                 .on_confirm(confirm),
             )
