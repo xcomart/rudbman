@@ -432,6 +432,9 @@ impl Workspace {
         if self.restore.read(cx).is_running() {
             lines.push(ts!("closing.work_restore"));
         }
+        if self.security.read(cx).is_running() {
+            lines.push(ts!("closing.work_security"));
+        }
         lines
     }
 

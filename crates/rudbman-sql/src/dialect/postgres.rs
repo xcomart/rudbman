@@ -1,6 +1,7 @@
 //! PostgreSQL.
 
 use super::{DialectId, Syntax, Vendor};
+use crate::account::{AccountSpelling, ChangePassword, CreateUser};
 use crate::block::{BeginRule, Family as Block, Routines};
 use crate::ddl::AlterStyle;
 use crate::explain::Explain;
@@ -159,6 +160,15 @@ const DROPS: DropSpelling = DropSpelling {
     ..DropSpelling::STANDARD
 };
 
+/// PostgreSQL's: `CREATE USER u [WITH PASSWORD 'p']`, no lock — a role that
+/// cannot log in is a role, not a locked user.
+const ACCOUNTS: AccountSpelling = AccountSpelling {
+    create_user: CreateUser::WithPassword,
+    change_password: ChangePassword::WithPassword,
+    password_required: false,
+    ..AccountSpelling::STANDARD
+};
+
 impl Vendor for Postgres {
     fn id(&self) -> DialectId {
         DialectId::Postgres
@@ -247,6 +257,10 @@ impl Vendor for Postgres {
 
     fn drop_spelling(&self) -> &'static DropSpelling {
         &DROPS
+    }
+
+    fn account_spelling(&self) -> &'static AccountSpelling {
+        &ACCOUNTS
     }
 
     fn enter_scope(&self, _catalog: Option<&str>, schema: Option<&str>) -> Option<String> {

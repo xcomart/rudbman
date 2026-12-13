@@ -7,6 +7,7 @@
 //! not compile, rather than borrowing another product's habits unnoticed.
 
 use super::{DialectId, Syntax};
+use crate::account::AccountSpelling;
 use crate::block::Family as Block;
 use crate::ddl::{AlterStyle, Unsupported};
 use crate::explain::Explain;
@@ -127,6 +128,13 @@ pub(crate) trait Vendor: Send + Sync {
     /// by default, which is PostgreSQL's.
     fn grant_spelling(&self) -> &'static GrantSpelling {
         &GrantSpelling::STANDARD
+    }
+
+    /// How the users and roles dialog's `CREATE USER`, `ALTER USER` and
+    /// `DROP` are spelled. Firebird's by default, which the standard, having
+    /// none, does not contradict.
+    fn account_spelling(&self) -> &'static AccountSpelling {
+        &AccountSpelling::STANDARD
     }
 
     // Sessions.

@@ -10,10 +10,16 @@
 //! [`Dialect::grant_spelling`]; the writer matches on its fields and never on
 //! which product it is.
 //!
-//! Only grants are written. A user's password cannot be read back, and the
-//! attributes a `CREATE USER` would carry differ too much to restate from a
-//! list of properties; ownership is not a grant either, so what an owner holds
-//! by owning is not in the rows to begin with.
+//! The same rows, turned around, are what [`revoke_statements`] takes back:
+//! the users and roles dialog stages a grant or a revoke one row at a time and
+//! runs what this module writes for it.
+//!
+//! Only grants are written here. A user's password cannot be read back, and
+//! the attributes a `CREATE USER` would carry differ too much to restate from
+//! a list of properties — [`crate::account`] writes the statements that make,
+//! change and drop a user or a role from what the dialog's form says instead.
+//! Ownership is not a grant either, so what an owner holds by owning is not in
+//! the rows to begin with.
 //!
 //! # Grouping
 //!
@@ -40,6 +46,15 @@ pub struct GrantSpelling {
     pub schema: SchemaGrant,
     /// What says which kind of object a privilege is on.
     pub objects: ObjectKeyword,
+    /// Whether one column's privilege can be revoked on its own. Where it
+    /// cannot, revoking it revokes the privilege on the whole table, which
+    /// takes every column's with it: Oracle and Db2.
+    pub column_revoke: bool,
+    /// What a revoke of a privilege that may be passed on needs.
+    pub grantable_revoke: GrantableRevoke,
+    /// Whether a privilege can be denied as well as granted: SQL Server's
+    /// `DENY`, which outranks every grant.
+    pub deny: bool,
 }
 
 impl GrantSpelling {
@@ -52,7 +67,20 @@ impl GrantSpelling {
         database: DatabaseGrant::Named,
         schema: SchemaGrant::Schema,
         objects: ObjectKeyword::Typed,
+        column_revoke: true,
+        grantable_revoke: GrantableRevoke::Plain,
+        deny: false,
     };
+}
+
+/// What revoking a privilege held `WITH GRANT OPTION` takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GrantableRevoke {
+    /// A plain `REVOKE`, which takes the option with the privilege.
+    Plain,
+    /// `REVOKE ... CASCADE`: SQL Server refuses the plain one outright, and
+    /// the cascade takes back what the grantee passed on as well.
+    Cascade,
 }
 
 /// How a grantee is named.
@@ -212,6 +240,45 @@ pub fn grant_statements(
     grantee: Principal<'_>,
     grants: &[Grant<'_>],
 ) -> Vec<String> {
+    statements(dialect, grantee, grants, Verb::Grant)
+}
+
+/// The statements that take from `grantee` everything in `grants`, each
+/// terminated with `;`: the [`grant_statements`] of the same rows, turned
+/// around.
+///
+/// A `DENY` is taken back by the same `REVOKE` as a grant, which is SQL
+/// Server's rule. A column's privilege on a product that cannot revoke one
+/// column's ([`GrantSpelling::column_revoke`]) is revoked on its table, and
+/// the privilege goes from every column with it — the only spelling there is.
+pub fn revoke_statements(
+    dialect: &Dialect,
+    grantee: Principal<'_>,
+    grants: &[Grant<'_>],
+) -> Vec<String> {
+    statements(dialect, grantee, grants, Verb::Revoke)
+}
+
+/// The statement that takes `role` from `member`.
+pub fn member_revoke_statement(dialect: &Dialect, role: &str, member: Principal<'_>) -> String {
+    let spelling = dialect.grant_spelling();
+    let from = grantee_name(dialect, spelling, member);
+    role_revoke(dialect, spelling, role, &from)
+}
+
+/// Which way a statement of this module goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verb {
+    Grant,
+    Revoke,
+}
+
+fn statements(
+    dialect: &Dialect,
+    grantee: Principal<'_>,
+    grants: &[Grant<'_>],
+    verb: Verb,
+) -> Vec<String> {
     let spelling = dialect.grant_spelling();
     let to = grantee_name(dialect, spelling, grantee);
     let mut out = Vec::new();
@@ -221,26 +288,36 @@ pub fn grant_statements(
     let mut groups: Vec<(Target<'_>, Vec<&str>)> = Vec::new();
     for grant in grants {
         if grant.level == GrantLevel::Role {
-            out.push(role_statement(
-                dialect,
-                spelling,
-                grant.privilege,
-                &to,
-                grant.grantable,
-            ));
+            out.push(match verb {
+                Verb::Grant => {
+                    role_statement(dialect, spelling, grant.privilege, &to, grant.grantable)
+                }
+                Verb::Revoke => role_revoke(dialect, spelling, grant.privilege, &to),
+            });
             continue;
         }
+        // A column's privilege, where one column's cannot be revoked, is
+        // revoked on the table.
+        let level = match grant.level {
+            GrantLevel::Column if verb == Verb::Revoke && !spelling.column_revoke => {
+                GrantLevel::Object
+            }
+            level => level,
+        };
         let target = Target {
-            level: grant.level,
+            level,
             catalog: grant.catalog,
             schema: grant.schema,
             object_type: grant.object_type,
             object: grant.object,
-            privilege: (grant.level == GrantLevel::Column).then_some(grant.privilege),
+            privilege: (level == GrantLevel::Column).then_some(grant.privilege),
+            // A revoke takes the option with the privilege, and only SQL
+            // Server's spelling of that differs.
             grantable: grant.grantable,
-            denied: grant.denied,
+            // Taken back by the same `REVOKE` as a grant.
+            denied: grant.denied && verb == Verb::Grant,
         };
-        let item = match grant.level {
+        let item = match level {
             GrantLevel::Column => grant.column.unwrap_or_default(),
             _ => grant.privilege,
         };
@@ -251,7 +328,7 @@ pub fn grant_statements(
         }
     }
     for (target, items) in groups {
-        if let Some(statement) = statement(dialect, spelling, &target, &items, &to) {
+        if let Some(statement) = statement(dialect, spelling, &target, &items, &to, verb) {
             out.push(statement);
         }
     }
@@ -291,25 +368,34 @@ fn statement(
     target: &Target<'_>,
     items: &[&str],
     to: &str,
+    direction: Verb,
 ) -> Option<String> {
-    let verb = if target.denied { "DENY" } else { "GRANT" };
-    let option = |admin: bool| {
-        if !target.grantable || target.denied {
-            ""
-        } else if admin {
-            " WITH ADMIN OPTION"
-        } else {
-            " WITH GRANT OPTION"
+    let (verb, to_word) = match direction {
+        Verb::Revoke => ("REVOKE", "FROM"),
+        Verb::Grant if target.denied => ("DENY", "TO"),
+        Verb::Grant => ("GRANT", "TO"),
+    };
+    let to = format!("{to_word} {to}");
+    let option = |admin: bool| match direction {
+        Verb::Revoke => {
+            if target.grantable && spelling.grantable_revoke == GrantableRevoke::Cascade {
+                " CASCADE"
+            } else {
+                ""
+            }
         }
+        Verb::Grant if !target.grantable || target.denied => "",
+        Verb::Grant if admin => " WITH ADMIN OPTION",
+        Verb::Grant => " WITH GRANT OPTION",
     };
     let privileges = items.join(", ");
     Some(match target.level {
         GrantLevel::Role => unreachable!("a role is written on its own"),
         GrantLevel::System => match spelling.system {
-            SystemGrant::AdminOption => format!("{verb} {privileges} TO {to}{};", option(true)),
-            SystemGrant::GrantOption => format!("{verb} {privileges} TO {to}{};", option(false)),
+            SystemGrant::AdminOption => format!("{verb} {privileges} {to}{};", option(true)),
+            SystemGrant::GrantOption => format!("{verb} {privileges} {to}{};", option(false)),
             SystemGrant::Global => {
-                format!("{verb} {privileges} ON *.* TO {to}{};", option(false))
+                format!("{verb} {privileges} ON *.* {to}{};", option(false))
             }
         },
         GrantLevel::Database => {
@@ -325,7 +411,7 @@ fn statement(
                     format!("{}.*", dialect.quote_ident(nonempty(target.catalog)?))
                 }
             };
-            format!("{verb} {privileges} ON {on} TO {to}{};", option(false))
+            format!("{verb} {privileges} ON {on} {to}{};", option(false))
         }
         GrantLevel::Schema => {
             let schema = dialect.quote_ident(nonempty(target.schema)?);
@@ -333,11 +419,11 @@ fn statement(
                 SchemaGrant::Schema => format!("SCHEMA {schema}"),
                 SchemaGrant::Class => format!("SCHEMA::{schema}"),
             };
-            format!("{verb} {privileges} ON {on} TO {to}{};", option(false))
+            format!("{verb} {privileges} ON {on} {to}{};", option(false))
         }
         GrantLevel::Object => {
             let on = object_name(dialect, spelling, target)?;
-            format!("{verb} {privileges} ON {on} TO {to}{};", option(false))
+            format!("{verb} {privileges} ON {on} {to}{};", option(false))
         }
         GrantLevel::Column => {
             let on = object_name(dialect, spelling, target)?;
@@ -348,7 +434,7 @@ fn statement(
                 .join(", ");
             let privilege = target.privilege.unwrap_or("SELECT");
             format!(
-                "{verb} {privilege} ({columns}) ON {on} TO {to}{};",
+                "{verb} {privilege} ({columns}) ON {on} {to}{};",
                 option(false)
             )
         }
@@ -392,15 +478,39 @@ fn role_statement(
     to: &str,
     admin: bool,
 ) -> String {
-    let role_name = match spelling.grantee {
-        GranteeSpelling::Hosted => hosted(dialect, role),
-        _ => dialect.quote_ident(role).into_owned(),
-    };
+    let role_name = role_name(dialect, spelling, role);
     let option = if admin { " WITH ADMIN OPTION" } else { "" };
     match spelling.roles {
         RoleGrant::Grant => format!("GRANT {role_name} TO {to}{option};"),
         RoleGrant::Typed => format!("GRANT ROLE {role_name} TO {to}{option};"),
         RoleGrant::AddMember => format!("ALTER ROLE {role_name} ADD MEMBER {to};"),
+    }
+}
+
+fn role_revoke(dialect: &Dialect, spelling: &GrantSpelling, role: &str, from: &str) -> String {
+    let role_name = role_name(dialect, spelling, role);
+    match spelling.roles {
+        RoleGrant::Grant => format!("REVOKE {role_name} FROM {from};"),
+        RoleGrant::Typed => format!("REVOKE ROLE {role_name} FROM {from};"),
+        RoleGrant::AddMember => format!("ALTER ROLE {role_name} DROP MEMBER {from};"),
+    }
+}
+
+/// A role as `GRANT` names it: `'r'@'%'` for a MySQL role listed with its
+/// host, an identifier everywhere else.
+fn role_name(dialect: &Dialect, spelling: &GrantSpelling, role: &str) -> String {
+    match spelling.grantee {
+        GranteeSpelling::Hosted => hosted(dialect, role),
+        _ => dialect.quote_ident(role).into_owned(),
+    }
+}
+
+/// A user or a role as `CREATE`, `ALTER` and `DROP` name it: the grantee's
+/// spelling, less Db2's `USER` or `ROLE` before it.
+pub(crate) fn account_name(dialect: &Dialect, name: &str) -> String {
+    match dialect.grant_spelling().grantee {
+        GranteeSpelling::Hosted => hosted(dialect, name),
+        _ => dialect.quote_ident(name).into_owned(),
     }
 }
 
@@ -428,7 +538,7 @@ fn hosted(dialect: &Dialect, name: &str) -> String {
     }
 }
 
-fn string(text: &str) -> String {
+pub(crate) fn string(text: &str) -> String {
     format!("'{}'", text.replace('\'', "''"))
 }
 
@@ -691,6 +801,110 @@ mod tests {
                 &[grant(GrantLevel::Database, "CONNECT")]
             )
             .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_revoke_takes_back_what_the_grant_gave() {
+        let pg = Dialect::POSTGRES;
+        let grants = [
+            grant(GrantLevel::Role, "app_rw"),
+            Grant {
+                grantable: true,
+                ..on("app", "person", "TABLE", "SELECT")
+            },
+            Grant {
+                level: GrantLevel::Column,
+                column: Some("note"),
+                ..on("app", "person", "TABLE", "UPDATE")
+            },
+        ];
+        assert_eq!(
+            revoke_statements(&pg, user("alice"), &grants),
+            [
+                "REVOKE app_rw FROM alice;",
+                "REVOKE SELECT ON TABLE app.person FROM alice;",
+                "REVOKE UPDATE (note) ON TABLE app.person FROM alice;",
+            ]
+        );
+        assert_eq!(
+            member_revoke_statement(&pg, "app_rw", user("bob")),
+            "REVOKE app_rw FROM bob;"
+        );
+    }
+
+    #[test]
+    fn each_product_revokes_in_its_own_spelling() {
+        // SQL Server takes a member out of a role, takes a DENY back with a
+        // REVOKE, and will not revoke a grantable privilege without CASCADE.
+        let ms = Dialect::MSSQL;
+        let grants = [
+            grant(GrantLevel::Role, "db_datareader"),
+            Grant {
+                denied: true,
+                ..on("dbo", "salary", "TABLE", "SELECT")
+            },
+            Grant {
+                grantable: true,
+                ..on("dbo", "orders", "TABLE", "INSERT")
+            },
+        ];
+        assert_eq!(
+            revoke_statements(&ms, user("clerk"), &grants),
+            [
+                "ALTER ROLE db_datareader DROP MEMBER clerk;",
+                "REVOKE SELECT ON dbo.salary FROM clerk;",
+                "REVOKE INSERT ON dbo.orders FROM clerk CASCADE;",
+            ]
+        );
+        // Oracle revokes a column's privilege on the whole table, and a
+        // system privilege on nothing.
+        let ora = Dialect::ORACLE;
+        let column = Grant {
+            level: GrantLevel::Column,
+            column: Some("SAL"),
+            ..on("HR", "EMP", "TABLE", "UPDATE")
+        };
+        assert_eq!(
+            revoke_statements(
+                &ora,
+                user("SCOTT"),
+                &[column, grant(GrantLevel::System, "CREATE SESSION")]
+            ),
+            [
+                "REVOKE UPDATE ON HR.EMP FROM SCOTT;",
+                "REVOKE CREATE SESSION FROM SCOTT;",
+            ]
+        );
+        // Db2 says what kind of principal loses it.
+        assert_eq!(
+            revoke_statements(
+                &Dialect::DB2,
+                user("JANE"),
+                &[
+                    grant(GrantLevel::Role, "AUDITOR"),
+                    grant(GrantLevel::Database, "CONNECT")
+                ]
+            ),
+            [
+                "REVOKE ROLE AUDITOR FROM USER JANE;",
+                "REVOKE CONNECT ON DATABASE FROM USER JANE;",
+            ]
+        );
+        // The MySQL family names hosts on both sides.
+        assert_eq!(
+            revoke_statements(
+                &Dialect::MYSQL,
+                user("app@%"),
+                &[
+                    grant(GrantLevel::Role, "reader@%"),
+                    grant(GrantLevel::System, "PROCESS")
+                ]
+            ),
+            [
+                "REVOKE 'reader'@'%' FROM 'app'@'%';",
+                "REVOKE PROCESS ON *.* FROM 'app'@'%';",
+            ]
         );
     }
 

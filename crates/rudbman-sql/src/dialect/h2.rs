@@ -1,6 +1,7 @@
 //! H2, the embedded database rudbman's own tests connect to.
 
 use super::{DialectId, Syntax, Vendor};
+use crate::account::{AccountSpelling, ChangePassword};
 use crate::block::{BeginRule, Family as Block, Routines};
 use crate::ddl::{AlterStyle, ColumnRename, IndexCreate};
 use crate::explain::Explain;
@@ -106,6 +107,12 @@ const GRANTS: GrantSpelling = GrantSpelling {
     ..GrantSpelling::STANDARD
 };
 
+/// H2's: Firebird's, but for `SET PASSWORD`.
+const ACCOUNTS: AccountSpelling = AccountSpelling {
+    change_password: ChangePassword::SetPassword,
+    ..AccountSpelling::STANDARD
+};
+
 impl Vendor for H2 {
     fn id(&self) -> DialectId {
         DialectId::H2
@@ -189,6 +196,10 @@ impl Vendor for H2 {
 
     fn drop_spelling(&self) -> &'static DropSpelling {
         &DROPS
+    }
+
+    fn account_spelling(&self) -> &'static AccountSpelling {
+        &ACCOUNTS
     }
 
     fn grant_spelling(&self) -> &'static GrantSpelling {

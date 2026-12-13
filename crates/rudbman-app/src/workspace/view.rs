@@ -457,6 +457,11 @@ impl Render for Workspace {
             .read(cx)
             .is_open()
             .then(|| div().absolute().inset_0().child(self.restore.clone()));
+        let security = self
+            .security
+            .read(cx)
+            .is_open()
+            .then(|| div().absolute().inset_0().child(self.security.clone()));
         let update = self
             .update
             .read(cx)
@@ -544,6 +549,7 @@ impl Render for Workspace {
             .on_action(cx.listener(actions::unless_held(Self::transfer_table_action)))
             .on_action(cx.listener(actions::unless_held(Self::backup_schema_action)))
             .on_action(cx.listener(actions::unless_held(Self::restore_schema_action)))
+            .on_action(cx.listener(actions::unless_held(Self::manage_users_action)))
             .on_action(cx.listener(actions::unless_held(Self::open_erd_action)))
             .on_action(cx.listener(actions::unless_held(Self::add_to_builder_action)))
             .on_action(cx.listener(actions::unless_held(Self::new_builder_action)))
@@ -572,6 +578,7 @@ impl Render for Workspace {
             .children(transfer)
             .children(backup)
             .children(restore)
+            .children(security)
             .children(update)
             .children(confirm)
             .children(removal)
@@ -821,6 +828,9 @@ impl Workspace {
             && self.active_connection().map(|open| open.id)
                 == relation.as_ref().map(|target| target.connection);
         let query = self.active_query().is_some();
+        let securable = self
+            .active_connection()
+            .is_some_and(|open| self.keeps_principals(open.id));
         let (tabs, panes, reopenable) = self.work_area().map_or((0, 0, false), |area| {
             (
                 area.panes
@@ -885,6 +895,7 @@ impl Workspace {
             row(ts!("menu.transfer_table"), Box::new(TransferTable)).disabled(!relation_live),
             row(ts!("menu.backup_schema"), Box::new(BackupSchema)).disabled(!scope_live),
             row(ts!("menu.restore_schema"), Box::new(RestoreSchema)).disabled(!scope_live),
+            row(ts!("menu.users_roles"), Box::new(ManageUsers)).disabled(!securable),
             row(ts!("menu.new_builder"), Box::new(NewBuilder)).disabled(!live),
             row(ts!("menu.add_to_builder"), Box::new(AddToBuilder)).disabled(!addable),
             MenuEntry::separator(),

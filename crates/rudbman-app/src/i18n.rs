@@ -130,7 +130,7 @@ mod tests {
 
     /// One key per top-level namespace of `en.yml`, chosen so that no
     /// translation of it legitimately coincides with the English wording.
-    const PROBES: [&str; 12] = [
+    const PROBES: [&str; 13] = [
         "language.name",
         "common.close",
         "menu.new_connection",
@@ -143,6 +143,7 @@ mod tests {
         "context.select_all",
         "update.ignore",
         "shortcuts.group_tabs",
+        "security.title",
     ];
 
     /// The directory `i18n!` compiles the translations out of.
@@ -209,7 +210,7 @@ mod tests {
         // asks about, drawn next to `common.cancel`. A translation that words it
         // as "cancel" too — the Korean "취소" once did for discarding changes —
         // leaves two identical buttons that do opposite things.
-        const GO_AHEAD: [&str; 11] = [
+        const GO_AHEAD: [&str; 14] = [
             "connect.discard",
             "closing.dont_save",
             "data.discard",
@@ -221,6 +222,9 @@ mod tests {
             "common.save",
             "common.stop_job",
             "transfer.truncate_start",
+            "security.drop",
+            "security.discard",
+            "security.run",
         ];
         for (tag, _) in supported() {
             let cancel = t!("common.cancel", locale = tag);

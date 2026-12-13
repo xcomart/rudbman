@@ -23,6 +23,7 @@ short version.
 - [Extracting a script](#extracting-a-script)
 - [Backing up a schema](#backing-up-a-schema)
 - [Transferring rows](#transferring-rows)
+- [Users and roles](#users-and-roles)
 - [Settings](#settings)
 - [Updating](#updating)
 - [Keyboard shortcuts](#keyboard-shortcuts)
@@ -430,6 +431,8 @@ reorder it; **▾** lists them all. Right-click a connection tab for:
 
 - **New query** and **New query builder** (while connected);
 - **Query history…**;
+- **Users and roles…** (while connected, on a database that has any — see
+  [Users and roles](#users-and-roles));
 - **Reconnect** (when the tab failed or ended) and **Edit connection…**;
 - **Close connection**.
 
@@ -506,12 +509,7 @@ The explorer shows the connection whose tab is in front:
 - six folders under each schema: **Tables**, **Views** (materialized views
   too), **Procedures**, **Functions**, **Sequences** and **Triggers**, each
   with the number of objects once it has been read;
-- the **objects**, each followed by its comment, when it has one;
-- last, **Security**, with the **Users** and the **Roles** of the database
-  (of the server, on the products whose accounts are the server's). It is
-  left out on SQLite, which has none. On the MySQL family an account is
-  shown as `user@host`. A login that may not read the administrator's views
-  sees what it can — at least itself.
+- the **objects**, each followed by its comment, when it has one.
 
 On connect the tree opens onto the database and schema the session landed in.
 Folders are read when first opened; **Refresh** in the header (or on a node's
@@ -592,8 +590,7 @@ with the tree focused. A row an object has no use for is left out.
 | Schema or catalog | **Copy names** · **New table**, **ERD diagram**, **Back up schema…**, **Restore from script…** · **Drop schema…** or **Drop database…** · **Refresh** |
 | Tables folder | **New table**, **ERD diagram**, **Back up schema…**, **Restore from script…** · **Refresh** |
 | Other folders | **ERD diagram**, **Back up schema…**, **Restore from script…** · **Refresh** |
-| User or role | **Copy names** · **Refresh** |
-| Security, Users, Roles | **Refresh** |
+| Connection | **ERD diagram**, **Back up schema…**, **Restore from script…** (grayed: a connection is no one schema), **Users and roles…** · **Refresh** |
 
 **Query the selected object** opens a query tab with `SELECT * FROM` the
 object in it. **ERD diagram**, **Back up schema…** and **Restore from
@@ -659,16 +656,6 @@ Procedures, functions, sequences and triggers get a **Properties** tab — a
 routine's parameters and return type, a sequence's start, increment, bounds
 and current value, a trigger's table, timing, events and status — and a
 **DDL** tab.
-
-A user or a role gets **Properties** — its host, comment and what the
-database keeps about it (locked, expiry, default schema, administrator, and
-so on) — **Privileges**, one row per grant with its level (role, system,
-database, schema, object or column), the object, who granted it and whether
-it may be passed on (or is a SQL Server `DENY`), a role **Members** too, and a
-**DDL** tab holding the `GRANT` statements that would give it the same again,
-written from those rows in the connection's own SQL. They are for reference:
-a password, the account's attributes and what is held by owning objects are
-not in them. A user and a role are read here, not changed.
 
 In the **Columns** tab, pick rows as in the tree and right-click for **Copy
 names** (one per line), **Copy names, comma-separated**, **Copy rows** (the
@@ -1417,6 +1404,65 @@ table on the same one. Open the target connection first.
 - The target, the write mode and the policy are remembered until rudbman
   quits — except **Empty the target table first**, which has to be chosen
   again each time.
+
+## Users and roles
+
+**Users and roles…** — on a connection tab's menu, the connection's node in
+the explorer, or the ☰ menu for the connection in front — opens the
+database's accounts in a dialog of their own (the server's, on the products
+whose accounts are the server's). It is not offered on SQLite, which has
+none.
+
+The list on the left holds the **Users**, then the **Roles**; on the MySQL
+family an account is `user@host`. MySQL and TiDB keep a role as an account,
+so one nobody holds yet is told from a user by the shape `CREATE ROLE` gives
+it — locked, with no password, that password expired. A login that may not
+read the administrator's views sees what it can — at least itself. Pick one
+for its tabs:
+
+| Tab | What it holds |
+| --- | --- |
+| **General** | Its host, comment and what the database keeps about it (locked, expiry, default schema, administrator, and so on); **Change password** and **Account locked** on a user, where the product has them. |
+| **Roles** | The roles it holds, and whether with the admin option. **Grant** adds one; **Revoke** on a row takes it away. |
+| **Privileges** | One row per grant with its level (system, database, schema, object or column), the privilege, the object, who granted it and its option (`WITH GRANT OPTION`, or a SQL Server `DENY`). **Revoke** on a row; the form under them grants — one privilege or several separated by commas, at a level, on an object (with a column, a column's), with the grant option, or as a `DENY` on SQL Server. |
+| **Members** | On a role: who holds it. **Add member** grants it to a user or another role. |
+| **Script** | The `GRANT` statements that would give it the same again, in the connection's own SQL, with **Copy**. They are for reference: a password, the account's attributes and what is held by owning objects are not in them. |
+
+**New user** and **New role** at the bottom of the dialog open a form: the name, the host
+on the MySQL family, and a password typed twice. Where a product lets a user
+have none (PostgreSQL, MySQL, SQL Server), the password may be left empty;
+on SQL Server a user with a password gets a server login of the same name,
+and one without has no login. Db2's users are the operating system's
+accounts: they are listed and granted to, but cannot be created, changed or
+dropped here.
+
+### Nothing runs until it is reviewed
+
+Every change — a new user, a password, a lock, a grant, a revoke, a drop — is
+staged first and shown in place: a revoked row struck through, a granted one
+marked new, the user or role it touches marked in the list. **Undo** on a
+row takes a staged change back.
+
+**Review changes** lists the statements the staged changes come to, with
+every password shown as `********`, the drops in red. **Run** sends them one
+at a time, each committed as it goes, in this order: creates, password and
+lock changes, revokes, grants, drops. A statement that fails stops the run,
+says which one and the server's message — with the password masked there too
+— and keeps the changes that did not run, so they can be fixed and run again.
+The lists are read again after every run.
+
+- **Drop** at the bottom asks for the selected user's or role's name to be
+  typed; on one staged to be dropped it reads **Keep**, and on one only staged
+  to be created it takes the creation back. A drop never cascades: a user that
+  still owns objects is refused by the server. On SQL Server it drops the
+  database user; the server login stays.
+- A revoke of a privilege granted with the grant option cascades on SQL
+  Server, which refuses it otherwise.
+- Nothing is run on a read-only connection, nor on one whose query tab holds
+  an uncommitted transaction.
+- Nothing here goes to the [query history](#query-history), and no
+  statement's text is written to the log.
+- Closing the dialog with changes staged asks whether to discard them.
 
 ## Settings
 

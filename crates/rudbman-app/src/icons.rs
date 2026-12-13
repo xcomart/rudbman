@@ -101,10 +101,6 @@ pub const SEQUENCE: &str = "icons/sequence.svg";
 /// A trigger: the bolt of something that fires on its own.
 pub const TRIGGER: &str = "icons/trigger.svg";
 
-/// The users and roles of a connection: a shield, because what is under it
-/// says who may do what.
-pub const SECURITY: &str = "icons/security.svg";
-
 /// A user, or an account.
 pub const USER: &str = "icons/user.svg";
 
@@ -336,7 +332,6 @@ const OWN: &[(&str, &[u8])] = &[
     (FUNCTION, include_bytes!("../assets/icons/function.svg")),
     (SEQUENCE, include_bytes!("../assets/icons/sequence.svg")),
     (TRIGGER, include_bytes!("../assets/icons/trigger.svg")),
-    (SECURITY, include_bytes!("../assets/icons/security.svg")),
     (USER, include_bytes!("../assets/icons/user.svg")),
     (ROLE, include_bytes!("../assets/icons/role.svg")),
     (REFRESH, include_bytes!("../assets/icons/refresh.svg")),

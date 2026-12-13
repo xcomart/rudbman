@@ -150,32 +150,36 @@ impl Workspace {
                 });
             }
         };
-        // Users and roles sit in no scope, and a diagram, a backup or a
-        // restore over them would be over nothing: their menu is the copy and
-        // the refresh alone.
-        let security = match node {
-            NodeId::Security { .. } => true,
-            NodeId::Folder { folder, .. } | NodeId::Object { folder, .. } => folder.is_security(),
-            _ => false,
-        };
-        if !security {
+        rows.push(
+            MenuRow::new(ts!("menu.erd"))
+                .shortcut(format!("{SHORTCUT_MODIFIER}+E"))
+                .enabled(live && scope.is_some())
+                .on_activate(scoped(|workspace, connection, scope, window, cx| {
+                    workspace.open_erd(ErdTarget { connection, scope }, window, cx);
+                })),
+        );
+        rows.push(
+            MenuRow::new(ts!("menu.backup_schema"))
+                .enabled(live && scope.is_some())
+                .on_activate(scoped(Workspace::open_backup)),
+        );
+        rows.push(
+            MenuRow::new(ts!("menu.restore_schema"))
+                .enabled(live && scope.is_some())
+                .on_activate(scoped(Workspace::open_restore)),
+        );
+        // A connection's users and roles are no schema's, so the root is where
+        // they are offered — and only on a product that keeps any.
+        if matches!(node, NodeId::Connection(_)) && self.keeps_principals(connection) {
+            let this = this.clone();
             rows.push(
-                MenuRow::new(ts!("menu.erd"))
-                    .shortcut(format!("{SHORTCUT_MODIFIER}+E"))
-                    .enabled(live && scope.is_some())
-                    .on_activate(scoped(|workspace, connection, scope, window, cx| {
-                        workspace.open_erd(ErdTarget { connection, scope }, window, cx);
-                    })),
-            );
-            rows.push(
-                MenuRow::new(ts!("menu.backup_schema"))
-                    .enabled(live && scope.is_some())
-                    .on_activate(scoped(Workspace::open_backup)),
-            );
-            rows.push(
-                MenuRow::new(ts!("menu.restore_schema"))
-                    .enabled(live && scope.is_some())
-                    .on_activate(scoped(Workspace::open_restore)),
+                MenuRow::new(ts!("menu.users_roles"))
+                    .enabled(live)
+                    .on_activate(move |window: &mut Window, cx: &mut App| {
+                        this.update(cx, |workspace, cx| {
+                            workspace.open_security(connection, window, cx);
+                        });
+                    }),
             );
         }
         // The two commands nothing takes back, in a group of their own at the
@@ -293,6 +297,10 @@ impl Workspace {
             )
         });
         let profile = self.connections.get(index).map(|open| open.profile.id);
+        let securable = self
+            .connections
+            .get(index)
+            .is_some_and(|open| self.keeps_principals(open.id));
 
         vec![
             MenuRow::new(ts!("menu.new_query"))
@@ -313,6 +321,22 @@ impl Workspace {
                 .on_activate(on_tab(|workspace, window, cx| {
                     workspace.open_history(window, cx);
                 })),
+            MenuRow::new(ts!("menu.users_roles"))
+                .enabled(securable)
+                .on_activate({
+                    let this = this.clone();
+                    move |window, cx| {
+                        this.update(cx, |workspace, cx| {
+                            let Some(connection) =
+                                workspace.connections.get(index).map(|open| open.id)
+                            else {
+                                return;
+                            };
+                            workspace.select_connection(index, window, cx);
+                            workspace.open_security(connection, window, cx);
+                        });
+                    }
+                }),
             MenuRow::separator(),
             // A new attempt in the same tab, for one that never opened or whose
             // session has ended: what the card in its work area offers too.

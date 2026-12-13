@@ -993,6 +993,7 @@ impl Workspace {
             || self.transfer.read(cx).is_open()
             || self.backup.read(cx).is_open()
             || self.restore.read(cx).is_open()
+            || self.security.read(cx).is_open()
             || self.update.read(cx).is_open()
     }
 

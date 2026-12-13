@@ -60,15 +60,13 @@ impl FolderSet {
     /// No folder at all.
     pub const NONE: Self = Self(0);
 
-    /// The bit `folder` is stored in, or none for a folder that is not one
-    /// of [`FOLDERS`] — the users and roles, which no filter narrows and no
-    /// hide list thins: a set never holds them, and toggling one changes
-    /// nothing.
+    /// The bit `folder` is stored in.
     fn bit(folder: Folder) -> u8 {
-        FOLDERS
+        let index = FOLDERS
             .iter()
             .position(|known| *known == folder)
-            .map_or(0, |index| 1 << index)
+            .expect("every folder is one of FOLDERS");
+        1 << index
     }
 
     /// Whether `folder` is in the set.

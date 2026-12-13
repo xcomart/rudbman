@@ -411,10 +411,17 @@ to the administrator's views still lists what it can see. `users` and
 `properties` as `[label, value]` pairs; `privileges` takes the principal in
 `name` and `principal: user|role`, and answers one grant an item at one of six
 levels; `role_members` answers who holds the role in `name`. `SESSION_INFO`'s
-`security` says whether the product has any of this, which is what puts the
-explorer's **Security** node under a connection. The `GRANT` statements the
-detail panel shows are written on the Rust side (`rudbman-sql`'s `grant`),
-from these rows, in the session's dialect.
+`security` says whether the product has any of this, which is what offers
+**Users and roles…** on a connection. That dialog (`security_dialog.rs`, over
+the model in `security.rs`) lists them and changes them: every edit is staged
+as a `Change`, `plan` orders the statements (creates, password and lock
+changes, revokes, grants, drops) and writes them on the Rust side —
+`rudbman-sql`'s `grant` (`GRANT`/`REVOKE`, `GrantSpelling` per dialect) and
+`account` (`CREATE`/`ALTER`/`DROP USER` and `ROLE`, `AccountSpelling`) — and
+they run through `struct_pane::apply_alter`, one at a time, each committed,
+as the explorer's drops do. A password is held as a `Secret`, masked in the
+review, revealed only in the plan that runs, and masked again in a failure's
+message; none of it passes through the query history or the log.
 
 Why `DESCRIBE` branches on request JSON: the kinds of metadata will keep
 growing, and adding an operation code for each one lets the Rust and Java

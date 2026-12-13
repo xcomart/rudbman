@@ -437,6 +437,11 @@ impl Dialect {
         self.vendor.grant_spelling()
     }
 
+    /// How the account statements of [`crate::account`] are spelled here.
+    pub fn account_spelling(self) -> &'static crate::account::AccountSpelling {
+        self.vendor.account_spelling()
+    }
+
     /// The statement that makes `catalog` or `schema` current, so that the
     /// names a script leaves unqualified land in it: `USE` where the scope is
     /// a catalog, the product's current-schema statement elsewhere.

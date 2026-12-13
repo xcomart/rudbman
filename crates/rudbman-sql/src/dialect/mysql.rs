@@ -4,6 +4,7 @@
 //! see its own file for where the two part.
 
 use super::{DialectId, Syntax, Vendor};
+use crate::account::{AccountLock, AccountSpelling, ChangePassword, CreateUser};
 use crate::block::{BeginRule, Family as Block, Routines};
 use crate::ddl::{
     AlterStyle, AttrStyle, ColumnMove, ColumnRename, DropStyle, IndexDrop, ReferentialAction,
@@ -183,6 +184,16 @@ const GRANTS: GrantSpelling = GrantSpelling {
     ..GrantSpelling::STANDARD
 };
 
+/// The MySQL family's, which MariaDB borrows: `IDENTIFIED BY`, a password
+/// optional, and an account lock.
+const ACCOUNTS: AccountSpelling = AccountSpelling {
+    create_user: CreateUser::IdentifiedBy,
+    change_password: ChangePassword::IdentifiedBy,
+    password_required: false,
+    lock: AccountLock::AccountLock,
+    ..AccountSpelling::STANDARD
+};
+
 impl Vendor for MySql {
     fn id(&self) -> DialectId {
         DialectId::MySql
@@ -278,6 +289,10 @@ impl Vendor for MySql {
 
     fn drop_spelling(&self) -> &'static DropSpelling {
         &DROPS
+    }
+
+    fn account_spelling(&self) -> &'static AccountSpelling {
+        &ACCOUNTS
     }
 
     fn grant_spelling(&self) -> &'static GrantSpelling {

@@ -128,6 +128,10 @@ impl Vendor for MariaDb {
         super::mysql::MySql.grant_spelling()
     }
 
+    fn account_spelling(&self) -> &'static crate::account::AccountSpelling {
+        super::mysql::MySql.account_spelling()
+    }
+
     fn enter_scope(&self, catalog: Option<&str>, schema: Option<&str>) -> Option<String> {
         MySql.enter_scope(catalog, schema)
     }

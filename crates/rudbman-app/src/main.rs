@@ -36,6 +36,8 @@ mod query_source;
 mod restore;
 mod restore_dialog;
 mod row_apply;
+mod security;
+mod security_dialog;
 mod settings_dialog;
 mod sql_highlight;
 mod struct_edit;
@@ -102,6 +104,9 @@ actions!(
         /// Open the restore dialog over the scope the explorer's selection
         /// sits in.
         RestoreSchema,
+        /// Open the users and roles dialog of the connection whose tab is
+        /// showing.
+        ManageUsers,
         /// Draw the ERD of the scope the explorer's selection sits in.
         OpenErd,
         /// Put the object selected in the explorer onto a query builder.

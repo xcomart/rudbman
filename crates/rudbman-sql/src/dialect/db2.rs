@@ -5,6 +5,7 @@
 //! everything this crate asks about except the page clause's minimum version.
 
 use super::{DialectId, Syntax, Vendor};
+use crate::account::{AccountSpelling, ChangePassword, CreateUser};
 use crate::block::{BeginRule, Family as Block, Routines};
 use crate::ddl::{AlterStyle, IndexCreate, ReferentialAction, TableRename};
 use crate::explain::Explain;
@@ -160,7 +161,19 @@ const GRANTS: GrantSpelling = GrantSpelling {
     grantee: GranteeSpelling::Typed,
     roles: RoleGrant::Typed,
     database: DatabaseGrant::Current,
+    // A column's privilege is revoked with the table's.
+    column_revoke: false,
     ..GrantSpelling::STANDARD
+};
+
+/// Db2's: no users of its own — they are the operating system's — and roles
+/// alone are created and dropped.
+const ACCOUNTS: AccountSpelling = AccountSpelling {
+    create_user: CreateUser::None,
+    change_password: ChangePassword::None,
+    password_required: false,
+    drop_user: false,
+    ..AccountSpelling::STANDARD
 };
 
 impl Vendor for Db2 {
@@ -258,6 +271,10 @@ impl Vendor for Db2 {
 
     fn drop_spelling(&self) -> &'static DropSpelling {
         &DROPS
+    }
+
+    fn account_spelling(&self) -> &'static AccountSpelling {
+        &ACCOUNTS
     }
 
     fn grant_spelling(&self) -> &'static GrantSpelling {

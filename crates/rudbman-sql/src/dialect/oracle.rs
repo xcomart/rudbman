@@ -1,6 +1,7 @@
 //! Oracle Database.
 
 use super::{DialectId, Syntax, Vendor};
+use crate::account::{AccountLock, AccountSpelling, ChangePassword, CreateUser, PasswordLiteral};
 use crate::block::Family as Block;
 use crate::ddl::{AlterStyle, AttrStyle, IndexCreate, ReferentialAction};
 use crate::explain::Explain;
@@ -139,7 +140,20 @@ const DROPS: DropSpelling = DropSpelling {
 /// admin option.
 const GRANTS: GrantSpelling = GrantSpelling {
     objects: ObjectKeyword::Bare,
+    // `REVOKE UPDATE (c) ON t` is refused: a column's privilege goes with the
+    // table's.
+    column_revoke: false,
     ..GrantSpelling::STANDARD
+};
+
+/// Oracle's: `IDENTIFIED BY "p"`, which a new user needs, and an account
+/// lock.
+const ACCOUNTS: AccountSpelling = AccountSpelling {
+    create_user: CreateUser::IdentifiedBy,
+    change_password: ChangePassword::IdentifiedBy,
+    password: PasswordLiteral::Quoted,
+    lock: AccountLock::AccountLock,
+    ..AccountSpelling::STANDARD
 };
 
 impl Vendor for Oracle {
@@ -239,6 +253,10 @@ impl Vendor for Oracle {
 
     fn drop_spelling(&self) -> &'static DropSpelling {
         &DROPS
+    }
+
+    fn account_spelling(&self) -> &'static AccountSpelling {
+        &ACCOUNTS
     }
 
     fn grant_spelling(&self) -> &'static GrantSpelling {

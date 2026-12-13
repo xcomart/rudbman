@@ -306,8 +306,8 @@ What the queries return, and when they run:
   is no text, and the bridge rebuilds the object as it does for any product
   without one. `texts.table`, given, also stands for the base's own way of
   reading a table whole.
-- `security` fills the explorer's **Security** node. Every query of a list
-  runs, one the server refuses (a reader without the rights to a catalog
+- `security` fills the **Users and roles** dialog's lists and tabs. Every
+  query of a list runs, one the server refuses (a reader without the rights to a catalog
   view) adds nothing, and what the rest found is merged, each principal or
   grant once. `users` and `roles` take no binds and return name, host,
   comment, then any number of properties, each named by its column label —
@@ -321,6 +321,9 @@ What the queries return, and when they run:
   The binds are the principal's `name` (on a `hosted` product its user
   name), its `host` (empty where it has none) and its `kind`, `USER` or
   `ROLE`. A key left out is the base's; Firebird's profile is an example.
+  What the dialog writes — `GRANT`, `REVOKE`, `CREATE USER`, a password
+  change, `DROP` — is spelled the base's way: the generic base writes the
+  standard `CREATE USER name PASSWORD '...'`, which is Firebird's.
 - `national_strings`, given, replaces the base's spelling of a character
   literal with the standard quoting, prefixed `N` as it says — MySQL's
   backslash escapes included, on a profile based on `mysql`.

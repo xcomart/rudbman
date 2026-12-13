@@ -5551,7 +5551,7 @@ dependencies = [
 [[package]]
 name = "rudbkit-core"
 version = "0.1.8"
-source = "git+https://github.com/xcomart/rudbkit?rev=11441ec3ef4e5d8d74bb525c8307b74c57d3c1de#11441ec3ef4e5d8d74bb525c8307b74c57d3c1de"
+source = "git+https://github.com/xcomart/rudbkit?rev=404e436fcb3d224d45f2252ffdba91b4fec7867e#404e436fcb3d224d45f2252ffdba91b4fec7867e"
 dependencies = [
  "anyhow",
  "log",
@@ -5565,7 +5565,7 @@ dependencies = [
 [[package]]
 name = "rudbkit-jdbc"
 version = "0.1.8"
-source = "git+https://github.com/xcomart/rudbkit?rev=11441ec3ef4e5d8d74bb525c8307b74c57d3c1de#11441ec3ef4e5d8d74bb525c8307b74c57d3c1de"
+source = "git+https://github.com/xcomart/rudbkit?rev=404e436fcb3d224d45f2252ffdba91b4fec7867e#404e436fcb3d224d45f2252ffdba91b4fec7867e"
 dependencies = [
  "jni",
  "log",
@@ -5576,7 +5576,7 @@ dependencies = [
 [[package]]
 name = "rudbkit-ssh"
 version = "0.1.8"
-source = "git+https://github.com/xcomart/rudbkit?rev=11441ec3ef4e5d8d74bb525c8307b74c57d3c1de#11441ec3ef4e5d8d74bb525c8307b74c57d3c1de"
+source = "git+https://github.com/xcomart/rudbkit?rev=404e436fcb3d224d45f2252ffdba91b4fec7867e#404e436fcb3d224d45f2252ffdba91b4fec7867e"
 dependencies = [
  "async-trait",
  "futures",

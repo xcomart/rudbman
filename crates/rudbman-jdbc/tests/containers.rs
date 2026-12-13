@@ -1562,6 +1562,383 @@ fn principals(server: &Server) {
     );
 }
 
+on_products!(manages_users_roles_and_grants => account_lifecycle:
+    postgres Postgres,
+    mysql MySql,
+    mariadb MariaDb,
+    mssql MsSql,
+    oracle Oracle,
+    db2 Db2,
+    tidb TiDb,
+    cockroach Cockroach,
+    firebird Firebird,
+);
+
+/// The `(label, value)` properties of the `users` item named `name`.
+fn user_properties(admin: &Session, name: &str) -> Option<Vec<(String, serde_json::Value)>> {
+    let items = admin
+        .describe(&DescribeRequest::new("users"))
+        .expect("users")
+        .items;
+    let item = items.iter().find(|item| string(item, "name") == name)?;
+    Some(
+        item.get("properties")
+            .and_then(serde_json::Value::as_array)
+            .map(|pairs| {
+                pairs
+                    .iter()
+                    .filter_map(|pair| {
+                        let pair = pair.as_array()?;
+                        Some((pair.first()?.as_str()?.to_string(), pair.get(1)?.clone()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+    )
+}
+
+/// Whether the properties say the account is locked, read the way the users
+/// and roles dialog reads them.
+fn says_locked(properties: &[(String, serde_json::Value)]) -> bool {
+    properties
+        .iter()
+        .any(|(key, value)| match (key.as_str(), value) {
+            ("locked", serde_json::Value::Bool(locked)) => *locked,
+            ("locked", serde_json::Value::String(text)) => {
+                matches!(text.trim(), "Y" | "y" | "YES" | "yes" | "1")
+            }
+            ("account_status", serde_json::Value::String(status)) => {
+                status.to_ascii_uppercase().contains("LOCKED")
+            }
+            _ => false,
+        })
+}
+
+/// What the users and roles dialog runs, against a server: every statement
+/// here is one `rudbman-sql` writes for it — create a user and a role, grant
+/// to each and the role to the user, revoke, change the password and log in
+/// with it, lock, and drop — read back through `DESCRIBE` after each step.
+fn account_lifecycle(server: &Server) {
+    use rudbman_sql::{
+        AccountRefusal, Grant, GrantLevel, Principal, PrincipalKind, can_lock, change_password,
+        create_role, create_user, drop_principal, grant_statements, member_revoke_statement,
+        member_statement, revoke_statements, set_locked,
+    };
+
+    let product = server.product;
+    let dialect = server.dialect();
+    let url = std::env::var(product.url_var()).expect("the server is up");
+    let admin = connect_admin(product, &url);
+    let user = server.fresh("au");
+    let role = server.fresh("ar");
+    let table = server.table("acct");
+    server.exec(&format!(
+        "CREATE TABLE {table} (id int not null primary key)"
+    ));
+    let owner = server.schema.as_deref().or(server.catalog.as_deref());
+
+    // The names the dialog keys them by: `user@host` on the MySQL family.
+    let hosted = matches!(product, Product::MySql | Product::MariaDb | Product::TiDb);
+    let user_name = if hosted {
+        format!("{user}@%")
+    } else {
+        user.clone()
+    };
+    let role_name = match product {
+        Product::MySql | Product::TiDb => format!("{role}@%"),
+        _ => role.clone(),
+    };
+    let as_user = Principal {
+        name: &user_name,
+        kind: PrincipalKind::User,
+    };
+    let as_role = Principal {
+        name: &role_name,
+        kind: PrincipalKind::Role,
+    };
+
+    // Insecure CockroachDB takes no password at all, and Db2's users are the
+    // operating system's: the one is made without, the other not made.
+    let password = (product != Product::Cockroach).then_some("Rb_x1!pw2345");
+    let made = create_user(dialect, &user_name, password);
+    let cleanup: Vec<String> = match product {
+        Product::MsSql => vec![
+            format!("DROP USER IF EXISTS {user}"),
+            format!("DROP ROLE IF EXISTS {role}"),
+            format!("IF SUSER_ID('{user}') IS NOT NULL DROP LOGIN {user}"),
+        ],
+        Product::Db2 => vec![
+            format!("REVOKE ROLE {role} FROM USER {user}"),
+            format!("DROP ROLE {role}"),
+        ],
+        Product::Oracle => vec![
+            format!("DROP USER {user} CASCADE"),
+            format!("DROP ROLE {role}"),
+        ],
+        Product::Postgres | Product::Cockroach => vec![
+            format!("DROP OWNED BY {user}"),
+            format!("DROP OWNED BY {role}"),
+            format!("DROP USER IF EXISTS {user}"),
+            format!("DROP ROLE IF EXISTS {role}"),
+        ],
+        _ => drop_principal(dialect, as_user)
+            .into_iter()
+            .chain(drop_principal(dialect, as_role))
+            .map(|sql| sql.trim_end_matches(';').to_string())
+            .collect(),
+    };
+    // On SQL Server the login a user is made with is the server's, and stays
+    // when the user is dropped; the cleanup takes it too.
+    let _cleanup = Principals {
+        session: &admin,
+        drop: cleanup,
+    };
+    let exec = |sql: &str| {
+        let sql = sql.trim_end_matches(';');
+        admin
+            .execute(&StatementSpec::new(sql.to_string()))
+            .unwrap_or_else(|error| panic!("{product:?}: {sql}: {error}"));
+    };
+    match (product, made) {
+        (Product::Db2, made) => {
+            assert_eq!(made, Err(AccountRefusal::NoUsers), "Db2 makes no users");
+        }
+        (_, made) => {
+            for sql in made.unwrap_or_else(|refusal| panic!("{product:?}: {refusal:?}")) {
+                exec(&sql);
+            }
+        }
+    }
+    exec(&create_role(dialect, &role_name));
+
+    let users = || {
+        admin
+            .describe(&DescribeRequest::new("users"))
+            .expect("users")
+            .items
+            .iter()
+            .map(|item| string(item, "name"))
+            .collect::<Vec<_>>()
+    };
+    let roles = || {
+        admin
+            .describe(&DescribeRequest::new("roles"))
+            .expect("roles")
+            .items
+            .iter()
+            .map(|item| string(item, "name"))
+            .collect::<Vec<_>>()
+    };
+    if product != Product::Db2 {
+        assert!(
+            users().contains(&user_name),
+            "{product:?}: {user_name} made"
+        );
+    }
+    assert!(
+        roles().contains(&role_name),
+        "{product:?}: {role_name} made"
+    );
+
+    // Grants: two privileges on the table to the role, one to the user with
+    // the grant option, the role to the user — and on Oracle the right to
+    // log in at all, a system privilege.
+    let on_table = |privilege: &'static str, grantable: bool| Grant {
+        level: GrantLevel::Object,
+        privilege,
+        catalog: None,
+        schema: owner,
+        object_type: Some("TABLE"),
+        object: Some(&table),
+        column: None,
+        grantable,
+        denied: false,
+    };
+    for sql in grant_statements(
+        dialect,
+        as_role,
+        &[on_table("SELECT", false), on_table("INSERT", false)],
+    ) {
+        exec(&sql);
+    }
+    let update = on_table("UPDATE", true);
+    let mut user_grants = vec![update];
+    let session = Grant {
+        level: GrantLevel::System,
+        privilege: "CREATE SESSION",
+        catalog: None,
+        schema: None,
+        object_type: None,
+        object: None,
+        column: None,
+        grantable: false,
+        denied: false,
+    };
+    if product == Product::Oracle {
+        user_grants.push(session);
+    }
+    for sql in grant_statements(dialect, as_user, &user_grants) {
+        exec(&sql);
+    }
+    exec(&member_statement(dialect, &role_name, as_user, false));
+
+    let read = |name: &str, principal: &str| {
+        let mut request = DescribeRequest::new("privileges").with_name(name);
+        request.principal = Some(principal.to_owned());
+        admin
+            .describe(&request)
+            .unwrap_or_else(|error| panic!("{product:?}: privileges of {name}: {error}"))
+            .items
+            .iter()
+            .map(|item| {
+                (
+                    string(item, "level"),
+                    string(item, "privilege"),
+                    item.get("object")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned),
+                )
+            })
+            .collect::<BTreeSet<_>>()
+    };
+    let object = |privilege: &str| {
+        (
+            "object".to_string(),
+            privilege.to_string(),
+            Some(table.clone()),
+        )
+    };
+    let held_role = ("role".to_string(), role_name.clone(), None);
+    let user_held = read(&user_name, "user");
+    assert!(
+        user_held.contains(&object("UPDATE")),
+        "{product:?}: {user_held:?}"
+    );
+    assert!(user_held.contains(&held_role), "{product:?}: {user_held:?}");
+    let role_held = read(&role_name, "role");
+    assert!(
+        role_held.contains(&object("SELECT")),
+        "{product:?}: {role_held:?}"
+    );
+    assert!(
+        role_held.contains(&object("INSERT")),
+        "{product:?}: {role_held:?}"
+    );
+
+    // Revokes: the grantable UPDATE (SQL Server needs CASCADE for that), one
+    // of the role's two, and the role from the user.
+    for sql in revoke_statements(dialect, as_user, &[update]) {
+        exec(&sql);
+    }
+    for sql in revoke_statements(dialect, as_role, &[on_table("INSERT", false)]) {
+        exec(&sql);
+    }
+    exec(&member_revoke_statement(dialect, &role_name, as_user));
+    let user_held = read(&user_name, "user");
+    assert!(
+        !user_held.contains(&object("UPDATE")),
+        "{product:?}: {user_held:?}"
+    );
+    assert!(
+        !user_held.contains(&held_role),
+        "{product:?}: {user_held:?}"
+    );
+    let role_held = read(&role_name, "role");
+    assert!(
+        role_held.contains(&object("SELECT")),
+        "{product:?}: {role_held:?}"
+    );
+    assert!(
+        !role_held.contains(&object("INSERT")),
+        "{product:?}: {role_held:?}"
+    );
+
+    // A new password, and a login with it: the statement did not only run,
+    // it set what the server checks.
+    if password.is_some() && product != Product::Db2 {
+        let login = (product == Product::MsSql).then_some(user.as_str());
+        let changed = "Rb_y2!pw6789";
+        exec(
+            &change_password(dialect, &user_name, login, changed)
+                .unwrap_or_else(|refusal| panic!("{product:?}: {refusal:?}")),
+        );
+        // The MySQL family checks the database a URL names as part of the
+        // login, and the user holds nothing on it by now: it logs in to none.
+        let login_url = if hosted {
+            let host = url.find("//").map_or(0, |at| at + 2);
+            let path = url[host..].find('/').map_or(url.len(), |at| host + at + 1);
+            let query = url[path..].find('?').map_or(url.len(), |at| path + at);
+            format!("{}{}", &url[..path], &url[query..])
+        } else {
+            url.clone()
+        };
+        let mut spec = ConnectionSpec::new(login_url, product.driver_class())
+            .with_credentials(user.clone(), changed.to_string())
+            .with_jars([product.jar()]);
+        if let Some(shipped) = product.shipped() {
+            if shipped.session.get("script").is_some() {
+                spec.groovy = vec![groovy_jar()];
+            }
+            spec.profile = Some(shipped.session);
+        }
+        let logged_in = Session::open(jvm(), &spec).unwrap_or_else(|error| {
+            panic!("{product:?}: {user} logs in with the new password: {error}")
+        });
+        drop(logged_in);
+    }
+
+    // A lock, where the product has one, read back as the dialog reads it.
+    if can_lock(dialect) {
+        exec(&set_locked(dialect, &user_name, true).expect("a lock is written"));
+        let properties = user_properties(&admin, &user_name).expect("listed");
+        assert!(
+            says_locked(&properties),
+            "{product:?}: locked: {properties:?}"
+        );
+        exec(&set_locked(dialect, &user_name, false).expect("an unlock is written"));
+        let properties = user_properties(&admin, &user_name).expect("listed");
+        assert!(
+            !says_locked(&properties),
+            "{product:?}: unlocked: {properties:?}"
+        );
+    } else {
+        assert_eq!(
+            set_locked(dialect, &user_name, true),
+            Err(AccountRefusal::NoLock),
+            "{product:?}"
+        );
+    }
+
+    // Drops, never cascading: what is left of the role's grants is revoked
+    // first, the way a review orders it.
+    for sql in revoke_statements(dialect, as_role, &[on_table("SELECT", false)]) {
+        exec(&sql);
+    }
+    if product == Product::Oracle {
+        for sql in revoke_statements(dialect, as_user, &[session]) {
+            exec(&sql);
+        }
+    }
+    exec(&drop_principal(dialect, as_role).expect("a role is dropped"));
+    assert!(
+        !roles().contains(&role_name),
+        "{product:?}: {role_name} dropped"
+    );
+    match drop_principal(dialect, as_user) {
+        Ok(sql) => {
+            exec(&sql);
+            assert!(
+                !users().contains(&user_name),
+                "{product:?}: {user_name} dropped"
+            );
+        }
+        Err(refusal) => {
+            assert_eq!(product, Product::Db2, "{refusal:?}");
+            assert_eq!(refusal, AccountRefusal::NoUsers);
+        }
+    }
+}
+
 // --- CREATE TABLE ----------------------------------------------------------
 
 on_every_product!(creates_a_table_with_its_keys_and_references => create_with_constraints);

@@ -268,9 +268,21 @@ public final class Security {
     private static final String MYSQL_GRANTEE = "CONCAT('''', ?, '''@''', ?, '''')";
 
     /**
+     * How {@code CREATE ROLE} leaves an account in {@code mysql.user}: locked,
+     * with no password, and that password expired. MySQL keeps a role in the
+     * same table as a user, and until it is granted to someone nothing else
+     * tells the two apart; a user made with no password, locked and expired
+     * on purpose reads as a role too, and can be granted to as one. TiDB makes
+     * its roles the same way.
+     * Source: MySQL 8.4 Reference Manual, "CREATE ROLE Statement" (a role is
+     * "locked, has no password"); checked against MySQL 8.4 and TiDB 8.5.
+     */
+    private static final String MYSQL_ROLE_SHAPED = "u.account_locked = 'Y'"
+            + " AND u.password_expired = 'Y' AND u.authentication_string = ''";
+
+    /**
      * Every account but those granted to someone as a role, which MySQL keeps
-     * in the same table. A role nobody holds yet is therefore listed here: to
-     * MySQL it is an account like any other.
+     * in the same table, and those shaped as {@code CREATE ROLE} leaves one.
      * Source: MySQL 8.4 Reference Manual, "Grant Tables".
      */
     private static final String MYSQL_USERS = "SELECT u.User, u.Host, NULL,"
@@ -278,12 +290,14 @@ public final class Security {
             + " u.plugin AS auth_plugin, u.password_last_changed AS password_changed,"
             + " NULLIF(u.max_user_connections, 0) AS connection_limit"
             + " FROM mysql.user u WHERE NOT EXISTS (SELECT 1 FROM mysql.role_edges e"
-            + " WHERE e.FROM_USER = u.User AND e.FROM_HOST = u.Host) ORDER BY 1, 2";
+            + " WHERE e.FROM_USER = u.User AND e.FROM_HOST = u.Host)"
+            + " AND NOT (" + MYSQL_ROLE_SHAPED + ") ORDER BY 1, 2";
 
     /** Without what an older server or TiDB may lack. */
     private static final String MYSQL_USERS_PLAIN = "SELECT u.User, u.Host, NULL"
             + " FROM mysql.user u WHERE NOT EXISTS (SELECT 1 FROM mysql.role_edges e"
-            + " WHERE e.FROM_USER = u.User AND e.FROM_HOST = u.Host) ORDER BY 1, 2";
+            + " WHERE e.FROM_USER = u.User AND e.FROM_HOST = u.Host)"
+            + " AND NOT (" + MYSQL_ROLE_SHAPED + ") ORDER BY 1, 2";
 
     /**
      * The account the session is, for a reader who may not see
@@ -295,6 +309,10 @@ public final class Security {
 
     private static final String MYSQL_ROLES = "SELECT DISTINCT FROM_USER, FROM_HOST, NULL"
             + " FROM mysql.role_edges ORDER BY 1, 2";
+
+    /** The roles nobody holds yet, by their shape. */
+    private static final String MYSQL_UNHELD_ROLES = "SELECT u.User, u.Host, NULL"
+            + " FROM mysql.user u WHERE " + MYSQL_ROLE_SHAPED + " ORDER BY 1, 2";
 
     private static final String MYSQL_ROLE_GRANTS = "SELECT 'role',"
             + " CONCAT(FROM_USER, '@', FROM_HOST), NULL, NULL, NULL, NULL, NULL, NULL,"
@@ -348,7 +366,7 @@ public final class Security {
     static final Queries MYSQL = new Queries(true,
             List.of(Query.of(MYSQL_USERS), Query.of(MYSQL_USERS_PLAIN),
                     Query.of(MYSQL_CURRENT_USER)),
-            List.of(Query.of(MYSQL_ROLES)),
+            List.of(Query.of(MYSQL_ROLES), Query.of(MYSQL_UNHELD_ROLES)),
             concat(List.of(Query.of(MYSQL_ROLE_GRANTS, "name", "host")), MYSQL_GRANTS),
             List.of(Query.of(MYSQL_MEMBERS, "name", "host")));
 
@@ -359,9 +377,22 @@ public final class Security {
      * Source: MariaDB documentation, "mysql.user Table" and
      * "mysql.roles_mapping Table".
      */
-    private static final String MARIADB_USERS = "SELECT User, Host, NULL,"
-            + " account_locked AS locked, password_expired AS password_expired,"
-            + " plugin AS auth_plugin, NULLIF(max_user_connections, 0) AS connection_limit"
+    private static final String MARIADB_USERS = "SELECT u.User, u.Host, NULL,"
+            + " CASE WHEN JSON_VALUE(g.Priv, '$.account_locked') IN ('1', 'true')"
+            + " THEN 'Y' ELSE 'N' END AS locked, u.password_expired AS password_expired,"
+            + " u.plugin AS auth_plugin, NULLIF(u.max_user_connections, 0) AS connection_limit"
+            + " FROM mysql.user u JOIN mysql.global_priv g ON g.User = u.User AND g.Host = u.Host"
+            + " WHERE u.is_role = 'N' ORDER BY 1, 2";
+
+    /**
+     * Before 10.4, which moved accounts to {@code mysql.global_priv} and made
+     * {@code mysql.user} a view over it, there was no lock to read.
+     * Source: MariaDB documentation, "mysql.global_priv Table" and "Account
+     * Locking".
+     */
+    private static final String MARIADB_USERS_OLD = "SELECT User, Host, NULL,"
+            + " password_expired AS password_expired, plugin AS auth_plugin,"
+            + " NULLIF(max_user_connections, 0) AS connection_limit"
             + " FROM mysql.user WHERE is_role = 'N' ORDER BY 1, 2";
 
     private static final String MARIADB_USERS_PLAIN = "SELECT User, Host, NULL"
@@ -379,7 +410,8 @@ public final class Security {
             + " FROM mysql.roles_mapping WHERE Role = ? ORDER BY 1, 2";
 
     static final Queries MARIADB = new Queries(true,
-            List.of(Query.of(MARIADB_USERS), Query.of(MARIADB_USERS_PLAIN),
+            List.of(Query.of(MARIADB_USERS), Query.of(MARIADB_USERS_OLD),
+                    Query.of(MARIADB_USERS_PLAIN),
                     Query.of(MYSQL_CURRENT_USER)),
             List.of(Query.of(MARIADB_ROLES)),
             concat(List.of(Query.of(MARIADB_ROLE_GRANTS, "name", "host")), MYSQL_GRANTS),
