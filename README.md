@@ -281,6 +281,15 @@ contribution guide.
 See the [contribution guide](CONTRIBUTING.md) for development setup, bridge and
 database tests, project structure and the workflow for submitting changes.
 
+## Privacy
+
+rudbman collects no information: no telemetry, no usage statistics and no
+crash reports. It connects only to the databases and SSH hosts you configure,
+to GitHub to check for updates, and to Maven Central when you download a
+driver. Settings, connections and query history stay on your computer and
+passwords in the operating system's credential store. See the [privacy
+policy](PRIVACY.md).
+
 ## License
 
 [MIT](LICENSE). The gpui crates rugpui vendors keep their upstream licenses.
