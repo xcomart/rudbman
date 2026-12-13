@@ -1194,11 +1194,14 @@ impl SecurityDialog {
                     Tab::Members => self.render_members(&key, chrome, cx),
                     Tab::Script => self.render_script(&key, chrome, cx),
                 };
+                // Its own height, never the box's: squeezed to fit, it would
+                // leave the box nothing to scroll.
                 div()
                     .flex()
                     .flex_col()
+                    .flex_none()
                     .gap(px(10.))
-                    .min_h_0()
+                    .debug_selector(|| "security-detail-content".to_string())
                     .child(
                         div()
                             .flex()
@@ -1227,6 +1230,7 @@ impl SecurityDialog {
             .child(
                 div()
                     .id("security-detail")
+                    .debug_selector(|| "security-detail".to_string())
                     .track_scroll(&self.body_scroll)
                     .size_full()
                     .flex()
@@ -2794,6 +2798,59 @@ mod tests {
         let short = layout(480.);
         assert!(short.size.height < tall.size.height, "{short:?} {tall:?}");
         layout(260.);
+    }
+
+    /// A tab longer than a short window's room scrolls: its content keeps its
+    /// own height rather than being squeezed into the box, which would leave
+    /// the box nothing to scroll.
+    #[gpui::test]
+    fn a_long_tab_scrolls_in_a_short_window(cx: &mut TestAppContext) {
+        let connected = crate::restore::tests::h2("security-dialog-long-tab", &[]);
+        let window = dialog(&connected, cx);
+        window
+            .update(cx, |dialog, _window, cx| {
+                let key = dialog
+                    .keys()
+                    .into_iter()
+                    .find(|key| key.name == "SA")
+                    .expect("H2's own administrator");
+                dialog.tab = Tab::Privileges;
+                dialog.select(Selection::Principal(key), cx);
+            })
+            .expect("the window is open");
+        settle(&window, cx);
+        let mut cx = gpui::VisualTestContext::from_window(window.into(), cx);
+        cx.simulate_resize(gpui::size(px(1000.), px(300.)));
+        cx.run_until_parked();
+        let detail = cx
+            .debug_bounds("security-detail")
+            .expect("the tabs are drawn");
+        let content = cx
+            .debug_bounds("security-detail-content")
+            .expect("the tab is drawn");
+        assert!(
+            content.size.height > detail.size.height,
+            "the tab {content:?} keeps its height in the box {detail:?}"
+        );
+        let reach = window
+            .update(&mut cx, |dialog, _, _| dialog.body_scroll.max_offset().y)
+            .expect("the window is open");
+        assert!(reach > px(0.), "the box has something to scroll");
+        for _ in 0..40 {
+            cx.simulate_event(gpui::ScrollWheelEvent {
+                position: detail.center(),
+                delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-40.))),
+                ..Default::default()
+            });
+            cx.run_until_parked();
+        }
+        let scrolled = cx
+            .debug_bounds("security-detail-content")
+            .expect("the tab is drawn");
+        assert!(
+            scrolled.bottom() <= detail.bottom() + px(1.),
+            "the wheel brings the end of the tab {scrolled:?} into the box {detail:?}"
+        );
     }
 
     #[gpui::test]

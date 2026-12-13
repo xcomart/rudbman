@@ -1710,7 +1710,7 @@ security:
   title: "Users and roles"
   unsupported: "This database keeps no users or roles that can be listed here."
   loading: "Loading…"
-  load_failed: "Could not read the users and roles: {error}"
+  load_failed: "Could not read the users and roles: %{error}"
 
   # The list: users, then roles, and how each stands against the changes
   # staged but not run yet.
@@ -1797,17 +1797,17 @@ security:
   copy: "Copy"
 
   # Reviewing and running the staged changes.
-  review: "Review changes ({count})"
+  review: "Review changes (%{count})"
   review_note: "These statements run one at a time, each committed as it goes. Passwords are masked here."
   review_drops: "A drop cannot be undone once it has run."
   back: "Back"
   run: "Run"
   running: "Running…"
-  ran: "{count} statements ran."
-  run_failed: "Statement {number} of {total} failed, after {committed} had run: {error}"
+  ran: "%{count} statements ran."
+  run_failed: "Statement %{number} of %{total} failed, after %{committed} had run: %{error}"
   read_only: "This connection is read-only, so nothing can be changed."
-  drop_confirm: "Type {name} to drop it."
-  discard_confirm: "Discard {count} changes that have not run?"
+  drop_confirm: "Type %{name} to drop it."
+  discard_confirm: "Discard %{count} changes that have not run?"
   keep_editing: "Keep editing"
   discard: "Discard"
 
