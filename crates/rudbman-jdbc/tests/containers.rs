@@ -113,7 +113,7 @@
 //! reverse order of creation, so a child goes before the parent it references.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -1154,6 +1154,412 @@ macro_rules! on_products {
             )+)?
         }
     };
+}
+
+// --- users, roles and their grants ------------------------------------------
+
+on_products!(lists_users_roles_and_their_grants => principals:
+    postgres Postgres,
+    mysql MySql,
+    mariadb MariaDb,
+    mssql MsSql,
+    oracle Oracle,
+    db2 Db2,
+    tidb TiDb,
+    cockroach Cockroach,
+    firebird Firebird,
+);
+
+/// `(user, password)` of an account that may make users and roles, from
+/// `RUDBMAN_TEST_PG_ADMIN_USER`-style variables or the compose file's: the
+/// test's own login is that on PostgreSQL and Db2 (the instance owner), on
+/// SQL Server, TiDB and CockroachDB, and not on the rest, whose images make
+/// it an ordinary user.
+fn admin_credentials(product: Product) -> (String, String) {
+    let (user, password) = match product {
+        Product::Postgres | Product::Db2 => ("rudbman", "rudbman"),
+        Product::MySql | Product::MariaDb => ("root", "rudbman"),
+        Product::MsSql => ("sa", "Rudbman!Passw0rd"),
+        Product::Oracle => ("system", "rudbman"),
+        Product::TiDb | Product::Cockroach => ("root", ""),
+        Product::Firebird => ("SYSDBA", "rudbman"),
+    };
+    let prefix = product.url_var().trim_end_matches("_URL");
+    (
+        std::env::var(format!("{prefix}_ADMIN_USER")).unwrap_or_else(|_| user.to_string()),
+        std::env::var(format!("{prefix}_ADMIN_PASSWORD")).unwrap_or_else(|_| password.to_string()),
+    )
+}
+
+/// A second session on `product`'s server, as its administrator.
+fn connect_admin(product: Product, url: &str) -> Session {
+    let (user, password) = admin_credentials(product);
+    let mut spec = ConnectionSpec::new(url.to_string(), product.driver_class())
+        .with_credentials(user, password)
+        .with_jars([product.jar()]);
+    if let Some(shipped) = product.shipped() {
+        if shipped.session.get("script").is_some() {
+            spec.groovy = vec![groovy_jar()];
+        }
+        spec.profile = Some(shipped.session);
+    }
+    Session::open(jvm(), &spec)
+        .unwrap_or_else(|error| panic!("{product:?}: the administrator does not connect: {error}"))
+}
+
+/// Runs each statement, and lets each fail: a cleanup.
+fn run_quietly(session: &Session, statements: &[String]) {
+    for sql in statements {
+        let _ = session.execute(&StatementSpec::new(sql.clone()));
+    }
+}
+
+/// The statements that take a test's user and role away again, run when it
+/// ends however it ends.
+struct Principals<'a> {
+    session: &'a Session,
+    drop: Vec<String>,
+}
+
+impl Drop for Principals<'_> {
+    fn drop(&mut self) {
+        run_quietly(self.session, &self.drop);
+    }
+}
+
+/// One grant as the comparison of two readings sees it: everything but who
+/// granted it, which is whoever ran the statement.
+type Held = (String, String, Option<String>, Option<String>, bool, bool);
+
+/// What the security node reads, against a server.
+///
+/// A user and a role made for the test, a grant on a table to each and the
+/// role to the user, read back through the four `DESCRIBE` kinds — and then
+/// the `GRANT` statements `rudbman-sql` writes from those rows, run against
+/// the same two principals made bare again, which have to give back exactly
+/// what was read. A script that only reads right is a claim; this one is
+/// sent.
+fn principals(server: &Server) {
+    use rudbman_sql::{
+        Grant, GrantLevel, Principal, PrincipalKind, grant_statements, member_statement,
+    };
+
+    let product = server.product;
+    let url = std::env::var(product.url_var()).expect("the server is up");
+
+    // Whatever reads a catalog has to read something as an ordinary login
+    // too: a reader with no rights to the administrator's views falls back
+    // to the ones it has, and at worst to itself.
+    let own = server
+        .session
+        .describe(&DescribeRequest::new("users"))
+        .unwrap_or_else(|error| panic!("{product:?}: users, as the test's login: {error}"))
+        .items;
+    assert!(!own.is_empty(), "{product:?}: a login sees at least itself");
+
+    let admin = connect_admin(product, &url);
+    let user = server.fresh("u");
+    let role = server.fresh("r");
+    let table = server.table("held");
+    server.exec(&format!(
+        "CREATE TABLE {table} (id int not null primary key)"
+    ));
+    let qualified = match server.schema.as_deref().or(server.catalog.as_deref()) {
+        Some(owner) => format!("{owner}.{table}"),
+        None => table.clone(),
+    };
+
+    // How each product names the two, makes them, grants to them and takes
+    // them away. Db2 has no users of its own to make: a grant to a name is
+    // all a Db2 user is to the catalog.
+    let hosted = |name: &str| format!("'{name}'@'%'");
+    let (to_user, to_role, role_held) = match product {
+        Product::MySql | Product::TiDb => (hosted(&user), format!("'{role}'"), format!("'{role}'")),
+        Product::MariaDb => (hosted(&user), role.clone(), role.clone()),
+        Product::Db2 => (
+            format!("USER {user}"),
+            format!("ROLE {role}"),
+            format!("ROLE {role}"),
+        ),
+        Product::Firebird => (format!("USER {user}"), format!("ROLE {role}"), role.clone()),
+        _ => (user.clone(), role.clone(), role.clone()),
+    };
+    let create: Vec<String> = match product {
+        Product::Postgres | Product::Cockroach => {
+            vec![format!("CREATE ROLE {role}"), format!("CREATE USER {user}")]
+        }
+        Product::MySql | Product::TiDb => vec![
+            format!("CREATE ROLE '{role}'"),
+            format!("CREATE USER {} IDENTIFIED BY 'Rb_x12345'", hosted(&user)),
+        ],
+        Product::MariaDb => vec![
+            format!("CREATE ROLE {role}"),
+            format!("CREATE USER {} IDENTIFIED BY 'Rb_x12345'", hosted(&user)),
+        ],
+        Product::MsSql => vec![
+            format!("CREATE LOGIN {user}_login WITH PASSWORD = 'Rb!x12345pw'"),
+            format!("CREATE USER {user} FOR LOGIN {user}_login"),
+            format!("CREATE ROLE {role}"),
+        ],
+        Product::Oracle => vec![
+            format!("CREATE ROLE {role}"),
+            format!("CREATE USER {user} IDENTIFIED BY \"Rb_x12345\""),
+        ],
+        Product::Db2 => vec![format!("CREATE ROLE {role}")],
+        Product::Firebird => vec![
+            format!("CREATE USER {user} PASSWORD 'Rbx12345'"),
+            format!("CREATE ROLE {role}"),
+        ],
+    };
+    let drop: Vec<String> = match product {
+        Product::Postgres | Product::Cockroach => vec![
+            format!("REVOKE ALL ON {qualified} FROM {user}"),
+            format!("REVOKE ALL ON {qualified} FROM {role}"),
+            format!("DROP USER IF EXISTS {user}"),
+            format!("DROP ROLE IF EXISTS {role}"),
+        ],
+        Product::MySql | Product::TiDb => vec![
+            format!("DROP USER IF EXISTS {}", hosted(&user)),
+            format!("DROP ROLE IF EXISTS '{role}'"),
+        ],
+        Product::MariaDb => vec![
+            format!("DROP USER IF EXISTS {}", hosted(&user)),
+            format!("DROP ROLE IF EXISTS {role}"),
+        ],
+        Product::MsSql => vec![
+            format!("DROP USER IF EXISTS {user}"),
+            format!("DROP ROLE IF EXISTS {role}"),
+            format!("DROP LOGIN {user}_login"),
+        ],
+        Product::Oracle => vec![
+            format!("DROP USER {user} CASCADE"),
+            format!("DROP ROLE {role}"),
+        ],
+        Product::Db2 => vec![
+            format!("REVOKE ALL ON {qualified} FROM USER {user}"),
+            format!("REVOKE ROLE {role} FROM USER {user}"),
+            format!("DROP ROLE {role}"),
+        ],
+        Product::Firebird => vec![
+            format!("REVOKE ALL ON {qualified} FROM USER {user}"),
+            format!("REVOKE {role} FROM USER {user}"),
+            format!("REVOKE ALL ON {qualified} FROM ROLE {role}"),
+            format!("DROP ROLE {role}"),
+            format!("DROP USER {user}"),
+        ],
+    };
+    let mut grants = vec![
+        format!("GRANT SELECT, INSERT ON {qualified} TO {to_role}"),
+        format!("GRANT UPDATE ON {qualified} TO {to_user}"),
+        match product {
+            Product::MsSql => format!("ALTER ROLE {role} ADD MEMBER {user}"),
+            Product::Db2 => format!("GRANT ROLE {role} TO {to_user}"),
+            _ => format!("GRANT {role_held} TO {to_user}"),
+        },
+    ];
+    if product == Product::MsSql {
+        grants.push(format!("DENY DELETE ON {qualified} TO {user}"));
+    }
+
+    let _cleanup = Principals {
+        session: &admin,
+        drop: drop.clone(),
+    };
+    let exec = |sql: &str| {
+        admin
+            .execute(&StatementSpec::new(sql.to_string()))
+            .unwrap_or_else(|error| panic!("{product:?}: {sql}: {error}"));
+    };
+    for sql in create.iter().chain(&grants) {
+        exec(sql);
+    }
+
+    // The names the catalog lists them by: `user@host` on the MySQL family,
+    // where a MariaDB role has no host.
+    let user_name = match product {
+        Product::MySql | Product::MariaDb | Product::TiDb => format!("{user}@%"),
+        _ => user.clone(),
+    };
+    let role_name = match product {
+        Product::MySql | Product::TiDb => format!("{role}@%"),
+        _ => role.clone(),
+    };
+    let read = |kind: &str, name: Option<&str>, principal: Option<&str>| {
+        let mut request = DescribeRequest::new(kind);
+        if let Some(name) = name {
+            request = request.with_name(name);
+        }
+        request.principal = principal.map(str::to_owned);
+        admin
+            .describe(&request)
+            .unwrap_or_else(|error| panic!("{product:?}: describe {kind} {name:?}: {error}"))
+            .items
+    };
+    let names = |items: &[serde_json::Map<String, serde_json::Value>]| -> Vec<String> {
+        items.iter().map(|item| string(item, "name")).collect()
+    };
+    let held = |items: &[serde_json::Map<String, serde_json::Value>]| -> BTreeSet<Held> {
+        items
+            .iter()
+            .map(|item| {
+                let optional = |key: &str| {
+                    item.get(key)
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                };
+                let flag =
+                    |key: &str| item.get(key).and_then(serde_json::Value::as_bool) == Some(true);
+                (
+                    string(item, "level"),
+                    string(item, "privilege"),
+                    optional("object"),
+                    optional("column"),
+                    flag("grantable"),
+                    flag("denied"),
+                )
+            })
+            .collect()
+    };
+
+    let users = names(&read("users", None, None));
+    assert!(
+        users.contains(&user_name),
+        "{product:?}: {user_name} in {users:?}"
+    );
+    let roles = names(&read("roles", None, None));
+    assert!(
+        roles.contains(&role_name),
+        "{product:?}: {role_name} in {roles:?}"
+    );
+
+    let user_rows = read("privileges", Some(&user_name), Some("user"));
+    let user_held = held(&user_rows);
+    let on_table = |privilege: &str, denied: bool| -> Held {
+        (
+            "object".to_string(),
+            privilege.to_string(),
+            Some(table.clone()),
+            None,
+            false,
+            denied,
+        )
+    };
+    assert!(
+        user_held.contains(&(
+            "role".to_string(),
+            role_name.clone(),
+            None,
+            None,
+            false,
+            false
+        )),
+        "{product:?}: {user_name} holds {role_name}: {user_held:?}"
+    );
+    assert!(
+        user_held.contains(&on_table("UPDATE", false)),
+        "{product:?}: {user_name} may update {table}: {user_held:?}"
+    );
+    if product == Product::MsSql {
+        assert!(
+            user_held.contains(&on_table("DELETE", true)),
+            "{user_held:?}"
+        );
+    }
+    let role_rows = read("privileges", Some(&role_name), Some("role"));
+    let role_held_now = held(&role_rows);
+    for privilege in ["SELECT", "INSERT"] {
+        assert!(
+            role_held_now.contains(&on_table(privilege, false)),
+            "{product:?}: {role_name} may {privilege} {table}: {role_held_now:?}"
+        );
+    }
+    let member_rows = read("role_members", Some(&role_name), None);
+    // MariaDB and Oracle make a role's creator a member of it, with the admin
+    // option: the administrator is in the list too, and rightly.
+    let members = names(&member_rows);
+    assert!(
+        members.contains(&user_name),
+        "{product:?}: {user_name} holds {role_name}: {members:?}"
+    );
+
+    // The script, from those rows: the role's grants and its members, then
+    // the user's own grants less the role it holds, which the role's members
+    // already give it back.
+    fn as_grant(item: &serde_json::Map<String, serde_json::Value>) -> Option<Grant<'_>> {
+        let text = |key: &str| item.get(key).and_then(serde_json::Value::as_str);
+        Some(Grant {
+            level: GrantLevel::parse(text("level")?)?,
+            privilege: text("privilege")?,
+            catalog: text("catalog"),
+            schema: text("schema"),
+            object_type: text("object_type"),
+            object: text("object"),
+            column: text("column"),
+            grantable: item.get("grantable").and_then(serde_json::Value::as_bool) == Some(true),
+            denied: item.get("denied").and_then(serde_json::Value::as_bool) == Some(true),
+        })
+    }
+    let dialect = server.dialect();
+    let role_grants: Vec<Grant<'_>> = role_rows.iter().filter_map(as_grant).collect();
+    let user_grants: Vec<Grant<'_>> = user_rows
+        .iter()
+        .filter_map(as_grant)
+        .filter(|grant| grant.level != GrantLevel::Role)
+        .collect();
+    let mut script = grant_statements(
+        dialect,
+        Principal {
+            name: &role_name,
+            kind: PrincipalKind::Role,
+        },
+        &role_grants,
+    );
+    script.extend(member_rows.iter().map(|member| {
+        member_statement(
+            dialect,
+            &role_name,
+            Principal {
+                name: member
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default(),
+                kind: match member.get("kind").and_then(serde_json::Value::as_str) {
+                    Some("ROLE") => PrincipalKind::Role,
+                    Some("GROUP") => PrincipalKind::Group,
+                    _ => PrincipalKind::User,
+                },
+            },
+            member.get("admin").and_then(serde_json::Value::as_bool) == Some(true),
+        )
+    }));
+    script.extend(grant_statements(
+        dialect,
+        Principal {
+            name: &user_name,
+            kind: PrincipalKind::User,
+        },
+        &user_grants,
+    ));
+
+    run_quietly(&admin, &drop);
+    for sql in &create {
+        exec(sql);
+    }
+    for statement in &script {
+        exec(statement.trim_end_matches(';'));
+    }
+    assert_eq!(
+        held(&read("privileges", Some(&user_name), Some("user"))),
+        user_held,
+        "{product:?}: the user's grants, after\n{}",
+        script.join("\n")
+    );
+    assert_eq!(
+        held(&read("privileges", Some(&role_name), Some("role"))),
+        role_held_now,
+        "{product:?}: the role's grants, after\n{}",
+        script.join("\n")
+    );
 }
 
 // --- CREATE TABLE ----------------------------------------------------------

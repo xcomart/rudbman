@@ -486,6 +486,9 @@ explorer:
   functions: Fonctions
   sequences: Séquences
   triggers: Déclencheurs
+  security: "Sécurité"
+  users: "Utilisateurs"
+  roles: "Rôles"
 
 # Le panneau de détail d'un objet.
 detail:
@@ -494,6 +497,8 @@ detail:
   tab_references: Références
   tab_ddl: DDL
   tab_properties: Propriétés
+  tab_privileges: "Privilèges"
+  tab_members: "Membres"
 
   loading: chargement…
   refresh: Actualiser
@@ -504,6 +509,8 @@ detail:
   copy_rows: Copier les lignes
   ddl_reconstructed: Reconstruit à partir des métadonnées, à titre indicatif. Les contraintes CHECK, les déclencheurs, le partitionnement et les collations n’y figurent pas.
   ddl_reconstructed_object: Reconstruit à partir du catalogue, à titre indicatif. Ce que le catalogue ne conserve pas – les caractéristiques d’une routine, entre autres – n’y figure pas.
+  no_grants: "Le catalogue n’indique aucun privilège pour cet utilisateur ou ce rôle."
+  grants_reconstructed: "Écrit à partir des privilèges du catalogue, à titre indicatif. Le mot de passe, les attributs du compte et ce que confère la propriété d’objets n’y figurent pas."
 
   column: Colonne
   type: Type
@@ -539,6 +546,46 @@ detail:
   events: Événements
   level: Niveau
   status: État
+  host: "Hôte"
+  flag_yes: "Oui"
+  flag_no: "Non"
+  privilege: "Privilège"
+  object: "Objet"
+  grantor: "Accordé par"
+  grant_option: "Option"
+  level_role: "Rôle"
+  level_system: "Système"
+  level_database: "Base de données"
+  level_schema: "Schéma"
+  level_object: "Objet"
+  level_column: "Colonne"
+  prop_account_status: "État du compte"
+  prop_active: "Actif"
+  prop_admin: "Administrateur"
+  prop_auth_plugin: "Plugin d’authentification"
+  prop_authentication: "Authentification"
+  prop_builtin: "Intégré"
+  prop_bypass_rls: "Contourne la sécurité des lignes"
+  prop_connection_limit: "Limite de connexions"
+  prop_create_db: "Peut créer des bases"
+  prop_create_role: "Peut créer des rôles"
+  prop_created: "Créé"
+  prop_default_schema: "Schéma par défaut"
+  prop_default_tablespace: "Tablespace par défaut"
+  prop_expires: "Expire"
+  prop_inherit: "Hérite des privilèges"
+  prop_locked: "Verrouillé"
+  prop_locked_since: "Verrouillé depuis"
+  prop_login: "Peut se connecter"
+  prop_modified: "Modifié"
+  prop_owner: "Propriétaire"
+  prop_password_changed: "Mot de passe changé"
+  prop_password_expired: "Mot de passe expiré"
+  prop_profile: "Profil"
+  prop_replication: "Réplication"
+  prop_superuser: "Superutilisateur"
+  prop_temporary_tablespace: "Tablespace temporaire"
+  prop_valid_until: "Mot de passe valide jusqu’au"
 
 query:
   result_log: "Journal d’exécution"

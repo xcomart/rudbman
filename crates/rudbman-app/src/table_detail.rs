@@ -5,6 +5,12 @@
 //! the `CREATE` statement — and two for a routine, a sequence or a trigger,
 //! which have no columns to lay out: its properties and its `CREATE`.
 //!
+//! A user or a role from the explorer's security node gets its properties,
+//! the privileges it holds, a role its members too, and in place of a
+//! `CREATE` the `GRANT` statements that would give it all that again —
+//! written here from the catalog's rows by [`rudbman_sql::grant`], in the
+//! connection's dialect, and labeled as such.
+//!
 //! # One load, one refresh
 //!
 //! Everything the panel shows is fetched once, when it opens, and again only
@@ -59,7 +65,10 @@ use rugpui_editor::{EditorEvent, EditorView};
 use rugpui_shell::menu_rows::{self, MenuRow};
 
 use rudbman_jdbc::{DdlResult, DdlSource, DescribeRequest, ObjectKind, Session};
-use rudbman_sql::{Dialect, format_ddl};
+use rudbman_sql::{
+    Dialect, Grant, GrantLevel, Principal, PrincipalKind, format_ddl, grant_statements,
+    member_statement,
+};
 
 use crate::explorer::{Folder, ObjectTarget, describe_failure};
 use crate::i18n::ts;
@@ -148,6 +157,68 @@ pub struct Details {
     pub ddl_error: Option<SharedString>,
     /// For a routine or a sequence: its properties, as name/value rows.
     pub properties: Vec<Row>,
+    /// For a user or a role: what it holds, one row per grant.
+    pub privileges: Vec<Row>,
+    /// For a role: who holds it.
+    pub members: Vec<Row>,
+    /// For a user or a role: the grants the privileges tab lists, as the
+    /// script on the DDL tab is written from them.
+    pub grants: Vec<HeldGrant>,
+    /// For a role: its members, likewise.
+    pub held_by: Vec<RoleMember>,
+}
+
+/// One grant a user or a role holds, as the catalog listed it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeldGrant {
+    /// Where it reaches.
+    pub level: GrantLevel,
+    /// The privilege, or at [`GrantLevel::Role`] the role held.
+    pub privilege: String,
+    /// The database it is in, or the one it is on.
+    pub catalog: Option<String>,
+    /// The schema it is in, or the one it is on.
+    pub schema: Option<String>,
+    /// `TABLE`, `VIEW`, `SEQUENCE`, `FUNCTION`, ...
+    pub object_type: Option<String>,
+    /// The object it is on.
+    pub object: Option<String>,
+    /// The column it is on.
+    pub column: Option<String>,
+    /// Who granted it, where the catalog says.
+    pub grantor: Option<String>,
+    /// Whether it may be passed on.
+    pub grantable: bool,
+    /// Whether it is a `DENY`.
+    pub denied: bool,
+}
+
+impl HeldGrant {
+    /// The grant as [`grant_statements`] takes it.
+    fn as_grant(&self) -> Grant<'_> {
+        Grant {
+            level: self.level,
+            privilege: &self.privilege,
+            catalog: self.catalog.as_deref(),
+            schema: self.schema.as_deref(),
+            object_type: self.object_type.as_deref(),
+            object: self.object.as_deref(),
+            column: self.column.as_deref(),
+            grantable: self.grantable,
+            denied: self.denied,
+        }
+    }
+}
+
+/// One holder of a role.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoleMember {
+    /// Its name; `user@host` on the MySQL family.
+    pub name: String,
+    /// What it is.
+    pub kind: PrincipalKind,
+    /// Whether it may grant the role on.
+    pub admin: bool,
 }
 
 /// A `CREATE` statement and where it came from.
@@ -173,6 +244,10 @@ pub enum Tab {
     Ddl,
     /// A routine's or a sequence's properties, which they open on.
     Properties,
+    /// What a user or a role holds.
+    Privileges,
+    /// Who holds a role.
+    Members,
 }
 
 impl Tab {
@@ -180,6 +255,10 @@ impl Tab {
     const RELATION: [Tab; 4] = [Tab::Columns, Tab::Keys, Tab::References, Tab::Ddl];
     /// The tabs a routine, a sequence or a trigger shows.
     const OBJECT: [Tab; 2] = [Tab::Properties, Tab::Ddl];
+    /// The tabs a user shows; its DDL tab holds its grants.
+    const USER: [Tab; 3] = [Tab::Properties, Tab::Privileges, Tab::Ddl];
+    /// The tabs a role shows.
+    const ROLE: [Tab; 4] = [Tab::Properties, Tab::Privileges, Tab::Members, Tab::Ddl];
 
     /// The tab's label in the active language.
     fn label(self) -> SharedString {
@@ -189,6 +268,8 @@ impl Tab {
             Tab::References => ts!("detail.tab_references"),
             Tab::Ddl => ts!("detail.tab_ddl"),
             Tab::Properties => ts!("detail.tab_properties"),
+            Tab::Privileges => ts!("detail.tab_privileges"),
+            Tab::Members => ts!("detail.tab_members"),
         }
     }
 
@@ -200,6 +281,8 @@ impl Tab {
             Tab::References => "references",
             Tab::Ddl => "ddl",
             Tab::Properties => "properties",
+            Tab::Privileges => "privileges",
+            Tab::Members => "members",
         }
     }
 }
@@ -364,7 +447,11 @@ impl TableDetail {
         // Laid out once, here, so that the editor and the copy button hand over
         // the same text.
         let outcome = outcome.map(|mut details| {
-            if let Some(ddl) = details.ddl.as_mut() {
+            if self.target.folder.is_security() {
+                // Written here rather than by the load, which has no dialect,
+                // and one statement a line already: nothing to lay out.
+                details.ddl = principal_script(&self.target, &details, &self.dialect);
+            } else if let Some(ddl) = details.ddl.as_mut() {
                 ddl.text = SharedString::from(format_ddl(&ddl.text, &self.dialect));
             }
             details
@@ -464,10 +551,11 @@ impl TableDetail {
 
     /// The tabs this object gets.
     fn tabs(&self) -> &'static [Tab] {
-        if self.target.folder.is_relation() {
-            &Tab::RELATION
-        } else {
-            &Tab::OBJECT
+        match self.target.folder {
+            folder if folder.is_relation() => &Tab::RELATION,
+            Folder::Users => &Tab::USER,
+            Folder::Roles => &Tab::ROLE,
+            _ => &Tab::OBJECT,
         }
     }
 
@@ -764,6 +852,33 @@ impl TableDetail {
                 cx,
             )
             .into_any_element(),
+
+            Tab::Privileges => table(
+                [
+                    ts!("detail.level"),
+                    ts!("detail.privilege"),
+                    ts!("detail.type"),
+                    ts!("detail.object"),
+                    ts!("detail.grantor"),
+                    ts!("detail.grant_option"),
+                ],
+                &details.privileges,
+                chrome,
+                cx,
+            )
+            .into_any_element(),
+
+            Tab::Members => table(
+                [
+                    ts!("detail.name"),
+                    ts!("detail.type"),
+                    ts!("detail.grant_option"),
+                ],
+                &details.members,
+                chrome,
+                cx,
+            )
+            .into_any_element(),
         }
     }
 
@@ -779,7 +894,12 @@ impl TableDetail {
             return note(message.clone(), chrome.danger, cx).into_any_element();
         }
         let Some(ddl) = details.ddl.as_ref() else {
-            return note(ts!("detail.no_ddl"), chrome.text_muted, cx).into_any_element();
+            let nothing = if self.target.folder.is_security() {
+                ts!("detail.no_grants")
+            } else {
+                ts!("detail.no_ddl")
+            };
+            return note(nothing, chrome.text_muted, cx).into_any_element();
         };
         let this = cx.entity();
         let text = ddl.text.clone();
@@ -790,10 +910,10 @@ impl TableDetail {
         // anything else, whatever the catalog does not keep, such as a
         // routine's characteristics. Saying so is what stops the text being
         // mistaken for a backup.
-        let rebuilt = if self.target.folder == Folder::Tables {
-            ts!("detail.ddl_reconstructed")
-        } else {
-            ts!("detail.ddl_reconstructed_object")
+        let rebuilt = match self.target.folder {
+            Folder::Tables => ts!("detail.ddl_reconstructed"),
+            folder if folder.is_security() => ts!("detail.grants_reconstructed"),
+            _ => ts!("detail.ddl_reconstructed_object"),
         };
         let banner = ddl.reconstructed.then(|| {
             div()
@@ -1129,6 +1249,9 @@ impl TableDetail {
 /// a view the catalog keeps no definition of still has columns worth
 /// showing.
 pub fn load_details(session: &Session, target: &ObjectTarget) -> Result<Details, String> {
+    if target.folder.is_security() {
+        return load_principal(session, target);
+    }
     if !target.folder.is_relation() {
         return load_properties(session, target);
     }
@@ -1288,7 +1411,7 @@ pub fn load_details(session: &Session, target: &ObjectTarget) -> Result<Details,
         exported,
         ddl,
         ddl_error,
-        properties: Vec::new(),
+        ..Details::default()
     })
 }
 
@@ -1408,7 +1531,258 @@ fn object_kind(folder: Folder) -> ObjectKind {
         Folder::Functions => ObjectKind::Function,
         Folder::Sequences => ObjectKind::Sequence,
         Folder::Triggers => ObjectKind::Trigger,
+        // `load_details` sends a user and a role to `load_principal`, which
+        // asks for no CREATE text.
+        Folder::Users | Folder::Roles => unreachable!("a principal has no CREATE text"),
     }
+}
+
+/// The panel of a user or a role: its properties, what it holds and, for a
+/// role, who holds it.
+///
+/// Three requests — the folder's list, `privileges` and `role_members` — and
+/// no `CREATE`: a user's password cannot be read back, so its tab is filled
+/// with the grants instead, by [`TableDetail::deliver`].
+fn load_principal(session: &Session, target: &ObjectTarget) -> Result<Details, String> {
+    let role = target.folder == Folder::Roles;
+    let listed = items(
+        session,
+        &DescribeRequest::new(target.folder.describe_kind()).with_name(&target.name),
+    )?;
+    let found = listed
+        .iter()
+        .find(|item| text(item, "name") == Some(target.name.as_str()));
+
+    let mut properties: Vec<Row> = Vec::new();
+    let mut put = |label: SharedString, value: Option<&str>| {
+        if let Some(value) = value.filter(|value| !value.is_empty()) {
+            properties.push(vec![label, SharedString::from(value.to_owned())]);
+        }
+    };
+    put(
+        ts!("detail.name"),
+        found
+            .and_then(|item| text(item, "user"))
+            .or(Some(&target.name)),
+    );
+    if let Some(found) = found {
+        put(ts!("detail.host"), text(found, "host"));
+        if let Some(pairs) = found
+            .get("properties")
+            .and_then(serde_json::Value::as_array)
+        {
+            for pair in pairs {
+                let Some([label, value]) = pair.as_array().map(Vec::as_slice) else {
+                    continue;
+                };
+                let Some(label) = label.as_str() else {
+                    continue;
+                };
+                let value = match value {
+                    serde_json::Value::Bool(true) => ts!("detail.flag_yes"),
+                    serde_json::Value::Bool(false) => ts!("detail.flag_no"),
+                    serde_json::Value::String(text) => SharedString::from(text.clone()),
+                    serde_json::Value::Null => continue,
+                    other => SharedString::from(other.to_string()),
+                };
+                properties.push(vec![property_label(label), value]);
+            }
+        }
+    }
+    let table_remarks = found
+        .and_then(|item| text(item, "remarks"))
+        .map(|remarks| SharedString::from(remarks.trim().to_owned()));
+
+    let mut request = DescribeRequest::new("privileges").with_name(&target.name);
+    request.principal = Some(if role { "role" } else { "user" }.to_string());
+    let grants: Vec<HeldGrant> = items(session, &request)?
+        .iter()
+        .filter_map(|item| {
+            Some(HeldGrant {
+                level: GrantLevel::parse(text(item, "level")?)?,
+                privilege: text(item, "privilege")?.to_string(),
+                catalog: text(item, "catalog").map(str::to_owned),
+                schema: text(item, "schema").map(str::to_owned),
+                object_type: text(item, "object_type").map(str::to_owned),
+                object: text(item, "object").map(str::to_owned),
+                column: text(item, "column").map(str::to_owned),
+                grantor: text(item, "grantor").map(str::to_owned),
+                grantable: flag(item, "grantable").unwrap_or(false),
+                denied: flag(item, "denied").unwrap_or(false),
+            })
+        })
+        .collect();
+    let privileges = grants.iter().map(privilege_row).collect();
+
+    let held_by: Vec<RoleMember> = if role {
+        items(
+            session,
+            &DescribeRequest::new("role_members").with_name(&target.name),
+        )?
+        .iter()
+        .filter_map(|item| {
+            Some(RoleMember {
+                name: text(item, "name")?.to_string(),
+                kind: match text(item, "kind") {
+                    Some("ROLE") => PrincipalKind::Role,
+                    Some("GROUP") => PrincipalKind::Group,
+                    _ => PrincipalKind::User,
+                },
+                admin: flag(item, "admin").unwrap_or(false),
+            })
+        })
+        .collect()
+    } else {
+        Vec::new()
+    };
+    let members = held_by
+        .iter()
+        .map(|member| {
+            vec![
+                SharedString::from(member.name.clone()),
+                SharedString::new_static(match member.kind {
+                    PrincipalKind::User => "USER",
+                    PrincipalKind::Role => "ROLE",
+                    PrincipalKind::Group => "GROUP",
+                }),
+                if member.admin {
+                    SharedString::new_static("WITH ADMIN OPTION")
+                } else {
+                    NOTHING
+                },
+            ]
+        })
+        .collect();
+
+    Ok(Details {
+        table_remarks,
+        properties,
+        privileges,
+        members,
+        grants,
+        held_by,
+        ..Details::default()
+    })
+}
+
+/// One row of the privileges tab: level, privilege, kind of object, the
+/// object, who granted it, and whether it may be passed on — or is a `DENY`.
+fn privilege_row(grant: &HeldGrant) -> Row {
+    let level = match grant.level {
+        GrantLevel::Role => ts!("detail.level_role"),
+        GrantLevel::System => ts!("detail.level_system"),
+        GrantLevel::Database => ts!("detail.level_database"),
+        GrantLevel::Schema => ts!("detail.level_schema"),
+        GrantLevel::Object => ts!("detail.level_object"),
+        GrantLevel::Column => ts!("detail.level_column"),
+    };
+    let object = match grant.level {
+        GrantLevel::Role | GrantLevel::System => None,
+        GrantLevel::Database => grant.catalog.clone(),
+        GrantLevel::Schema => grant.schema.clone().or_else(|| grant.catalog.clone()),
+        GrantLevel::Object | GrantLevel::Column => {
+            let qualifier = grant.schema.as_deref().or(grant.catalog.as_deref());
+            let mut name = match (qualifier, grant.object.as_deref()) {
+                (Some(qualifier), Some(object)) => format!("{qualifier}.{object}"),
+                (None, Some(object)) => object.to_string(),
+                (_, None) => String::new(),
+            };
+            if let Some(column) = grant.column.as_deref() {
+                name.push_str(&format!(" ({column})"));
+            }
+            Some(name).filter(|name| !name.is_empty())
+        }
+    };
+    let option = if grant.denied {
+        "DENY"
+    } else if !grant.grantable {
+        ""
+    } else if matches!(grant.level, GrantLevel::Role) {
+        "WITH ADMIN OPTION"
+    } else {
+        "WITH GRANT OPTION"
+    };
+    vec![
+        level,
+        SharedString::from(grant.privilege.clone()),
+        cell(grant.object_type.as_deref()),
+        cell(object.as_deref()),
+        cell(grant.grantor.as_deref()),
+        cell(Some(option)),
+    ]
+}
+
+/// The label of one of a principal's properties, by the bridge's key: the
+/// ones it is known to send in the active language, and any other as the
+/// catalog spelled it.
+fn property_label(key: &str) -> SharedString {
+    match key {
+        "account_status" => ts!("detail.prop_account_status"),
+        "active" => ts!("detail.prop_active"),
+        "admin" => ts!("detail.prop_admin"),
+        "auth_plugin" => ts!("detail.prop_auth_plugin"),
+        "authentication" => ts!("detail.prop_authentication"),
+        "builtin" => ts!("detail.prop_builtin"),
+        "bypass_rls" => ts!("detail.prop_bypass_rls"),
+        "connection_limit" => ts!("detail.prop_connection_limit"),
+        "create_db" => ts!("detail.prop_create_db"),
+        "create_role" => ts!("detail.prop_create_role"),
+        "created" => ts!("detail.prop_created"),
+        "default_schema" => ts!("detail.prop_default_schema"),
+        "default_tablespace" => ts!("detail.prop_default_tablespace"),
+        "expires" => ts!("detail.prop_expires"),
+        "inherit" => ts!("detail.prop_inherit"),
+        "locked" => ts!("detail.prop_locked"),
+        "locked_since" => ts!("detail.prop_locked_since"),
+        "login" => ts!("detail.prop_login"),
+        "modified" => ts!("detail.prop_modified"),
+        "owner" => ts!("detail.prop_owner"),
+        "password_changed" => ts!("detail.prop_password_changed"),
+        "password_expired" => ts!("detail.prop_password_expired"),
+        "profile" => ts!("detail.prop_profile"),
+        "replication" => ts!("detail.prop_replication"),
+        "superuser" => ts!("detail.prop_superuser"),
+        "temporary_tablespace" => ts!("detail.prop_temporary_tablespace"),
+        "type" => ts!("detail.type"),
+        "valid_until" => ts!("detail.prop_valid_until"),
+        other => SharedString::from(other.to_owned()),
+    }
+}
+
+/// The `GRANT` statements that give a user or a role what the panel lists:
+/// its own grants, then — for a role — one statement per member. `None` when
+/// it holds nothing and nothing holds it.
+fn principal_script(target: &ObjectTarget, details: &Details, dialect: &Dialect) -> Option<Ddl> {
+    let principal = Principal {
+        name: &target.name,
+        kind: if target.folder == Folder::Roles {
+            PrincipalKind::Role
+        } else {
+            PrincipalKind::User
+        },
+    };
+    let grants: Vec<Grant<'_>> = details.grants.iter().map(HeldGrant::as_grant).collect();
+    let mut lines = grant_statements(dialect, principal, &grants);
+    if !details.held_by.is_empty() {
+        if !lines.is_empty() {
+            lines.push(String::new());
+        }
+        lines.extend(details.held_by.iter().map(|member| {
+            member_statement(
+                dialect,
+                &target.name,
+                Principal {
+                    name: &member.name,
+                    kind: member.kind,
+                },
+                member.admin,
+            )
+        }));
+    }
+    (!lines.is_empty()).then(|| Ddl {
+        text: SharedString::from(lines.join("\n")),
+        reconstructed: true,
+    })
 }
 
 /// A name a driver gives the value a routine returns rather than a parameter.
@@ -1771,6 +2145,152 @@ mod tests {
         let details = load_details(connected.session(), &target)
             .unwrap_or_else(|error| panic!("{name}: {error}"));
         (details, connected)
+    }
+
+    /// A fixture with a user and a role in it, and the panel of one of them.
+    fn principal(folder: Folder, name: &str) -> (Details, crate::connection::Connected) {
+        use rudbman_jdbc::StatementSpec;
+
+        let connected = crate::explorer::tests::h2_fixture(&format!("detail-principal-{name}"));
+        for sql in [
+            "create user ALICE password 'x'",
+            "comment on user ALICE is 'the reader'",
+            "create role APP_RW",
+            "grant select, insert on APP.PERSON to APP_RW",
+            "grant APP_RW to ALICE",
+            "grant update on APP.TEAM to ALICE",
+        ] {
+            connected
+                .session()
+                .execute(&StatementSpec::new(sql))
+                .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        }
+        let target = ObjectTarget {
+            connection: ConnectionId(1),
+            catalog: None,
+            schema: None,
+            folder,
+            name: name.to_string(),
+        };
+        let details = load_details(connected.session(), &target)
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        (details, connected)
+    }
+
+    #[test]
+    fn a_user_lists_its_properties_and_what_it_holds() {
+        let (details, _held) = principal(Folder::Users, "ALICE");
+        assert_eq!(details.table_remarks.as_deref(), Some("the reader"));
+        assert_eq!(
+            row_for(&details.properties, &ts!("detail.name"))[1],
+            "ALICE"
+        );
+        assert_eq!(
+            row_for(&details.properties, &ts!("detail.prop_admin"))[1],
+            ts!("detail.flag_no")
+        );
+        let held: Vec<(GrantLevel, &str, Option<&str>)> = details
+            .grants
+            .iter()
+            .map(|grant| {
+                (
+                    grant.level,
+                    grant.privilege.as_str(),
+                    grant.object.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            held,
+            [
+                (GrantLevel::Role, "APP_RW", None),
+                (GrantLevel::Object, "UPDATE", Some("TEAM")),
+            ]
+        );
+        assert_eq!(details.privileges.len(), 2);
+        assert_eq!(details.privileges[1][3], "APP.TEAM");
+        assert!(details.members.is_empty());
+    }
+
+    #[test]
+    fn a_role_lists_its_members_and_its_script_grants_it_to_them() {
+        let (details, _held) = principal(Folder::Roles, "APP_RW");
+        assert_eq!(
+            details
+                .members
+                .iter()
+                .map(|row| (row[0].to_string(), row[1].to_string()))
+                .collect::<Vec<_>>(),
+            [("ALICE".to_string(), "USER".to_string())]
+        );
+        let script = principal_script(
+            &ObjectTarget {
+                connection: ConnectionId(1),
+                catalog: None,
+                schema: None,
+                folder: Folder::Roles,
+                name: "APP_RW".to_string(),
+            },
+            &details,
+            &Dialect::H2,
+        )
+        .expect("a role that holds something has a script");
+        assert!(script.reconstructed);
+        assert_eq!(
+            script.text.as_ref(),
+            "GRANT INSERT, SELECT ON APP.PERSON TO APP_RW;\n\nGRANT APP_RW TO ALICE;"
+        );
+    }
+
+    #[test]
+    fn a_principal_with_nothing_to_grant_has_no_script() {
+        let target = ObjectTarget {
+            connection: ConnectionId(1),
+            catalog: None,
+            schema: None,
+            folder: Folder::Users,
+            name: "NOBODY".to_string(),
+        };
+        assert!(principal_script(&target, &Details::default(), &Dialect::H2).is_none());
+    }
+
+    #[test]
+    fn a_principals_known_properties_are_translated_and_others_kept_as_named() {
+        for key in [
+            "account_status",
+            "active",
+            "admin",
+            "auth_plugin",
+            "authentication",
+            "builtin",
+            "bypass_rls",
+            "connection_limit",
+            "create_db",
+            "create_role",
+            "created",
+            "default_schema",
+            "default_tablespace",
+            "expires",
+            "inherit",
+            "locked",
+            "locked_since",
+            "login",
+            "modified",
+            "owner",
+            "password_changed",
+            "password_expired",
+            "profile",
+            "replication",
+            "superuser",
+            "temporary_tablespace",
+            "type",
+            "valid_until",
+        ] {
+            let label = property_label(key);
+            assert!(!label.starts_with("detail."), "untranslated {key}");
+            assert_ne!(label.as_ref(), key, "{key} shown raw");
+        }
+        assert_eq!(property_label("rolconfig").as_ref(), "rolconfig");
     }
 
     /// Column of `rows` whose first cell is `name`.
@@ -2374,7 +2894,12 @@ mod tests {
 
     #[test]
     fn every_label_the_panel_draws_has_a_translation() {
-        for tab in Tab::RELATION.iter().chain(Tab::OBJECT.iter()) {
+        for tab in Tab::RELATION
+            .iter()
+            .chain(Tab::OBJECT.iter())
+            .chain(Tab::USER.iter())
+            .chain(Tab::ROLE.iter())
+        {
             let label = tab.label();
             assert!(!label.is_empty());
             assert!(!label.starts_with("detail."), "{label:?}");
@@ -2411,6 +2936,21 @@ mod tests {
             ts!("detail.source"),
             ts!("detail.on_update"),
             ts!("detail.on_delete"),
+            ts!("detail.no_grants"),
+            ts!("detail.grants_reconstructed"),
+            ts!("detail.host"),
+            ts!("detail.flag_yes"),
+            ts!("detail.flag_no"),
+            ts!("detail.privilege"),
+            ts!("detail.object"),
+            ts!("detail.grantor"),
+            ts!("detail.grant_option"),
+            ts!("detail.level_role"),
+            ts!("detail.level_system"),
+            ts!("detail.level_database"),
+            ts!("detail.level_schema"),
+            ts!("detail.level_object"),
+            ts!("detail.level_column"),
         ] {
             assert!(!label.is_empty(), "empty label");
             assert!(!label.starts_with("detail."), "untranslated {label:?}");

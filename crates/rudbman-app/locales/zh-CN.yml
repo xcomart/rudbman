@@ -486,6 +486,9 @@ explorer:
   functions: 函数
   sequences: 序列
   triggers: 触发器
+  security: "安全"
+  users: "用户"
+  roles: "角色"
 
 # 对象详情面板。
 detail:
@@ -494,6 +497,8 @@ detail:
   tab_references: 引用
   tab_ddl: DDL
   tab_properties: 属性
+  tab_privileges: "权限"
+  tab_members: "成员"
 
   loading: 正在加载…
   refresh: 刷新
@@ -504,6 +509,8 @@ detail:
   copy_rows: 复制行
   ddl_reconstructed: 由元数据重建，仅供参考。其中不含 CHECK 约束、触发器、分区和排序规则。
   ddl_reconstructed_object: 由目录重建，仅供参考。其中不含例程特性等目录中没有的内容。
+  no_grants: "目录中没有该用户或角色的权限。"
+  grants_reconstructed: "根据目录中的授权信息生成，仅供参考。其中不含密码、账户属性以及因拥有对象而具有的权限。"
 
   column: 列
   type: 类型
@@ -539,6 +546,46 @@ detail:
   events: 事件
   level: 级别
   status: 状态
+  host: "主机"
+  flag_yes: "是"
+  flag_no: "否"
+  privilege: "权限"
+  object: "对象"
+  grantor: "授予者"
+  grant_option: "选项"
+  level_role: "角色"
+  level_system: "系统"
+  level_database: "数据库"
+  level_schema: "模式"
+  level_object: "对象"
+  level_column: "列"
+  prop_account_status: "账户状态"
+  prop_active: "已启用"
+  prop_admin: "管理员"
+  prop_auth_plugin: "认证插件"
+  prop_authentication: "认证方式"
+  prop_builtin: "内置"
+  prop_bypass_rls: "绕过行级安全"
+  prop_connection_limit: "连接数上限"
+  prop_create_db: "可创建数据库"
+  prop_create_role: "可创建角色"
+  prop_created: "创建时间"
+  prop_default_schema: "默认模式"
+  prop_default_tablespace: "默认表空间"
+  prop_expires: "过期时间"
+  prop_inherit: "继承权限"
+  prop_locked: "已锁定"
+  prop_locked_since: "锁定时间"
+  prop_login: "可登录"
+  prop_modified: "修改时间"
+  prop_owner: "所有者"
+  prop_password_changed: "密码修改时间"
+  prop_password_expired: "密码已过期"
+  prop_profile: "配置文件"
+  prop_replication: "复制"
+  prop_superuser: "超级用户"
+  prop_temporary_tablespace: "临时表空间"
+  prop_valid_until: "密码有效期至"
 
 query:
   result_log: "执行日志"

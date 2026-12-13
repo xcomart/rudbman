@@ -36,6 +36,11 @@ final class Db2Vendor extends Vendor {
         return productName.contains("db2");
     }
 
+    @Override
+    public Security.Queries security() {
+        return Security.DB2;
+    }
+
     /**
      * JCC answers {@code getCatalogName} with the database's name, while its
      * {@code getCatalogs} lists no catalog at all and a metadata call handed

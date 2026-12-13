@@ -486,6 +486,9 @@ explorer:
   functions: 함수
   sequences: 시퀀스
   triggers: 트리거
+  security: "보안"
+  users: "사용자"
+  roles: "롤"
 
 # 객체 상세 패널.
 detail:
@@ -494,6 +497,8 @@ detail:
   tab_references: 참조
   tab_ddl: DDL
   tab_properties: 속성
+  tab_privileges: "권한"
+  tab_members: "멤버"
 
   loading: 불러오는 중…
   refresh: 새로 고침
@@ -504,6 +509,8 @@ detail:
   copy_rows: 행 복사
   ddl_reconstructed: 메타데이터에서 재구성한 참고용입니다. CHECK 제약, 트리거, 파티션, 콜레이션은 포함되지 않습니다.
   ddl_reconstructed_object: 카탈로그에서 재구성한 참고용입니다. 루틴의 특성처럼 카탈로그에 없는 내용은 포함되지 않습니다.
+  no_grants: "카탈로그에 이 사용자나 롤의 권한이 없습니다."
+  grants_reconstructed: "카탈로그의 권한 정보로 작성한 참고용입니다. 비밀번호, 계정 속성, 객체를 소유해서 갖는 권한은 포함되지 않습니다."
 
   column: 열
   type: 타입
@@ -539,6 +546,46 @@ detail:
   events: 이벤트
   level: 수준
   status: 상태
+  host: "호스트"
+  flag_yes: "예"
+  flag_no: "아니요"
+  privilege: "권한"
+  object: "객체"
+  grantor: "부여자"
+  grant_option: "옵션"
+  level_role: "롤"
+  level_system: "시스템"
+  level_database: "데이터베이스"
+  level_schema: "스키마"
+  level_object: "객체"
+  level_column: "열"
+  prop_account_status: "계정 상태"
+  prop_active: "활성"
+  prop_admin: "관리자"
+  prop_auth_plugin: "인증 플러그인"
+  prop_authentication: "인증 방식"
+  prop_builtin: "기본 제공"
+  prop_bypass_rls: "행 보안 우회"
+  prop_connection_limit: "연결 수 제한"
+  prop_create_db: "데이터베이스 생성 가능"
+  prop_create_role: "롤 생성 가능"
+  prop_created: "생성일"
+  prop_default_schema: "기본 스키마"
+  prop_default_tablespace: "기본 테이블스페이스"
+  prop_expires: "만료일"
+  prop_inherit: "권한 상속"
+  prop_locked: "잠김"
+  prop_locked_since: "잠긴 시각"
+  prop_login: "로그인 가능"
+  prop_modified: "수정일"
+  prop_owner: "소유자"
+  prop_password_changed: "비밀번호 변경일"
+  prop_password_expired: "비밀번호 만료됨"
+  prop_profile: "프로파일"
+  prop_replication: "복제"
+  prop_superuser: "슈퍼유저"
+  prop_temporary_tablespace: "임시 테이블스페이스"
+  prop_valid_until: "비밀번호 유효 기한"
 
 query:
   result_log: "결과 로그"

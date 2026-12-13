@@ -506,7 +506,12 @@ The explorer shows the connection whose tab is in front:
 - six folders under each schema: **Tables**, **Views** (materialized views
   too), **Procedures**, **Functions**, **Sequences** and **Triggers**, each
   with the number of objects once it has been read;
-- the **objects**, each followed by its comment, when it has one.
+- the **objects**, each followed by its comment, when it has one;
+- last, **Security**, with the **Users** and the **Roles** of the database
+  (of the server, on the products whose accounts are the server's). It is
+  left out on SQLite, which has none. On the MySQL family an account is
+  shown as `user@host`. A login that may not read the administrator's views
+  sees what it can — at least itself.
 
 On connect the tree opens onto the database and schema the session landed in.
 Folders are read when first opened; **Refresh** in the header (or on a node's
@@ -587,6 +592,8 @@ with the tree focused. A row an object has no use for is left out.
 | Schema or catalog | **Copy names** · **New table**, **ERD diagram**, **Back up schema…**, **Restore from script…** · **Drop schema…** or **Drop database…** · **Refresh** |
 | Tables folder | **New table**, **ERD diagram**, **Back up schema…**, **Restore from script…** · **Refresh** |
 | Other folders | **ERD diagram**, **Back up schema…**, **Restore from script…** · **Refresh** |
+| User or role | **Copy names** · **Refresh** |
+| Security, Users, Roles | **Refresh** |
 
 **Query the selected object** opens a query tab with `SELECT * FROM` the
 object in it. **ERD diagram**, **Back up schema…** and **Restore from
@@ -652,6 +659,16 @@ Procedures, functions, sequences and triggers get a **Properties** tab — a
 routine's parameters and return type, a sequence's start, increment, bounds
 and current value, a trigger's table, timing, events and status — and a
 **DDL** tab.
+
+A user or a role gets **Properties** — its host, comment and what the
+database keeps about it (locked, expiry, default schema, administrator, and
+so on) — **Privileges**, one row per grant with its level (role, system,
+database, schema, object or column), the object, who granted it and whether
+it may be passed on (or is a SQL Server `DENY`), a role **Members** too, and a
+**DDL** tab holding the `GRANT` statements that would give it the same again,
+written from those rows in the connection's own SQL. They are for reference:
+a password, the account's attributes and what is held by owning objects are
+not in them. A user and a role are read here, not changed.
 
 In the **Columns** tab, pick rows as in the tree and right-click for **Copy
 names** (one per line), **Copy names, comma-separated**, **Copy rows** (the

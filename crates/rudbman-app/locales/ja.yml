@@ -486,6 +486,9 @@ explorer:
   functions: 関数
   sequences: シーケンス
   triggers: トリガー
+  security: "セキュリティ"
+  users: "ユーザー"
+  roles: "ロール"
 
 # オブジェクトの詳細パネル。
 detail:
@@ -494,6 +497,8 @@ detail:
   tab_references: 参照
   tab_ddl: DDL
   tab_properties: プロパティ
+  tab_privileges: "権限"
+  tab_members: "メンバー"
 
   loading: 読み込み中…
   refresh: 再読み込み
@@ -504,6 +509,8 @@ detail:
   copy_rows: 行をコピー
   ddl_reconstructed: メタデータから組み立てた参考用です。CHECK 制約・トリガー・パーティション・照合順序は含まれていません。
   ddl_reconstructed_object: カタログから組み立てた参考用です。ルーチンの特性など、カタログにない内容は含まれていません。
+  no_grants: "このユーザーまたはロールの権限はカタログにありません。"
+  grants_reconstructed: "カタログの権限情報から作成した参考用です。パスワード、アカウントの属性、オブジェクトの所有による権限は含まれていません。"
 
   column: 列
   type: 型
@@ -539,6 +546,46 @@ detail:
   events: イベント
   level: レベル
   status: 状態
+  host: "ホスト"
+  flag_yes: "はい"
+  flag_no: "いいえ"
+  privilege: "権限"
+  object: "オブジェクト"
+  grantor: "付与者"
+  grant_option: "オプション"
+  level_role: "ロール"
+  level_system: "システム"
+  level_database: "データベース"
+  level_schema: "スキーマ"
+  level_object: "オブジェクト"
+  level_column: "列"
+  prop_account_status: "アカウントの状態"
+  prop_active: "有効"
+  prop_admin: "管理者"
+  prop_auth_plugin: "認証プラグイン"
+  prop_authentication: "認証方式"
+  prop_builtin: "組み込み"
+  prop_bypass_rls: "行セキュリティを回避"
+  prop_connection_limit: "接続数の上限"
+  prop_create_db: "データベースを作成可能"
+  prop_create_role: "ロールを作成可能"
+  prop_created: "作成日時"
+  prop_default_schema: "デフォルトのスキーマ"
+  prop_default_tablespace: "デフォルトの表領域"
+  prop_expires: "有効期限"
+  prop_inherit: "権限を継承"
+  prop_locked: "ロック中"
+  prop_locked_since: "ロック日時"
+  prop_login: "ログイン可能"
+  prop_modified: "更新日時"
+  prop_owner: "所有者"
+  prop_password_changed: "パスワード変更日時"
+  prop_password_expired: "パスワード期限切れ"
+  prop_profile: "プロファイル"
+  prop_replication: "レプリケーション"
+  prop_superuser: "スーパーユーザー"
+  prop_temporary_tablespace: "一時表領域"
+  prop_valid_until: "パスワードの有効期限"
 
 query:
   result_log: "実行ログ"

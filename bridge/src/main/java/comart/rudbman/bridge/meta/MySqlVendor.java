@@ -26,6 +26,11 @@ class MySqlVendor extends Vendor {
     }
 
     @Override
+    public Security.Queries security() {
+        return Security.MYSQL;
+    }
+
+    @Override
     public boolean catalogIsSchema() {
         return true;
     }

@@ -106,6 +106,8 @@ fn statement(
                 Folder::Views => DropKind::View,
                 Folder::Sequences => DropKind::Sequence,
                 Folder::Procedures | Folder::Functions | Folder::Triggers => return None,
+                // A user or a role is not the tree's to drop.
+                Folder::Users | Folder::Roles => return None,
             };
             drop_statement(
                 dialect,
@@ -137,7 +139,9 @@ fn looked_up_kind(removal: Removal, node: &NodeId) -> Option<DropKind> {
             Folder::Procedures => Some(DropKind::Procedure),
             Folder::Functions => Some(DropKind::Function),
             Folder::Triggers => Some(DropKind::Trigger),
-            Folder::Tables | Folder::Views | Folder::Sequences => None,
+            Folder::Tables | Folder::Views | Folder::Sequences | Folder::Users | Folder::Roles => {
+                None
+            }
         },
         _ => None,
     }
@@ -321,6 +325,7 @@ fn removal_nodes(
             Folder::Tables => 2,
             Folder::Procedures | Folder::Functions => 3,
             Folder::Sequences => 4,
+            Folder::Users | Folder::Roles => 5,
         },
         _ => 5,
     });
@@ -333,7 +338,10 @@ fn name_of(node: &NodeId) -> &str {
         NodeId::Object { name, .. }
         | NodeId::Schema { name, .. }
         | NodeId::Catalog { name, .. } => name,
-        NodeId::Connection(_) | NodeId::Folder { .. } | NodeId::Error(_) => "",
+        NodeId::Connection(_)
+        | NodeId::Security { .. }
+        | NodeId::Folder { .. }
+        | NodeId::Error(_) => "",
     }
 }
 

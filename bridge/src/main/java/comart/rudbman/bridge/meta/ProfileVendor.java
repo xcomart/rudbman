@@ -99,6 +99,7 @@ final class ProfileVendor extends Vendor {
         upsertKind();
         nationalStrings();
         profileClient();
+        security();
     }
 
     private BridgeException shape(String key) {
@@ -320,6 +321,65 @@ final class ProfileVendor extends Vendor {
             sql.append(" AND ").append(column).append(" = ?");
             args.add(value);
         }
+    }
+
+    // --------------------------------------------------------------- security
+
+    /**
+     * {@code security}: {@code null} where the product keeps no users or roles;
+     * otherwise each of its keys - {@code hosted}, {@code users},
+     * {@code roles}, {@code privileges}, {@code members} - replaces the
+     * base's, one by one, as {@code comments} and {@code texts} do. A query is
+     * a string, or an object with its {@code sql} and the {@code binds} its
+     * markers take.
+     */
+    @Override
+    public Security.Queries security() {
+        if (!data.has("security")) {
+            return base.security();
+        }
+        JsonObject s = query(data, "security");
+        if (s == null) {
+            return null;
+        }
+        Security.Queries b = base.security();
+        Boolean hosted = flag(s, "hosted");
+        return new Security.Queries(
+                hosted != null ? hosted : b != null && b.hosted(),
+                securityQueries(s, "users", b == null ? List.of() : b.users()),
+                securityQueries(s, "roles", b == null ? List.of() : b.roles()),
+                securityQueries(s, "privileges", b == null ? List.of() : b.privileges()),
+                securityQueries(s, "members", b == null ? List.of() : b.members()));
+    }
+
+    private List<Security.Query> securityQueries(JsonObject s, String key,
+                                                 List<Security.Query> otherwise) {
+        JsonElement e = s.get(key);
+        if (e == null) {
+            return otherwise;
+        }
+        if (e.isJsonNull()) {
+            return List.of();
+        }
+        if (!e.isJsonArray()) {
+            throw shape("security." + key);
+        }
+        List<Security.Query> out = new ArrayList<>();
+        for (JsonElement item : e.getAsJsonArray()) {
+            if (item.isJsonPrimitive()) {
+                out.add(new Security.Query(item.getAsString(), List.of()));
+            } else if (item.isJsonObject()) {
+                JsonObject q = item.getAsJsonObject();
+                String sql = text(q, "sql");
+                if (sql == null) {
+                    throw shape("security." + key);
+                }
+                out.add(new Security.Query(sql, listOr(q, "binds", List.of())));
+            } else {
+                throw shape("security." + key);
+            }
+        }
+        return List.copyOf(out);
     }
 
     // --------------------------------------------------------------- comments

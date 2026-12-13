@@ -388,7 +388,8 @@ fn base64(bytes: &[u8]) -> String {
 pub struct DescribeRequest {
     /// One of `catalogs`, `schemas`, `tables`, `columns`, `primary_keys`,
     /// `imported_keys`, `exported_keys`, `indexes`, `type_info`, `procedures`,
-    /// `functions`, `sequences`, `triggers`.
+    /// `functions`, `sequences`, `triggers`, `users`, `roles`, `privileges`,
+    /// `role_members`.
     ///
     /// `ddl` is the fourteenth kind and goes through
     /// [`Session::describe_ddl`](crate::Session::describe_ddl) and
@@ -412,6 +413,16 @@ pub struct DescribeRequest {
     /// its `events` (`INSERT OR UPDATE`), its `orientation` (`ROW` or
     /// `STATEMENT`), whether it is `enabled`, and its `remarks`, each null where
     /// the product does not say.
+    ///
+    /// `users` and `roles` list the product's principals, each with its
+    /// `name`, `user`, `host`, `remarks` and `properties` — `[label, value]`
+    /// pairs in the catalog's order; `privileges` lists what the principal in
+    /// [`name`](Self::name) holds, one grant a row (`level`, `privilege`,
+    /// `catalog`, `schema`, `object_type`, `object`, `column`, `grantor`,
+    /// `grantable`, `denied`); `role_members` who holds the role in `name`.
+    /// A MySQL-family account is named `user@host`. All four are vendor
+    /// catalog queries, and a product with none answers empty lists —
+    /// [`SessionInfo::security`](crate::SessionInfo::security) says which.
     pub kind: String,
     /// Exact catalog name.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -435,8 +446,9 @@ pub struct DescribeRequest {
     /// Column name as a `LIKE` pattern.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub column_pattern: Option<String>,
-    /// `procedures`, `functions`, `sequences` and `triggers`, and `ddl` for any
-    /// [`object`](Self::object) but a table: exact object name.
+    /// `procedures`, `functions`, `sequences`, `triggers`, `users` and
+    /// `roles`, and `ddl` for any [`object`](Self::object) but a table: exact
+    /// object name. `privileges` and `role_members`: the principal, required.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     /// `procedures` and `functions` only: routine name as a `LIKE` pattern.
@@ -469,6 +481,10 @@ pub struct DescribeRequest {
     /// [`Session::describe_object_ddl`](crate::Session::describe_object_ddl).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub object: Option<ObjectKind>,
+    /// `privileges` only: `user` (the default) or `role`, for the products
+    /// that keep a user and a role of one name apart — Db2, H2, Firebird.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub principal: Option<String>,
 }
 
 impl DescribeRequest {

@@ -41,6 +41,11 @@ final class PostgresVendor extends Vendor {
         return productName.contains("postgresql") || productName.contains("postgres");
     }
 
+    @Override
+    public Security.Queries security() {
+        return Security.POSTGRESQL;
+    }
+
     /**
      * pgjdbc lists every database on the server, but a PostgreSQL session sees
      * only the one it connected to: every metadata call answers about that one

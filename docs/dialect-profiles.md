@@ -203,8 +203,9 @@ not a profile.
 Each key corresponds to a method of the bridge's `meta/Vendor.java`, and
 `meta/ProfileVendor.java` answers it: from the key where the profile gives
 it, from the base where it does not. Along a chain of profile bases a key
-replaces the base profile's, except in `comments` and `texts`, whose own keys
-replace one by one. `null` where a key allows it is "this product has none".
+replaces the base profile's, except in `comments`, `texts` and `security`,
+whose own keys replace one by one. `null` where a key allows it is "this
+product has none".
 
 ```yaml
 bridge:
@@ -234,6 +235,12 @@ bridge:
     routine: null
     trigger: null
     sequence: null
+  security:                     # users, roles and grants, or null for none
+    hosted: false               # an account is user@host, as on MySQL
+    users: [{ sql: "SELECT name, NULL, comment, created AS created FROM ..." }]
+    roles: [{ sql: "..." }]
+    privileges: [{ sql: "... WHERE grantee = ? AND kind = ?", binds: [name, kind] }]
+    members: [{ sql: "... WHERE role = ?", binds: [name] }]
 
   # DDL reconstruction
   qualifies_by_catalog: true
@@ -299,6 +306,21 @@ What the queries return, and when they run:
   is no text, and the bridge rebuilds the object as it does for any product
   without one. `texts.table`, given, also stands for the base's own way of
   reading a table whole.
+- `security` fills the explorer's **Security** node. Every query of a list
+  runs, one the server refuses (a reader without the rights to a catalog
+  view) adds nothing, and what the rest found is merged, each principal or
+  grant once. `users` and `roles` take no binds and return name, host,
+  comment, then any number of properties, each named by its column label —
+  the bridge's own labels (`created`, `locked`, `admin`, ...) are shown
+  translated, any other as it is spelled. `privileges` returns nine columns
+  by position: level (`role`, `system`, `database`, `schema`, `object` or
+  `column`), privilege (at `role`, the role held), catalog, schema, object
+  type, object, column, grantor, grantable (`Y`, `YES`, `G`, `1`, or `DENY`
+  for a denial); a comma-separated privilege is one grant per word.
+  `members` returns name, host, admin option, and `USER`, `ROLE` or `GROUP`.
+  The binds are the principal's `name` (on a `hosted` product its user
+  name), its `host` (empty where it has none) and its `kind`, `USER` or
+  `ROLE`. A key left out is the base's; Firebird's profile is an example.
 - `national_strings`, given, replaces the base's spelling of a character
   literal with the standard quoting, prefixed `N` as it says — MySQL's
   backslash escapes included, on a profile based on `mysql`.

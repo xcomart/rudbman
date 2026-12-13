@@ -5,6 +5,7 @@ use crate::block::Family as Block;
 use crate::ddl::{AlterStyle, AttrStyle, IndexCreate, ReferentialAction};
 use crate::explain::Explain;
 use crate::format::ddl::Family as Layout;
+use crate::grant::{GrantSpelling, ObjectKeyword};
 use crate::ident::Folding;
 use crate::keywords::WordTables;
 use crate::removal::{DropSpelling, RoutineDrop, SchemaDrop};
@@ -134,6 +135,13 @@ const DROPS: DropSpelling = DropSpelling {
     ..DropSpelling::STANDARD
 };
 
+/// An object takes no keyword; a system privilege is passed on with the
+/// admin option.
+const GRANTS: GrantSpelling = GrantSpelling {
+    objects: ObjectKeyword::Bare,
+    ..GrantSpelling::STANDARD
+};
+
 impl Vendor for Oracle {
     fn id(&self) -> DialectId {
         DialectId::Oracle
@@ -231,6 +239,10 @@ impl Vendor for Oracle {
 
     fn drop_spelling(&self) -> &'static DropSpelling {
         &DROPS
+    }
+
+    fn grant_spelling(&self) -> &'static GrantSpelling {
+        &GRANTS
     }
 
     fn enter_scope(&self, _catalog: Option<&str>, schema: Option<&str>) -> Option<String> {

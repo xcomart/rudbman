@@ -486,6 +486,9 @@ explorer:
   functions: Funciones
   sequences: Secuencias
   triggers: Disparadores
+  security: "Seguridad"
+  users: "Usuarios"
+  roles: "Roles"
 
 # El panel de detalle de un objeto.
 detail:
@@ -494,6 +497,8 @@ detail:
   tab_references: Referencias
   tab_ddl: DDL
   tab_properties: Propiedades
+  tab_privileges: "Privilegios"
+  tab_members: "Miembros"
 
   loading: cargando…
   refresh: Recargar
@@ -504,6 +509,8 @@ detail:
   copy_rows: Copiar las filas
   ddl_reconstructed: Reconstruido a partir de los metadatos, a título orientativo. No incluye restricciones CHECK, disparadores, particiones ni intercalaciones.
   ddl_reconstructed_object: Reconstruido a partir del catálogo, a título orientativo. Lo que el catálogo no guarda —entre otras cosas, las características de una rutina— no está incluido.
+  no_grants: "El catálogo no registra privilegios para este usuario o rol."
+  grants_reconstructed: "Escrito a partir de los privilegios del catálogo, a título orientativo. No incluye la contraseña, los atributos de la cuenta ni lo que se tiene por ser propietario de objetos."
 
   column: Columna
   type: Tipo
@@ -539,6 +546,46 @@ detail:
   events: Eventos
   level: Nivel
   status: Estado
+  host: "Host"
+  flag_yes: "Sí"
+  flag_no: "No"
+  privilege: "Privilegio"
+  object: "Objeto"
+  grantor: "Otorgado por"
+  grant_option: "Opción"
+  level_role: "Rol"
+  level_system: "Sistema"
+  level_database: "Base de datos"
+  level_schema: "Esquema"
+  level_object: "Objeto"
+  level_column: "Columna"
+  prop_account_status: "Estado de la cuenta"
+  prop_active: "Activo"
+  prop_admin: "Administrador"
+  prop_auth_plugin: "Complemento de autenticación"
+  prop_authentication: "Autenticación"
+  prop_builtin: "Integrado"
+  prop_bypass_rls: "Omite la seguridad de filas"
+  prop_connection_limit: "Límite de conexiones"
+  prop_create_db: "Puede crear bases de datos"
+  prop_create_role: "Puede crear roles"
+  prop_created: "Creado"
+  prop_default_schema: "Esquema predeterminado"
+  prop_default_tablespace: "Tablespace predeterminado"
+  prop_expires: "Caduca"
+  prop_inherit: "Hereda privilegios"
+  prop_locked: "Bloqueado"
+  prop_locked_since: "Bloqueado desde"
+  prop_login: "Puede iniciar sesión"
+  prop_modified: "Modificado"
+  prop_owner: "Propietario"
+  prop_password_changed: "Contraseña cambiada"
+  prop_password_expired: "Contraseña caducada"
+  prop_profile: "Perfil"
+  prop_replication: "Replicación"
+  prop_superuser: "Superusuario"
+  prop_temporary_tablespace: "Tablespace temporal"
+  prop_valid_until: "Contraseña válida hasta"
 
 query:
   result_log: "Registro de ejecución"

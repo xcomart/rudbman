@@ -49,6 +49,11 @@ final class SqlServerVendor extends Vendor {
     }
 
     @Override
+    public Security.Queries security() {
+        return Security.SQLSERVER;
+    }
+
+    @Override
     boolean numbersProcedures() {
         return true;
     }

@@ -11,6 +11,7 @@ use crate::block::Family as Block;
 use crate::ddl::{AlterStyle, Unsupported};
 use crate::explain::Explain;
 use crate::format::ddl::Family as Layout;
+use crate::grant::GrantSpelling;
 use crate::ident::Folding;
 use crate::keywords::WordTables;
 use crate::removal::DropSpelling;
@@ -121,6 +122,12 @@ pub(crate) trait Vendor: Send + Sync {
 
     /// How the explorer's `DROP` and `TRUNCATE` are spelled.
     fn drop_spelling(&self) -> &'static DropSpelling;
+
+    /// How the security panel's `GRANT` statements are spelled. Standard SQL
+    /// by default, which is PostgreSQL's.
+    fn grant_spelling(&self) -> &'static GrantSpelling {
+        &GrantSpelling::STANDARD
+    }
 
     // Sessions.
 

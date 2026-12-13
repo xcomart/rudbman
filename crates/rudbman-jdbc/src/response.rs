@@ -114,6 +114,11 @@ pub struct SessionInfo {
     pub default_transaction_isolation: Option<i32>,
     /// Maximum statement length in characters, `0` when unknown or unlimited.
     pub max_statement_length: Option<i32>,
+    /// Whether the product keeps users and roles the bridge can list
+    /// (`DESCRIBE users`, `roles`, `privileges`, `role_members`). `None` from
+    /// a bridge older than the question.
+    #[serde(default)]
+    pub security: Option<bool>,
 }
 
 /// `CANCEL` (`0x24`).

@@ -135,6 +135,12 @@ pub enum Folder {
     Sequences,
     /// Triggers.
     Triggers,
+    /// The product's users: accounts, on the MySQL family. Under the
+    /// connection's security node rather than a schema, and in none of
+    /// [`FOLDERS`].
+    Users,
+    /// The product's roles, likewise.
+    Roles,
 }
 
 /// The folders under a schema, in the order they are drawn.
@@ -150,6 +156,12 @@ pub const FOLDERS: [Folder; 6] = [
     Folder::Triggers,
 ];
 
+/// The folders under a connection's security node.
+///
+/// Not part of any schema: a user or a role belongs to the server, or to the
+/// whole database, and is listed once however many schemas there are.
+pub const SECURITY_FOLDERS: [Folder; 2] = [Folder::Users, Folder::Roles];
+
 impl Folder {
     /// The `DESCRIBE` kind that fills this folder.
     ///
@@ -163,6 +175,8 @@ impl Folder {
             Folder::Functions => "functions",
             Folder::Sequences => "sequences",
             Folder::Triggers => "triggers",
+            Folder::Users => "users",
+            Folder::Roles => "roles",
         }
     }
 
@@ -190,6 +204,8 @@ impl Folder {
             Folder::Functions => ts!("explorer.functions"),
             Folder::Sequences => ts!("explorer.sequences"),
             Folder::Triggers => ts!("explorer.triggers"),
+            Folder::Users => ts!("explorer.users"),
+            Folder::Roles => ts!("explorer.roles"),
         }
     }
 
@@ -202,6 +218,8 @@ impl Folder {
             Folder::Functions => icons::FUNCTION,
             Folder::Sequences => icons::SEQUENCE,
             Folder::Triggers => icons::TRIGGER,
+            Folder::Users => icons::USER,
+            Folder::Roles => icons::ROLE,
         }
     }
 
@@ -212,6 +230,16 @@ impl Folder {
     /// smaller panel, their properties and their DDL.
     pub fn is_relation(self) -> bool {
         matches!(self, Folder::Tables | Folder::Views)
+    }
+
+    /// Whether this folder lists principals — users or roles — rather than
+    /// what a schema holds.
+    ///
+    /// Such a folder and its objects sit in no scope: [`NodeId::as_scope`]
+    /// answers `None` for them, which is what keeps a diagram, a backup or a
+    /// new table from being offered over them.
+    pub fn is_security(self) -> bool {
+        matches!(self, Folder::Users | Folder::Roles)
     }
 }
 
@@ -239,7 +267,15 @@ pub enum NodeId {
         /// The schema's name.
         name: String,
     },
-    /// One of [`FOLDERS`], under whichever level turned out to be the last one.
+    /// The users and roles of the connection: the last child of its root,
+    /// on a product that keeps any.
+    Security {
+        /// The connection it belongs to.
+        connection: ConnectionId,
+    },
+    /// One of [`FOLDERS`], under whichever level turned out to be the last one,
+    /// or one of [`SECURITY_FOLDERS`] under [`NodeId::Security`], with an
+    /// empty scope.
     Folder {
         /// The connection it belongs to.
         connection: ConnectionId,
@@ -304,6 +340,10 @@ impl NodeId {
             Self::Schema { catalog, name, .. } => node.as_scope().is_some_and(|scope| {
                 scope.catalog == *catalog && scope.schema.as_ref() == Some(name)
             }),
+            Self::Security { .. } => matches!(
+                node,
+                Self::Folder { folder, .. } | Self::Object { folder, .. } if folder.is_security()
+            ),
             Self::Folder { scope, folder, .. } => {
                 matches!(node, Self::Object { scope: child_scope, folder: child_folder, .. } if scope == child_scope && folder == child_folder)
             }
@@ -317,6 +357,7 @@ impl NodeId {
             NodeId::Connection(connection)
             | NodeId::Catalog { connection, .. }
             | NodeId::Schema { connection, .. }
+            | NodeId::Security { connection }
             | NodeId::Folder { connection, .. }
             | NodeId::Object { connection, .. } => *connection,
             NodeId::Error(parent) => parent.connection(),
@@ -341,8 +382,13 @@ impl NodeId {
                 catalog: catalog.clone(),
                 schema: Some(name.clone()),
             }),
+            NodeId::Folder { folder, .. } | NodeId::Object { folder, .. }
+                if folder.is_security() =>
+            {
+                None
+            }
             NodeId::Folder { scope, .. } | NodeId::Object { scope, .. } => Some(scope.clone()),
-            NodeId::Connection(_) | NodeId::Error(_) => None,
+            NodeId::Connection(_) | NodeId::Security { .. } | NodeId::Error(_) => None,
         }
     }
 
@@ -821,6 +867,7 @@ impl ExplorerSource {
             NodeId::Catalog { name, .. } | NodeId::Schema { name, .. } => {
                 SharedString::from(name.clone())
             }
+            NodeId::Security { .. } => ts!("explorer.security"),
             NodeId::Folder { folder, .. } => folder.label(),
             NodeId::Object { name, .. } => SharedString::from(name.clone()),
             NodeId::Error(parent) => self
@@ -861,6 +908,18 @@ impl TreeSource for ExplorerSource {
                     schema: Some(name.clone()),
                 },
             )),
+            // Users and roles, likewise: the folders cost nothing, what is in
+            // them is a round trip each.
+            NodeId::Security { connection } => ChildState::Loaded(
+                SECURITY_FOLDERS
+                    .iter()
+                    .map(|folder| NodeId::Folder {
+                        connection: *connection,
+                        scope: Scope::default(),
+                        folder: *folder,
+                    })
+                    .collect(),
+            ),
             NodeId::Object { .. } | NodeId::Error(_) => ChildState::Leaf,
             // A folder the filter narrows: only what passed. The full list
             // stays in `children`, for the next filter and the count.
@@ -917,6 +976,7 @@ impl TreeSource for ExplorerSource {
                     .into_any_element();
             }
             NodeId::Catalog { .. } | NodeId::Schema { .. } => icons::SCHEMA,
+            NodeId::Security { .. } => icons::SECURITY,
             NodeId::Folder { .. } => icons::FOLDER,
             NodeId::Object { folder, .. } => folder.icon(),
             NodeId::Error(_) => unreachable!("handled above"),
@@ -1137,34 +1197,16 @@ pub fn load_children(
 ) -> Result<Vec<Child>, String> {
     match node {
         NodeId::Connection(connection) => {
-            let listed = names(session, &DescribeRequest::new("catalogs"))?;
-            let had_any = !listed.is_empty();
-            let catalogs: Vec<_> = listed
-                .into_iter()
-                .filter(|(name, _)| !hide.hides_catalog(name))
-                .collect();
-            if catalogs.len() > 1 {
-                return Ok(catalogs
-                    .into_iter()
-                    .map(|(name, _)| {
-                        Child::plain(NodeId::Catalog {
-                            connection: *connection,
-                            name,
-                        })
-                    })
-                    .collect());
+            let mut children = databases(session, *connection, hide)?;
+            // Last, below every database, and only where the bridge can list
+            // anyone: a product with no users of its own — SQLite — gets no
+            // node that could only ever fail.
+            if keeps_principals(session) {
+                children.push(Child::plain(NodeId::Security {
+                    connection: *connection,
+                }));
             }
-            if had_any && catalogs.is_empty() {
-                return Ok(Vec::new());
-            }
-            // One catalog or none: it becomes part of the scope rather than a
-            // row of its own.
-            next_level(
-                session,
-                *connection,
-                catalogs.into_iter().next().map(|(name, _)| name),
-                hide,
-            )
+            Ok(children)
         }
         NodeId::Catalog { connection, name } => {
             next_level(session, *connection, Some(name.clone()), hide)
@@ -1194,10 +1236,58 @@ pub fn load_children(
                 })
                 .collect())
         }
-        // A schema's folders never reach here — `children` answers them from
-        // `FOLDERS` — and an object and an error row are leaves.
-        NodeId::Schema { .. } | NodeId::Object { .. } | NodeId::Error(_) => Ok(Vec::new()),
+        // A schema's folders and the security node's never reach here —
+        // `children` answers them without a round trip — and an object and an
+        // error row are leaves.
+        NodeId::Schema { .. }
+        | NodeId::Security { .. }
+        | NodeId::Object { .. }
+        | NodeId::Error(_) => Ok(Vec::new()),
     }
+}
+
+/// Whether the session's product keeps users and roles the bridge can list.
+///
+/// A bridge too old to say is taken at its silence: no node, rather than one
+/// whose folders could only fail.
+fn keeps_principals(session: &Session) -> bool {
+    session
+        .info()
+        .ok()
+        .and_then(|info| info.security)
+        .unwrap_or(false)
+}
+
+/// The connection root's databases: its catalogs, or — a level of one or none
+/// being skipped — what [`next_level`] finds under the one.
+fn databases(
+    session: &Session,
+    connection: ConnectionId,
+    hide: &HideRules,
+) -> Result<Vec<Child>, String> {
+    let listed = names(session, &DescribeRequest::new("catalogs"))?;
+    let had_any = !listed.is_empty();
+    let catalogs: Vec<_> = listed
+        .into_iter()
+        .filter(|(name, _)| !hide.hides_catalog(name))
+        .collect();
+    if catalogs.len() > 1 {
+        return Ok(catalogs
+            .into_iter()
+            .map(|(name, _)| Child::plain(NodeId::Catalog { connection, name }))
+            .collect());
+    }
+    if had_any && catalogs.is_empty() {
+        return Ok(Vec::new());
+    }
+    // One catalog or none: it becomes part of the scope rather than a row of
+    // its own.
+    next_level(
+        session,
+        connection,
+        catalogs.into_iter().next().map(|(name, _)| name),
+        hide,
+    )
 }
 
 /// The schemas of one catalog, or its folders when there is at most one.
@@ -1337,7 +1427,10 @@ pub fn names_of(nodes: &[NodeId]) -> String {
             NodeId::Catalog { name, .. }
             | NodeId::Schema { name, .. }
             | NodeId::Object { name, .. } => Some(name.as_str()),
-            NodeId::Connection(_) | NodeId::Folder { .. } | NodeId::Error(_) => None,
+            NodeId::Connection(_)
+            | NodeId::Security { .. }
+            | NodeId::Folder { .. }
+            | NodeId::Error(_) => None,
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -2271,7 +2364,9 @@ impl Explorer {
             .filter(|child| node.contains(child))
             .cloned()
             .collect();
-        if !matches!(node, NodeId::Schema { .. }) && !reload.contains(&node) {
+        if !matches!(node, NodeId::Schema { .. } | NodeId::Security { .. })
+            && !reload.contains(&node)
+        {
             reload.push(node.clone());
         }
         self.pending.retain(|child, _| !node.contains(child));
@@ -3233,8 +3328,14 @@ pub(crate) mod tests {
         let connected = h2_fixture("explorer-levels");
         let session = connected.session();
 
-        let children = load_children(session, &NodeId::Connection(C), &HideRules::default())
+        let loaded = load_children(session, &NodeId::Connection(C), &HideRules::default())
             .expect("the root loads");
+        let (security, children) = loaded.split_last().expect("the root has children");
+        assert_eq!(
+            security.id,
+            NodeId::Security { connection: C },
+            "the users and roles come last"
+        );
         assert!(
             children
                 .iter()
@@ -3284,8 +3385,9 @@ pub(crate) mod tests {
             object_folders: Some(vec![crate::explorer_hide::folder_key(Folder::Tables)]),
             ..ExplorerHide::default()
         });
-        let children =
+        let loaded =
             load_children(session, &NodeId::Connection(C), &only_app).expect("the root loads");
+        let (_security, children) = loaded.split_last().expect("the root has children");
         assert!(
             children
                 .iter()
@@ -3321,12 +3423,81 @@ pub(crate) mod tests {
             schemas: list(&[".*"], false),
             ..ExplorerHide::default()
         });
-        assert!(
-            load_children(session, &NodeId::Connection(C), &nothing)
-                .expect("the root loads")
-                .is_empty(),
-            "every schema hidden is an empty tree, not the unqualified folders"
+        assert_eq!(
+            load_children(session, &NodeId::Connection(C), &nothing).expect("the root loads"),
+            [Child::plain(NodeId::Security { connection: C })],
+            "every schema hidden is no database at all, not the unqualified folders; \
+             the users are no schema's"
         );
+    }
+
+    /// The security node: two folders that cost no round trip, each a list
+    /// of principals in no scope.
+    #[test]
+    fn the_security_node_lists_the_users_and_the_roles() {
+        use rudbman_jdbc::StatementSpec;
+
+        let connected = h2_fixture("explorer-security");
+        let session = connected.session();
+        for sql in ["create user BOB password 'x'", "create role AUDITOR"] {
+            session
+                .execute(&StatementSpec::new(sql))
+                .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        }
+        let security = NodeId::Security { connection: C };
+        let ChildState::Loaded(folders) = ExplorerSource::default().children(Some(&security))
+        else {
+            panic!("the security node's folders are known without a fetch");
+        };
+        assert_eq!(
+            folders,
+            SECURITY_FOLDERS
+                .map(|folder| NodeId::Folder {
+                    connection: C,
+                    scope: Scope::default(),
+                    folder,
+                })
+                .to_vec()
+        );
+        let names = |folder: &NodeId| -> Vec<String> {
+            load_children(session, folder, &HideRules::default())
+                .expect("the folder loads")
+                .into_iter()
+                .filter_map(|child| match child.id {
+                    NodeId::Object { name, .. } => Some(name),
+                    _ => None,
+                })
+                .collect()
+        };
+        let users = names(&folders[0]);
+        assert!(users.contains(&"BOB".to_string()), "{users:?}");
+        assert!(names(&folders[1]).contains(&"AUDITOR".to_string()));
+
+        let bob = NodeId::Object {
+            connection: C,
+            scope: Scope::default(),
+            folder: Folder::Users,
+            name: "BOB".to_string(),
+        };
+        // No scope: nothing that works over a schema is offered over them.
+        assert_eq!(folders[0].as_scope(), None);
+        assert_eq!(bob.as_scope(), None);
+        assert!(security.contains(&bob));
+        assert!(
+            !NodeId::Catalog {
+                connection: C,
+                name: String::new()
+            }
+            .contains(&bob)
+        );
+        assert_eq!(
+            bob.as_target().map(|target| target.qualified()).as_deref(),
+            Some("BOB")
+        );
+        // And no filter narrows them, nor does it ask.
+        let set = crate::explorer_filter::FolderSet::ALL;
+        assert!(!set.contains(Folder::Users));
+        assert_eq!(set.toggled(Folder::Roles), set);
     }
 
     /// The folders under a schema, and what they hold.
@@ -5078,13 +5249,14 @@ pub(crate) mod tests {
 
     #[test]
     fn every_label_the_explorer_draws_has_a_translation() {
-        for folder in FOLDERS {
+        for folder in FOLDERS.into_iter().chain(SECURITY_FOLDERS) {
             let label = folder.label();
             assert!(!label.is_empty());
             assert!(!label.starts_with("explorer."), "{label:?}");
         }
         for label in [
             ts!("explorer.title"),
+            ts!("explorer.security"),
             ts!("explorer.refresh"),
             ts!("explorer.empty"),
             ts!("explorer.loading"),

@@ -9,6 +9,7 @@ use crate::block::{BeginRule, Family as Block, Routines};
 use crate::ddl::{AlterStyle, IndexCreate, ReferentialAction, TableRename};
 use crate::explain::Explain;
 use crate::format::ddl::Family as Layout;
+use crate::grant::{DatabaseGrant, GrantSpelling, GranteeSpelling, RoleGrant};
 use crate::ident::Folding;
 use crate::keywords::WordTables;
 use crate::removal::{DropSpelling, RoutineDrop, SchemaDrop, TableTruncate};
@@ -153,6 +154,15 @@ const DROPS: DropSpelling = DropSpelling {
     ..DropSpelling::STANDARD
 };
 
+/// One name may be a user, a role and a group, so each grantee says which;
+/// a database authority is on the database connected to.
+const GRANTS: GrantSpelling = GrantSpelling {
+    grantee: GranteeSpelling::Typed,
+    roles: RoleGrant::Typed,
+    database: DatabaseGrant::Current,
+    ..GrantSpelling::STANDARD
+};
+
 impl Vendor for Db2 {
     fn id(&self) -> DialectId {
         DialectId::Db2
@@ -248,6 +258,10 @@ impl Vendor for Db2 {
 
     fn drop_spelling(&self) -> &'static DropSpelling {
         &DROPS
+    }
+
+    fn grant_spelling(&self) -> &'static GrantSpelling {
+        &GRANTS
     }
 
     fn enter_scope(&self, _catalog: Option<&str>, schema: Option<&str>) -> Option<String> {

@@ -7,6 +7,7 @@ use crate::ddl::{
 };
 use crate::explain::Explain;
 use crate::format::ddl::Family as Layout;
+use crate::grant::{GrantSpelling, ObjectKeyword, RoleGrant, SchemaGrant, SystemGrant};
 use crate::ident::Folding;
 use crate::keywords::WordTables;
 use crate::removal::DropSpelling;
@@ -152,6 +153,16 @@ const DROPS: DropSpelling = DropSpelling {
     ..DropSpelling::STANDARD
 };
 
+/// A database role takes members; a permission on the database itself has
+/// the grant option; a schema is `SCHEMA::s`; an object takes no keyword.
+const GRANTS: GrantSpelling = GrantSpelling {
+    roles: RoleGrant::AddMember,
+    system: SystemGrant::GrantOption,
+    schema: SchemaGrant::Class,
+    objects: ObjectKeyword::Bare,
+    ..GrantSpelling::STANDARD
+};
+
 impl Vendor for MsSql {
     fn id(&self) -> DialectId {
         DialectId::MsSql
@@ -260,6 +271,10 @@ impl Vendor for MsSql {
 
     fn drop_spelling(&self) -> &'static DropSpelling {
         &DROPS
+    }
+
+    fn grant_spelling(&self) -> &'static GrantSpelling {
+        &GRANTS
     }
 
     fn enter_scope(&self, catalog: Option<&str>, _schema: Option<&str>) -> Option<String> {

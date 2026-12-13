@@ -57,9 +57,9 @@ repository = "https://github.com/xcomart/rudbman"
 
 [workspace.dependencies]
 # Shared database infrastructure; keep all three crates on the same revision.
-rudbkit-core = { git = "https://github.com/xcomart/rudbkit", rev = "135f9e943331cfd76fed949d0d73565fd3424054" }
-rudbkit-ssh = { git = "https://github.com/xcomart/rudbkit", rev = "135f9e943331cfd76fed949d0d73565fd3424054" }
-rudbkit-jdbc = { git = "https://github.com/xcomart/rudbkit", rev = "135f9e943331cfd76fed949d0d73565fd3424054" }
+rudbkit-core = { git = "https://github.com/xcomart/rudbkit", rev = "11441ec3ef4e5d8d74bb525c8307b74c57d3c1de" }
+rudbkit-ssh = { git = "https://github.com/xcomart/rudbkit", rev = "11441ec3ef4e5d8d74bb525c8307b74c57d3c1de" }
+rudbkit-jdbc = { git = "https://github.com/xcomart/rudbkit", rev = "11441ec3ef4e5d8d74bb525c8307b74c57d3c1de" }
 
 # --- shared utilities ---
 anyhow = "1"

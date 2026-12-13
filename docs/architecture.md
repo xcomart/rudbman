@@ -389,7 +389,8 @@ forever.
 
 `DESCRIBE`'s `kind`: `catalogs`, `schemas`, `tables`, `columns`,
 `primary_keys`, `imported_keys`, `exported_keys`, `indexes`, `procedures`,
-`functions`, `sequences`, `ddl`, `type_info`.
+`functions`, `sequences`, `triggers`, `ddl`, `type_info`, `users`, `roles`,
+`privileges`, `role_members`.
 
 The default response shape is `{kind, items[]}`, but **`ddl` alone is
 `{kind, ddl, source}`** — the DDL of one table is one document, and a
@@ -402,7 +403,18 @@ CHECK constraints, triggers and partitions are not in JDBC metadata and do not
 come out. Items of `procedures`/`functions` carry `parameters[]` inline (so a
 schema with 200 routines does not cost 200 round trips). `sequences` has no
 standard JDBC API, so it is a per-dialect catalog query, and a database that
-is not known yields an empty list rather than an error.
+is not known yields an empty list rather than an error. Neither have the four
+security kinds (`meta/Security.java`): each product's catalog views, several
+queries a kind whose results are merged, so that a login without the rights
+to the administrator's views still lists what it can see. `users` and
+`roles` items carry `name` (`user@host` on the MySQL family), `remarks` and
+`properties` as `[label, value]` pairs; `privileges` takes the principal in
+`name` and `principal: user|role`, and answers one grant an item at one of six
+levels; `role_members` answers who holds the role in `name`. `SESSION_INFO`'s
+`security` says whether the product has any of this, which is what puts the
+explorer's **Security** node under a connection. The `GRANT` statements the
+detail panel shows are written on the Rust side (`rudbman-sql`'s `grant`),
+from these rows, in the session's dialect.
 
 Why `DESCRIBE` branches on request JSON: the kinds of metadata will keep
 growing, and adding an operation code for each one lets the Rust and Java

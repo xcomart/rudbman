@@ -163,6 +163,7 @@ pub mod dialect;
 pub mod dml;
 pub mod explain;
 pub mod format;
+pub mod grant;
 pub mod ident;
 pub mod lexer;
 pub mod removal;
@@ -186,6 +187,10 @@ pub use dml::{
 };
 pub use explain::{Explain, explain};
 pub use format::{format_ddl, format_sql};
+pub use grant::{
+    DatabaseGrant, Grant, GrantLevel, GrantSpelling, GranteeSpelling, ObjectKeyword, Principal,
+    PrincipalKind, RoleGrant, SchemaGrant, SystemGrant, grant_statements, member_statement,
+};
 pub use lexer::{Lexer, LineState, Token, TokenKind, lex, lex_line};
 pub use removal::{DropSpelling, RoutineDrop, SchemaDrop, TableTruncate, TriggerDrop};
 pub use scope::{ScopeMove, ScopeName, creates_scope, move_scope, same_name, statement_scope};

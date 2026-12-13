@@ -11,6 +11,7 @@ use crate::ddl::{
 };
 use crate::explain::Explain;
 use crate::format::ddl::Family as Layout;
+use crate::grant::{DatabaseGrant, GrantSpelling, GranteeSpelling, ObjectKeyword, SystemGrant};
 use crate::ident::Folding;
 use crate::keywords::WordTables;
 use crate::removal::{DropSpelling, SchemaDrop};
@@ -172,6 +173,16 @@ const DROPS: DropSpelling = DropSpelling {
     ..DropSpelling::STANDARD
 };
 
+/// An account is a user and a host; a global privilege is on `*.*` and a
+/// database's on `d.*`; a table takes no keyword and a routine its own.
+const GRANTS: GrantSpelling = GrantSpelling {
+    grantee: GranteeSpelling::Hosted,
+    system: SystemGrant::Global,
+    database: DatabaseGrant::AllTables,
+    objects: ObjectKeyword::Routines,
+    ..GrantSpelling::STANDARD
+};
+
 impl Vendor for MySql {
     fn id(&self) -> DialectId {
         DialectId::MySql
@@ -267,6 +278,10 @@ impl Vendor for MySql {
 
     fn drop_spelling(&self) -> &'static DropSpelling {
         &DROPS
+    }
+
+    fn grant_spelling(&self) -> &'static GrantSpelling {
+        &GRANTS
     }
 
     fn enter_scope(&self, catalog: Option<&str>, _schema: Option<&str>) -> Option<String> {

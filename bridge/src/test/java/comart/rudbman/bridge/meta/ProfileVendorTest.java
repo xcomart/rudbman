@@ -248,6 +248,36 @@ class ProfileVendorTest {
     }
 
     @Test
+    void securityReplacesTheBasesQueriesKeyByKey() {
+        assertSame(Security.MYSQL, over(Dialect.MYSQL, "{}").security());
+        assertNull(over(Dialect.MYSQL, "{\"security\": null}").security(),
+                "null: the product keeps no users or roles");
+        assertNull(over(Dialect.OTHER, "{}").security());
+
+        Security.Queries q = over(Dialect.MYSQL, "{\"security\": {"
+                + "\"users\": [\"SELECT 1\"],"
+                + "\"members\": [{\"sql\": \"SELECT ?\", \"binds\": [\"name\"]}]}}")
+                .security();
+        assertTrue(q.hosted(), "hosted comes from the base");
+        assertEquals(List.of(new Security.Query("SELECT 1", List.of())), q.users());
+        assertEquals(Security.MYSQL.roles(), q.roles());
+        assertEquals(Security.MYSQL.privileges(), q.privileges());
+        assertEquals(List.of(new Security.Query("SELECT ?", List.of("name"))), q.members());
+
+        // On a base with none, a profile brings its own.
+        Security.Queries own = over(Dialect.OTHER, "{\"security\": {\"hosted\": true,"
+                + "\"roles\": [\"SELECT 2\"]}}").security();
+        assertTrue(own.hosted());
+        assertTrue(own.users().isEmpty());
+        assertEquals(1, own.roles().size());
+
+        assertThrows(BridgeException.class,
+                () -> over(Dialect.MYSQL, "{\"security\": {\"users\": 3}}"));
+        assertThrows(BridgeException.class,
+                () -> over(Dialect.MYSQL, "{\"security\": {\"users\": [{\"binds\": []}]}}"));
+    }
+
+    @Test
     void aValueOfTheWrongShapeFailsTheOpen() {
         assertThrows(BridgeException.class, () -> over(Dialect.OTHER, "{\"upsert\": \"maybe\"}"));
         assertThrows(BridgeException.class,

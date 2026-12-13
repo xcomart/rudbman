@@ -486,6 +486,9 @@ explorer:
   functions: Funktionen
   sequences: Sequenzen
   triggers: Trigger
+  security: "Sicherheit"
+  users: "Benutzer"
+  roles: "Rollen"
 
 # Die Detailansicht eines Objekts.
 detail:
@@ -494,6 +497,8 @@ detail:
   tab_references: Beziehungen
   tab_ddl: DDL
   tab_properties: Eigenschaften
+  tab_privileges: "Berechtigungen"
+  tab_members: "Mitglieder"
 
   loading: wird geladen…
   refresh: Aktualisieren
@@ -504,6 +509,8 @@ detail:
   copy_rows: Zeilen kopieren
   ddl_reconstructed: Aus Metadaten rekonstruiert, als Anhaltspunkt. CHECK-Constraints, Trigger, Partitionierung und Sortierungen fehlen darin.
   ddl_reconstructed_object: Aus dem Katalog rekonstruiert, als Anhaltspunkt. Was der Katalog nicht festhält – etwa die Eigenschaften einer Routine – fehlt darin.
+  no_grants: "Der Katalog verzeichnet für diesen Benutzer oder diese Rolle keine Berechtigungen."
+  grants_reconstructed: "Aus den Berechtigungen im Katalog erstellt, als Anhaltspunkt. Ein Passwort, die Eigenschaften des Kontos und was durch den Besitz von Objekten gilt, fehlen darin."
 
   column: Spalte
   type: Typ
@@ -539,6 +546,46 @@ detail:
   events: Ereignisse
   level: Ebene
   status: Status
+  host: "Host"
+  flag_yes: "Ja"
+  flag_no: "Nein"
+  privilege: "Berechtigung"
+  object: "Objekt"
+  grantor: "Erteilt von"
+  grant_option: "Option"
+  level_role: "Rolle"
+  level_system: "System"
+  level_database: "Datenbank"
+  level_schema: "Schema"
+  level_object: "Objekt"
+  level_column: "Spalte"
+  prop_account_status: "Kontostatus"
+  prop_active: "Aktiv"
+  prop_admin: "Administrator"
+  prop_auth_plugin: "Authentifizierungs-Plug-in"
+  prop_authentication: "Authentifizierung"
+  prop_builtin: "Integriert"
+  prop_bypass_rls: "Umgeht Zeilensicherheit"
+  prop_connection_limit: "Verbindungslimit"
+  prop_create_db: "Darf Datenbanken anlegen"
+  prop_create_role: "Darf Rollen anlegen"
+  prop_created: "Angelegt"
+  prop_default_schema: "Standardschema"
+  prop_default_tablespace: "Standard-Tablespace"
+  prop_expires: "Läuft ab"
+  prop_inherit: "Erbt Berechtigungen"
+  prop_locked: "Gesperrt"
+  prop_locked_since: "Gesperrt seit"
+  prop_login: "Darf sich anmelden"
+  prop_modified: "Geändert"
+  prop_owner: "Besitzer"
+  prop_password_changed: "Passwort geändert"
+  prop_password_expired: "Passwort abgelaufen"
+  prop_profile: "Profil"
+  prop_replication: "Replikation"
+  prop_superuser: "Superuser"
+  prop_temporary_tablespace: "Temporärer Tablespace"
+  prop_valid_until: "Passwort gültig bis"
 
 query:
   result_log: "Ausführungsprotokoll"

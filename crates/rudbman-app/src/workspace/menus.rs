@@ -150,24 +150,34 @@ impl Workspace {
                 });
             }
         };
-        rows.push(
-            MenuRow::new(ts!("menu.erd"))
-                .shortcut(format!("{SHORTCUT_MODIFIER}+E"))
-                .enabled(live && scope.is_some())
-                .on_activate(scoped(|workspace, connection, scope, window, cx| {
-                    workspace.open_erd(ErdTarget { connection, scope }, window, cx);
-                })),
-        );
-        rows.push(
-            MenuRow::new(ts!("menu.backup_schema"))
-                .enabled(live && scope.is_some())
-                .on_activate(scoped(Workspace::open_backup)),
-        );
-        rows.push(
-            MenuRow::new(ts!("menu.restore_schema"))
-                .enabled(live && scope.is_some())
-                .on_activate(scoped(Workspace::open_restore)),
-        );
+        // Users and roles sit in no scope, and a diagram, a backup or a
+        // restore over them would be over nothing: their menu is the copy and
+        // the refresh alone.
+        let security = match node {
+            NodeId::Security { .. } => true,
+            NodeId::Folder { folder, .. } | NodeId::Object { folder, .. } => folder.is_security(),
+            _ => false,
+        };
+        if !security {
+            rows.push(
+                MenuRow::new(ts!("menu.erd"))
+                    .shortcut(format!("{SHORTCUT_MODIFIER}+E"))
+                    .enabled(live && scope.is_some())
+                    .on_activate(scoped(|workspace, connection, scope, window, cx| {
+                        workspace.open_erd(ErdTarget { connection, scope }, window, cx);
+                    })),
+            );
+            rows.push(
+                MenuRow::new(ts!("menu.backup_schema"))
+                    .enabled(live && scope.is_some())
+                    .on_activate(scoped(Workspace::open_backup)),
+            );
+            rows.push(
+                MenuRow::new(ts!("menu.restore_schema"))
+                    .enabled(live && scope.is_some())
+                    .on_activate(scoped(Workspace::open_restore)),
+            );
+        }
         // The two commands nothing takes back, in a group of their own at the
         // bottom where a slip of the pointer is least likely to land, and only
         // on what they can remove — see [`removal`].

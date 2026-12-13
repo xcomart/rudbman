@@ -486,6 +486,9 @@ explorer:
   functions: Функции
   sequences: Последовательности
   triggers: Триггеры
+  security: "Безопасность"
+  users: "Пользователи"
+  roles: "Роли"
 
 # Панель сведений об объекте.
 detail:
@@ -494,6 +497,8 @@ detail:
   tab_references: Ссылки
   tab_ddl: DDL
   tab_properties: Свойства
+  tab_privileges: "Привилегии"
+  tab_members: "Участники"
 
   loading: загрузка…
   refresh: Обновить
@@ -504,6 +509,8 @@ detail:
   copy_rows: Копировать строки
   ddl_reconstructed: Восстановлено из метаданных, для справки. Ограничения CHECK, триггеры, секционирование и сортировки в текст не попадают.
   ddl_reconstructed_object: Восстановлено по каталогу, для справки. То, чего каталог не хранит, — например характеристики подпрограммы, — в текст не попадает.
+  no_grants: "В каталоге нет привилегий этого пользователя или роли."
+  grants_reconstructed: "Составлено по привилегиям из каталога, для справки. Пароль, атрибуты учётной записи и права, которые даёт владение объектами, сюда не входят."
 
   column: Столбец
   type: Тип
@@ -539,6 +546,46 @@ detail:
   events: События
   level: Уровень
   status: Состояние
+  host: "Хост"
+  flag_yes: "Да"
+  flag_no: "Нет"
+  privilege: "Привилегия"
+  object: "Объект"
+  grantor: "Кем выдано"
+  grant_option: "Параметр"
+  level_role: "Роль"
+  level_system: "Система"
+  level_database: "База данных"
+  level_schema: "Схема"
+  level_object: "Объект"
+  level_column: "Столбец"
+  prop_account_status: "Состояние учётной записи"
+  prop_active: "Активна"
+  prop_admin: "Администратор"
+  prop_auth_plugin: "Модуль аутентификации"
+  prop_authentication: "Аутентификация"
+  prop_builtin: "Встроенная"
+  prop_bypass_rls: "Обходит защиту строк"
+  prop_connection_limit: "Лимит подключений"
+  prop_create_db: "Может создавать базы данных"
+  prop_create_role: "Может создавать роли"
+  prop_created: "Создана"
+  prop_default_schema: "Схема по умолчанию"
+  prop_default_tablespace: "Табличное пространство по умолчанию"
+  prop_expires: "Истекает"
+  prop_inherit: "Наследует привилегии"
+  prop_locked: "Заблокирована"
+  prop_locked_since: "Заблокирована с"
+  prop_login: "Может входить"
+  prop_modified: "Изменена"
+  prop_owner: "Владелец"
+  prop_password_changed: "Пароль изменён"
+  prop_password_expired: "Пароль истёк"
+  prop_profile: "Профиль"
+  prop_replication: "Репликация"
+  prop_superuser: "Суперпользователь"
+  prop_temporary_tablespace: "Временное табличное пространство"
+  prop_valid_until: "Пароль действителен до"
 
 query:
   result_log: "Журнал выполнения"
