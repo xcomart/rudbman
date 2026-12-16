@@ -43,10 +43,10 @@ members = ["crates/*"]
 # `rugpui-shell` and `vendor/gpui*` siblings) to `.cargo/config.toml`, which is
 # not committed.
 [patch."https://github.com/zed-industries/zed"]
-gpui = { git = "https://github.com/xcomart/rugpui", rev = "d8ec5a92592068c94373a551c63f76213ff26941" }
-gpui_linux = { git = "https://github.com/xcomart/rugpui", rev = "d8ec5a92592068c94373a551c63f76213ff26941" }
-gpui_macos = { git = "https://github.com/xcomart/rugpui", rev = "d8ec5a92592068c94373a551c63f76213ff26941" }
-gpui_windows = { git = "https://github.com/xcomart/rugpui", rev = "d8ec5a92592068c94373a551c63f76213ff26941" }
+gpui = { git = "https://github.com/xcomart/rugpui", rev = "158a528cc2333e70cea903dd103f23d392e03b3d" }
+gpui_linux = { git = "https://github.com/xcomart/rugpui", rev = "158a528cc2333e70cea903dd103f23d392e03b3d" }
+gpui_macos = { git = "https://github.com/xcomart/rugpui", rev = "158a528cc2333e70cea903dd103f23d392e03b3d" }
+gpui_windows = { git = "https://github.com/xcomart/rugpui", rev = "158a528cc2333e70cea903dd103f23d392e03b3d" }
 
 [workspace.package]
 version = "0.3.12"
@@ -177,10 +177,10 @@ jni = { version = "0.22", features = ["invocation"] }
 #
 # The same `rev` of `https://github.com/xcomart/rugpui` as the patch table at
 # the top of this file, which is what keeps one gpui in the binary.
-rugpui = { git = "https://github.com/xcomart/rugpui", rev = "d8ec5a92592068c94373a551c63f76213ff26941" }
-rugpui-grid = { git = "https://github.com/xcomart/rugpui", rev = "d8ec5a92592068c94373a551c63f76213ff26941" }
-rugpui-editor = { git = "https://github.com/xcomart/rugpui", rev = "d8ec5a92592068c94373a551c63f76213ff26941" }
-rugpui-shell = { git = "https://github.com/xcomart/rugpui", rev = "d8ec5a92592068c94373a551c63f76213ff26941" }
+rugpui = { git = "https://github.com/xcomart/rugpui", rev = "158a528cc2333e70cea903dd103f23d392e03b3d" }
+rugpui-grid = { git = "https://github.com/xcomart/rugpui", rev = "158a528cc2333e70cea903dd103f23d392e03b3d" }
+rugpui-editor = { git = "https://github.com/xcomart/rugpui", rev = "158a528cc2333e70cea903dd103f23d392e03b3d" }
+rugpui-shell = { git = "https://github.com/xcomart/rugpui", rev = "158a528cc2333e70cea903dd103f23d392e03b3d" }
 
 # --- internal crates ---
 rudbman-core = { path = "crates/rudbman-core" }
