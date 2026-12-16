@@ -287,4 +287,9 @@ after required checks, fetch `origin/main`, then tag its verified latest commit
 and publish. Do not move an existing release tag.
 
 Contributions are covered by the [MIT license](LICENSE). Preserve third-party
-notices when incorporating external code.
+notices when incorporating external code. When a change adds, removes or
+updates a dependency, regenerate
+[docs/third-party-licenses.md](docs/third-party-licenses.md) with
+`python3 scripts/third-party-licenses.py`; a new bundled Java component goes
+into that page, and a new built-in color theme into the README's
+[color theme list](README.md#color-themes), by hand.

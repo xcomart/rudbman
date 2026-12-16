@@ -1477,9 +1477,9 @@ change them and **Cancel** puts them back; everything else applies on
 
 | Setting | Values | Notes |
 | --- | --- | --- |
-| **Interface theme** | One Dark, One Light, Solarized Dark, Solarized Light, Gruvbox Dark, Dracula, and your own | One Dark by default. |
+| **Interface theme** | One Dark, One Light, Solarized Dark, Solarized Light, Gruvbox Dark, Dracula, Catppuccin Frappé, Catppuccin Macchiato, Catppuccin Mocha, Catppuccin Latte, and your own | One Dark by default. |
 | **Match the editor theme to the interface theme** | on/off | On by default: the editor follows the interface theme. |
-| **Editor theme** | The same six, and your own | Chosen here when the switch above is off. |
+| **Editor theme** | The same ten, and your own | Chosen here when the switch above is off. |
 | **Interface size** | 6–32 pt | 14 by default. Scales the whole chrome — text, buttons, icons, rows, tab strips, toolbar, status bar and dialogs. |
 | **Editor font** | Use the system setting, or any installed family | The system default is a monospaced font of the platform's. |
 | **Editor size** | 6–32 pt | 14 by default. Also the result grids' font size. |
@@ -1530,7 +1530,7 @@ Under each theme picker, a row of buttons manages the themes:
 | Button | What it does |
 | --- | --- |
 | **Duplicate…** | Copies the selected theme, a built-in one included, into a file of your own named "… (copy)", and opens it for editing. |
-| **Edit…** | Opens a theme of your own in the color editor. Grayed out for the built-in six. |
+| **Edit…** | Opens a theme of your own in the color editor. Grayed out for the built-in ten. |
 | **Delete** | Removes a theme of your own, after asking. |
 | **Import…** | Reads theme files from anywhere into the right folder. A file of the other kind is refused with the row to import it under. |
 | **Export…** | Writes the selected theme, built-in ones included, to a file. |
@@ -1543,6 +1543,11 @@ from the rest of the palette.
 Themes are JSON files in the `themes` and `editor-themes` folders of the
 configuration directory; a file's name is the theme's id. The folders are read
 at start-up, so a file copied in by hand appears after a restart.
+
+The built-in themes adapt color schemes published by others under the MIT
+license — Atom's One Dark and One Light, Solarized, Gruvbox, Dracula and
+Catppuccin. [Color themes](../README.md#color-themes) in the README names the
+original, author and license of each.
 
 ### settings.json
 
