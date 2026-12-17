@@ -482,14 +482,19 @@ impl Server {
     fn open_as(product: Product, profile: Option<Profiled>) -> Option<Server> {
         // Firebird answers a `CREATE` that runs beside another session's DDL
         // with "update conflicts with concurrent update": its catalog takes
-        // one writer at a time. Its tests take turns.
+        // one writer at a time. Db2 rolls back one of two sessions whose DDL
+        // or grants meet on its catalog as a deadlock (SQL0911N, reason code
+        // 2). Each product's tests take turns, on a lock of its own.
         static FIREBIRD: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let serial = (product == Product::Firebird && std::env::var(product.url_var()).is_ok())
-            .then(|| {
-                FIREBIRD
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-            });
+        static DB2: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let turns = match product {
+            Product::Firebird => Some(&FIREBIRD),
+            Product::Db2 => Some(&DB2),
+            _ => None,
+        };
+        let serial = turns
+            .filter(|_| std::env::var(product.url_var()).is_ok())
+            .map(|lock| lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
         let Ok(url) = std::env::var(product.url_var()) else {
             println!(
                 "skipped: no {product:?} server. Start one with \
