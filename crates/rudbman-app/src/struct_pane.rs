@@ -2740,29 +2740,26 @@ impl StructPane {
         }
 
         let (cancel, confirm) = (this.clone(), this.clone());
-        body = body.child(
-            div()
-                .flex()
-                .flex_row()
-                .justify_end()
-                .gap(px(8.))
-                .pt(px(4.))
-                .child(
-                    Button::new("struct-key-cancel", ts!("common.cancel"))
-                        .variant(ButtonVariant::Secondary)
-                        .on_click(move |_, _window, cx| {
-                            cancel.update(cx, |pane, cx| pane.cancel_key_editor(cx));
-                        }),
-                )
-                .child(
-                    Button::new("struct-key-ok", ts!("struct.key_ok"))
-                        .variant(ButtonVariant::Primary)
-                        .disabled(!self.key_editor_ready(cx))
-                        .on_click(move |_, _window, cx| {
-                            confirm.update(cx, |pane, cx| pane.confirm_key_editor(cx));
-                        }),
-                ),
-        );
+        let footer = div()
+            .flex()
+            .flex_row()
+            .justify_end()
+            .gap(px(8.))
+            .child(
+                Button::new("struct-key-cancel", ts!("common.cancel"))
+                    .variant(ButtonVariant::Secondary)
+                    .on_click(move |_, _window, cx| {
+                        cancel.update(cx, |pane, cx| pane.cancel_key_editor(cx));
+                    }),
+            )
+            .child(
+                Button::new("struct-key-ok", ts!("struct.key_ok"))
+                    .variant(ButtonVariant::Primary)
+                    .disabled(!self.key_editor_ready(cx))
+                    .on_click(move |_, _window, cx| {
+                        confirm.update(cx, |pane, cx| pane.confirm_key_editor(cx));
+                    }),
+            );
 
         let title = match (editor.list, editor.row) {
             (KeyList::Constraints, None) => ts!("struct.add_constraint_title"),
@@ -2782,6 +2779,7 @@ impl StructPane {
                     dismiss.update(cx, |pane, cx| pane.cancel_key_editor(cx));
                 },
             )
+            .footer(footer)
             .initial_focus(&focus)
             .escape_dismisses(true)
             .on_confirm(move |_window, cx| {
@@ -2943,34 +2941,32 @@ impl StructPane {
                             .children(listing),
                     )
                     .with_scrollbar("struct-apply-preview-scrollbar", &self.preview_scroll),
+            );
+        let footer = div()
+            .flex()
+            .flex_row()
+            .justify_end()
+            .gap(px(8.))
+            .child(
+                Button::new("struct-apply-cancel", ts!("common.cancel"))
+                    .focus_handle(&self.confirm_focus)
+                    .variant(ButtonVariant::Secondary)
+                    .on_click({
+                        let this = this.clone();
+                        move |_, _window, cx| {
+                            this.update(cx, |pane, cx| {
+                                pane.preview = None;
+                                cx.notify();
+                            });
+                        }
+                    }),
             )
             .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .justify_end()
-                    .gap(px(8.))
-                    .child(
-                        Button::new("struct-apply-cancel", ts!("common.cancel"))
-                            .focus_handle(&self.confirm_focus)
-                            .variant(ButtonVariant::Secondary)
-                            .on_click({
-                                let this = this.clone();
-                                move |_, _window, cx| {
-                                    this.update(cx, |pane, cx| {
-                                        pane.preview = None;
-                                        cx.notify();
-                                    });
-                                }
-                            }),
-                    )
-                    .child(
-                        Button::new("struct-apply-run", self.apply_label())
-                            .variant(ButtonVariant::Primary)
-                            .on_click(move |_, _window, cx| {
-                                this.update(cx, |pane, cx| pane.confirm_apply(cx));
-                            }),
-                    ),
+                Button::new("struct-apply-run", self.apply_label())
+                    .variant(ButtonVariant::Primary)
+                    .on_click(move |_, _window, cx| {
+                        this.update(cx, |pane, cx| pane.confirm_apply(cx));
+                    }),
             );
 
         Some(
@@ -2986,6 +2982,7 @@ impl StructPane {
                     });
                 },
             )
+            .footer(footer)
             // On Cancel, for the apply preview's reason: a batch of DDL is
             // read before it is run, and Enter must not be what runs it.
             .initial_focus(&self.confirm_focus)

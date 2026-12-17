@@ -250,9 +250,12 @@ fn a_tree_menu_offers_what_its_node_can_answer(cx: &mut gpui::TestAppContext) {
             // The connection root names no scope — a diagram of every
             // catalog at once is not a diagram — so it keeps the rows and
             // grays them. It offers no new table for the same reason: there
-            // is no schema to make one in.
+            // is no schema to make one in. What it does name is the server's
+            // users and roles, which belong to no schema.
             let rows = workspace.explorer_rows(&root, cx);
-            assert_eq!(context_menu::labels(&rows), scope_labels());
+            let mut root_labels = scope_labels();
+            root_labels.insert(3, ts!("menu.users_roles").to_string());
+            assert_eq!(context_menu::labels(&rows), root_labels);
             assert_eq!(context_menu::grayed(&rows), scope_labels()[..3]);
         })
         .expect("the window is open");
@@ -491,6 +494,7 @@ fn a_connection_tab_menu_acts_on_the_tab_it_was_raised_over(cx: &mut gpui::TestA
                     ts!("menu.new_query").to_string(),
                     ts!("menu.new_builder").to_string(),
                     ts!("menu.query_history").to_string(),
+                    ts!("menu.users_roles").to_string(),
                     String::new(),
                     ts!("connect.reconnect").to_string(),
                     ts!("connect.edit_connection").to_string(),
@@ -509,12 +513,43 @@ fn a_connection_tab_menu_acts_on_the_tab_it_was_raised_over(cx: &mut gpui::TestA
             assert!(!context_menu::row(&dead, &ts!("menu.new_query")).is_enabled());
             assert!(!context_menu::row(&dead, &ts!("menu.new_builder")).is_enabled());
             assert!(
+                !context_menu::row(&dead, &ts!("menu.users_roles")).is_enabled(),
+                "users and roles are read and changed over a session"
+            );
+            assert!(
                 context_menu::row(&dead, &ts!("menu.query_history")).is_enabled(),
                 "what was run can be read with the connection down"
             );
             assert!(
                 context_menu::row(&dead, &ts!("tab.close")).is_enabled(),
                 "a tab that failed to open still has to be closable"
+            );
+        })
+        .expect("the window is open");
+
+    // "Users and roles…" opens the dialog over the pressed tab's session.
+    let rows = window
+        .update(&mut cx, |workspace, _window, cx| {
+            workspace.connection_rows(0, cx)
+        })
+        .expect("the window is open");
+    cx.update(|window, cx| {
+        context_menu::row(&rows, &ts!("menu.users_roles")).activate(window, cx);
+    });
+    cx.run_until_parked();
+    window
+        .update(&mut cx, |workspace, _window, cx| {
+            assert!(workspace.security.read(cx).is_open());
+            assert!(workspace.dialog_open(cx), "the dialog holds the keyboard");
+        })
+        .expect("the window is open");
+    cx.dispatch_action(crate::DismissDialog);
+    cx.run_until_parked();
+    window
+        .update(&mut cx, |workspace, _window, cx| {
+            assert!(
+                !workspace.security.read(cx).is_open(),
+                "with nothing staged, Escape closes it"
             );
         })
         .expect("the window is open");

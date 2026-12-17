@@ -82,6 +82,8 @@ menu:
   backup_schema: Back up schema…
   # Opens the restore dialog over the scope the explorer's selection sits in.
   restore_schema: "Restore from script…"
+  # The users and roles of the connection whose tab is showing.
+  users_roles: "Users and roles…"
   # The explorer's two commands nothing takes back. Each opens a question that
   # shows the statements and runs nothing until the object's name is typed.
   # "Drop" removes the object itself; "truncate" deletes every row of a table
@@ -1599,6 +1601,7 @@ closing:
   work_transfer: A transfer still running
   work_backup: A backup still running
   work_restore: "A restore still running"
+  work_security: "Changes to users and roles still running"
 
 # The window's close guard: asked before a quit, a close of the window or the
 # restart an update ends in would lose what is listed under the message.
@@ -1697,3 +1700,151 @@ shortcuts:
   edit_cell: "Edit the cell"
   filter_rows: "Filter the rows"
   toggle_names: "Switch between physical and logical names"
+
+# The users and roles dialog: who can log in, which roles there are, what
+# each holds, and changing all of it. Nothing runs until the staged changes
+# are reviewed and run.
+security:
+
+  # The dialog, opened from a connection's menus over that connection.
+  title: "Users and roles"
+  unsupported: "This database keeps no users or roles that can be listed here."
+  loading: "Loading…"
+  load_failed: "Could not read the users and roles: %{error}"
+
+  # The list: users, then roles, and how each stands against the changes
+  # staged but not run yet.
+  users: "Users"
+  roles: "Roles"
+  none: "None"
+  none_selected: "Pick a user or a role on the left, or create one."
+  new_user: "New user"
+  new_role: "New role"
+  drop: "Drop"
+  keep: "Keep"
+  state_new: "To be created"
+  state_drop: "To be dropped"
+  state_changed: "Changed"
+  state_locked: "Locked"
+
+  # One user's or role's tabs.
+  tab_general: "General"
+  tab_roles: "Roles"
+  tab_privileges: "Privileges"
+  tab_members: "Members"
+  tab_script: "Script"
+
+  # The general tab, and the form for a new user or role. "Add" stages it:
+  # nothing runs until the changes are reviewed and run.
+  name: "Name"
+  host: "Host"
+  remarks: "Comment"
+  password: "Password"
+  confirm_password: "Confirm password"
+  new_password: "New password"
+  password_optional: "The password may be left empty."
+  change_password: "Change password"
+  password_mismatch: "The two passwords differ."
+  password_staged: "The new password is set when the changes run."
+  locked: "Account locked"
+  stage_create: "Add"
+  created_note: "Created when the changes run. Its roles and privileges can be granted on the other tabs before then."
+  users_external: "This database's users are the operating system's accounts: they cannot be created, changed or dropped here, only granted to."
+  login_note: "With a password, a server login of the same name is created for the user; without one, the user has no login."
+  name_required: "Enter a name."
+  name_taken: "That name is already in use."
+  flag_yes: "Yes"
+  flag_no: "No"
+
+  # The grant tables and their forms. The option column's values — WITH
+  # GRANT OPTION, WITH ADMIN OPTION, DENY — and a member's kind — USER,
+  # ROLE — are SQL words and stay as they are, as do the object types.
+  role: "Role"
+  admin_option: "With admin option"
+  grant_option: "With grant option"
+  pick_role: "Pick a role"
+  pick_member: "Pick a user or a role"
+  grant: "Grant"
+  deny: "Deny"
+  revoke: "Revoke"
+  undo: "Undo"
+  add_member: "Add member"
+  member: "Member"
+  kind: "Kind"
+  level: "Level"
+  privilege: "Privilege"
+  object: "Object"
+  object_type: "Object type"
+  option: "Option"
+  grantor: "Granted by"
+  database: "Database"
+  schema: "Schema"
+  column: "Column"
+  level_role: "Role"
+  level_system: "System"
+  level_database: "Database"
+  level_schema: "Schema"
+  level_object: "Object"
+  level_column: "Column"
+  privilege_required: "Enter a privilege, or several separated by commas."
+  target_required: "Name what the privilege is on."
+  already_held: "That privilege is held already."
+
+  # The script tab: the GRANT statements written from what the catalog
+  # lists, which is never the whole account.
+  script_none: "The catalog lists no grants for this user or role."
+  script_note: "Written from the catalog's grants, for reference. A password, the account's attributes and what is held by owning objects are not in it."
+  copy: "Copy"
+
+  # Reviewing and running the staged changes.
+  review: "Review changes (%{count})"
+  review_note: "These statements run one at a time, each committed as it goes. Passwords are masked here."
+  review_drops: "A drop cannot be undone once it has run."
+  back: "Back"
+  run: "Run"
+  running: "Running…"
+  ran: "%{count} statements ran."
+  run_failed: "Statement %{number} of %{total} failed, after %{committed} had run: %{error}"
+  read_only: "This connection is read-only, so nothing can be changed."
+  drop_confirm: "Type %{name} to drop it."
+  discard_confirm: "Discard %{count} changes that have not run?"
+  keep_editing: "Keep editing"
+  discard: "Discard"
+
+  # Why a change could not be written for this database.
+  refused_no_users: "This database's users are the operating system's accounts, which cannot be created, changed or dropped here."
+  refused_password_required: "This database needs a password for a new user."
+  refused_password_quote: "A password on this database cannot hold a double quote (\")."
+  refused_no_login: "This user has no login, so it has no password."
+  refused_no_lock: "This database cannot lock an account."
+
+  # A user's or a role's properties, by the bridge's key. Any other key is
+  # shown as the catalog spelled it.
+  prop_account_status: "Account status"
+  prop_active: "Active"
+  prop_admin: "Administrator"
+  prop_auth_plugin: "Authentication plugin"
+  prop_authentication: "Authentication"
+  prop_builtin: "Built in"
+  prop_bypass_rls: "Bypasses row security"
+  prop_connection_limit: "Connection limit"
+  prop_create_db: "Can create databases"
+  prop_create_role: "Can create roles"
+  prop_created: "Created"
+  prop_default_schema: "Default schema"
+  prop_default_tablespace: "Default tablespace"
+  prop_expires: "Expires"
+  prop_inherit: "Inherits privileges"
+  prop_locked: "Locked"
+  prop_locked_since: "Locked since"
+  prop_login: "Can log in"
+  prop_modified: "Modified"
+  prop_owner: "Owner"
+  prop_password_changed: "Password changed"
+  prop_password_expired: "Password expired"
+  prop_profile: "Profile"
+  prop_replication: "Replication"
+  prop_superuser: "Superuser"
+  prop_temporary_tablespace: "Temporary tablespace"
+  prop_type: "Type"
+  prop_valid_until: "Password valid until"

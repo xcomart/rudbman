@@ -702,6 +702,14 @@ impl Vendor for ProfileVendor {
         self.drops
     }
 
+    fn grant_spelling(&self) -> &'static crate::grant::GrantSpelling {
+        self.base.grant_spelling()
+    }
+
+    fn account_spelling(&self) -> &'static crate::account::AccountSpelling {
+        self.base.account_spelling()
+    }
+
     fn enter_scope(&self, catalog: Option<&str>, schema: Option<&str>) -> Option<String> {
         match &self.enter_scope {
             None => self.base.enter_scope(catalog, schema),

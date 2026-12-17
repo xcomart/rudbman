@@ -194,41 +194,35 @@ pub(crate) fn render_discard_confirm(
     let on_cancel = Rc::new(on_cancel);
     let dismiss = on_cancel.clone();
 
-    let body = div()
+    let body = div().flex().flex_col().gap(px(12.)).child(
+        div()
+            .text_size(rugpui::TextSize::Sm.size(cx))
+            .text_color(chrome.text)
+            .child(ts!(
+                "data.discard_body",
+                changed = counts.changed,
+                inserted = counts.inserted,
+                deleted = counts.deleted
+            )),
+    );
+    let footer = div()
         .flex()
-        .flex_col()
-        .gap(px(12.))
+        .flex_row()
+        .justify_end()
+        .gap(px(8.))
         .child(
-            div()
-                .text_size(rugpui::TextSize::Sm.size(cx))
-                .text_color(chrome.text)
-                .child(ts!(
-                    "data.discard_body",
-                    changed = counts.changed,
-                    inserted = counts.inserted,
-                    deleted = counts.deleted
-                )),
+            Button::new("data-discard-cancel", ts!("common.cancel"))
+                .variant(ButtonVariant::Secondary)
+                .focus_handle(cancel_focus)
+                .on_click({
+                    let on_cancel = on_cancel.clone();
+                    move |_, window, cx| on_cancel(window, cx)
+                }),
         )
         .child(
-            div()
-                .flex()
-                .flex_row()
-                .justify_end()
-                .gap(px(8.))
-                .child(
-                    Button::new("data-discard-cancel", ts!("common.cancel"))
-                        .variant(ButtonVariant::Secondary)
-                        .focus_handle(cancel_focus)
-                        .on_click({
-                            let on_cancel = on_cancel.clone();
-                            move |_, window, cx| on_cancel(window, cx)
-                        }),
-                )
-                .child(
-                    Button::new("data-discard-confirm", ts!("data.discard"))
-                        .variant(ButtonVariant::Danger)
-                        .on_click(move |_, window, cx| on_discard(window, cx)),
-                ),
+            Button::new("data-discard-confirm", ts!("data.discard"))
+                .variant(ButtonVariant::Danger)
+                .on_click(move |_, window, cx| on_discard(window, cx)),
         );
 
     modal(
@@ -238,6 +232,7 @@ pub(crate) fn render_discard_confirm(
         body,
         move |window, cx| dismiss(window, cx),
     )
+    .footer(footer)
     .initial_focus(cancel_focus)
     .escape_dismisses(true)
     .into_any_element()
@@ -326,27 +321,25 @@ pub(crate) fn render_apply_preview(
                         .children(listing),
                 )
                 .with_scrollbar("data-apply-preview-scrollbar", scroll),
+        );
+    let footer = div()
+        .flex()
+        .flex_row()
+        .justify_end()
+        .gap(px(8.))
+        .child(
+            Button::new("data-apply-cancel", ts!("common.cancel"))
+                .variant(ButtonVariant::Secondary)
+                .focus_handle(cancel_focus)
+                .on_click({
+                    let on_cancel = on_cancel.clone();
+                    move |_, window, cx| on_cancel(window, cx)
+                }),
         )
         .child(
-            div()
-                .flex()
-                .flex_row()
-                .justify_end()
-                .gap(px(8.))
-                .child(
-                    Button::new("data-apply-cancel", ts!("common.cancel"))
-                        .variant(ButtonVariant::Secondary)
-                        .focus_handle(cancel_focus)
-                        .on_click({
-                            let on_cancel = on_cancel.clone();
-                            move |_, window, cx| on_cancel(window, cx)
-                        }),
-                )
-                .child(
-                    Button::new("data-apply-run", ts!("data.apply"))
-                        .variant(ButtonVariant::Primary)
-                        .on_click(move |_, window, cx| on_run(window, cx)),
-                ),
+            Button::new("data-apply-run", ts!("data.apply"))
+                .variant(ButtonVariant::Primary)
+                .on_click(move |_, window, cx| on_run(window, cx)),
         );
 
     modal(
@@ -356,6 +349,7 @@ pub(crate) fn render_apply_preview(
         body,
         move |window, cx| dismiss(window, cx),
     )
+    .footer(footer)
     .initial_focus(cancel_focus)
     .escape_dismisses(true)
     .into_any_element()

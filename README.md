@@ -229,16 +229,16 @@ same copy, so a fix made there reaches both projects.
 
 The heavy lifting is done by these projects:
 
-| Library | Role |
-| --- | --- |
-| [gpui](https://github.com/zed-industries/zed/tree/main/crates/gpui) | GPU-accelerated UI framework, from the Zed editor (a pinned git revision, partly vendored and patched in rugpui) |
-| [jni](https://github.com/jni-rs/jni-rs) | Starts the embedded JVM and calls into the JDBC bridge |
-| [Gson](https://github.com/google/gson) | The bridge's one Java dependency: JSON for metadata and requests |
-| [russh](https://github.com/warp-tech/russh) | Pure-Rust SSH client behind the tunnels, through rudbkit |
-| [tokio](https://github.com/tokio-rs/tokio) | Async runtime for the SSH tunnel |
-| [keyring](https://github.com/open-source-cooperative/keyring-rs) | OS credential store: Windows Credential Manager, macOS Keychain, Secret Service |
-| [directories](https://github.com/soc/directories-rs) | Per-platform configuration paths, and the home directory the file dialogs fall back to |
-| [ureq](https://github.com/algesten/ureq) | The one HTTPS client: driver downloads from Maven Central, and the update check |
+| Library | Role | License |
+| --- | --- | --- |
+| [gpui](https://github.com/zed-industries/zed/tree/main/crates/gpui) | GPU-accelerated UI framework, from the Zed editor (a pinned git revision, partly vendored and patched in rugpui) | Apache-2.0 |
+| [jni](https://github.com/jni-rs/jni-rs) | Starts the embedded JVM and calls into the JDBC bridge | MIT OR Apache-2.0 |
+| [Gson](https://github.com/google/gson) | The bridge's one Java dependency: JSON for metadata and requests | Apache-2.0 |
+| [russh](https://github.com/warp-tech/russh) | Pure-Rust SSH client behind the tunnels, through rudbkit | Apache-2.0 |
+| [tokio](https://github.com/tokio-rs/tokio) | Async runtime for the SSH tunnel | MIT |
+| [keyring](https://github.com/open-source-cooperative/keyring-rs) | OS credential store: Windows Credential Manager, macOS Keychain, Secret Service | MIT OR Apache-2.0 |
+| [directories](https://github.com/soc/directories-rs) | Per-platform configuration paths, and the home directory the file dialogs fall back to | MIT OR Apache-2.0 |
+| [ureq](https://github.com/algesten/ureq) | The one HTTPS client: driver downloads from Maven Central, and the update check | MIT OR Apache-2.0 |
 
 Supporting crates:
 [serde](https://github.com/serde-rs/serde) /
@@ -267,6 +267,29 @@ Linux only: [secret-service](https://github.com/hwchen/secret-service-rs)
 embedding). Tests additionally use [H2](https://github.com/h2database/h2database)
 and [JUnit](https://github.com/junit-team/junit5) on the bridge side.
 
+Every crate and component that ships, the bundled Java runtime included, with its license, is listed in
+[Third-party licenses](docs/third-party-licenses.md).
+
+### Color themes
+
+None of the built-in palettes is original to rudbman: each adapts a color
+scheme its author published under the MIT license, and each is both an
+interface theme and an editor theme. The colors are the published ones; which
+color fills which slot, and the few slots an original does not define, are
+rudbman's own reading of it, so a palette here can differ in detail from the same
+scheme elsewhere.
+
+| Built-in palette | Original | Author | License |
+| --- | --- | --- | --- |
+| One Dark, One Light | Atom's [One Dark](https://github.com/atom/atom/tree/master/packages/one-dark-syntax) and [One Light](https://github.com/atom/atom/tree/master/packages/one-light-syntax) themes | GitHub Inc. | [MIT](https://github.com/atom/atom/blob/master/LICENSE.md) |
+| Solarized Dark, Solarized Light | [Solarized](https://ethanschoonover.com/solarized/) | Ethan Schoonover | [MIT](https://github.com/altercation/solarized/blob/master/LICENSE) |
+| Gruvbox Dark | [gruvbox](https://github.com/morhetz/gruvbox) | Pavel Pertsev (morhetz) | MIT/X11 |
+| Dracula | [Dracula](https://draculatheme.com/) | Dracula Theme, created by Zeno Rocha | [MIT](https://github.com/dracula/dracula-theme/blob/main/LICENSE) |
+| Catppuccin Frappé, Macchiato, Mocha, Latte | [Catppuccin](https://catppuccin.com/): its [palette](https://github.com/catppuccin/palette) (v1.8.0) and [style guide](https://github.com/catppuccin/catppuccin/blob/main/docs/style-guide.md) | Catppuccin | [MIT](https://github.com/catppuccin/catppuccin/blob/main/LICENSE) |
+
+How each built-in maps onto the slots is documented in rugpui's
+[theming guide](https://github.com/xcomart/rugpui/blob/main/docs/theming.md#where-the-built-in-palettes-come-from).
+
 ## AI-assisted development
 
 Parts of the code in this repository were generated with AI coding agents. That
@@ -281,6 +304,17 @@ contribution guide.
 See the [contribution guide](CONTRIBUTING.md) for development setup, bridge and
 database tests, project structure and the workflow for submitting changes.
 
+## Privacy
+
+rudbman collects no information: no telemetry, no usage statistics and no
+crash reports. It connects only to the databases and SSH hosts you configure,
+to GitHub to check for updates, and to Maven Central when you download a
+driver. Settings, connections and query history stay on your computer and
+passwords in the operating system's credential store. See the [privacy
+policy](PRIVACY.md).
+
 ## License
 
-[MIT](LICENSE). The gpui crates rugpui vendors keep their upstream licenses.
+[MIT](LICENSE). The gpui crates rugpui vendors keep their upstream licenses,
+and every third-party component keeps its own; see
+[Third-party licenses](docs/third-party-licenses.md).

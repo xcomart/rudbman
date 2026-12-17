@@ -38,11 +38,13 @@ import java.util.Set;
  * a one-element array would only make the Rust side unwrap it again. See
  * {@link Ddl}.
  *
- * <p>Five kinds reach past {@link DatabaseMetaData}. {@code ddl},
- * {@code sequences} and {@code triggers} need vendor catalog queries
- * ({@link Ddl}, {@link Sequences}, {@link Triggers}), and all three are written
- * so that an unsupported or forbidden query degrades to a reconstruction or an
- * empty list rather than to an error.
+ * <p>Nine kinds reach past {@link DatabaseMetaData}. {@code ddl},
+ * {@code sequences}, {@code triggers}, and the security kinds {@code users},
+ * {@code roles}, {@code privileges} and {@code role_members} need vendor
+ * catalog queries ({@link Ddl}, {@link Sequences}, {@link Triggers},
+ * {@link Security}), and all of them are written so that an unsupported or
+ * forbidden query degrades to a reconstruction or an empty list rather than to
+ * an error.
  * {@code tables} and {@code columns} stay pure JDBC reads, but their
  * {@code remarks} are then reconciled against the vendor catalog on the
  * products whose drivers report comments badly ({@link Comments}): topped up
@@ -106,6 +108,10 @@ public final class Describe {
                 case "functions":      items = Routines.functions(dbm, req); break;
                 case "sequences":      items = Sequences.of(session.connection(), dbm, req); break;
                 case "triggers":       items = Triggers.of(session.connection(), dbm, req); break;
+                case "users":          items = Security.users(session.connection(), dbm, req); break;
+                case "roles":          items = Security.roles(session.connection(), dbm, req); break;
+                case "privileges":     items = Security.privileges(session.connection(), dbm, req); break;
+                case "role_members":   items = Security.members(session.connection(), dbm, req); break;
                 default:
                     throw new BridgeException("protocol", "unknown describe kind: " + kind);
             }

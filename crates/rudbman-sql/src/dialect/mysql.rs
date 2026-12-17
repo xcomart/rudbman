@@ -4,6 +4,7 @@
 //! see its own file for where the two part.
 
 use super::{DialectId, Syntax, Vendor};
+use crate::account::{AccountLock, AccountSpelling, ChangePassword, CreateUser};
 use crate::block::{BeginRule, Family as Block, Routines};
 use crate::ddl::{
     AlterStyle, AttrStyle, ColumnMove, ColumnRename, DropStyle, IndexDrop, ReferentialAction,
@@ -11,6 +12,7 @@ use crate::ddl::{
 };
 use crate::explain::Explain;
 use crate::format::ddl::Family as Layout;
+use crate::grant::{DatabaseGrant, GrantSpelling, GranteeSpelling, ObjectKeyword, SystemGrant};
 use crate::ident::Folding;
 use crate::keywords::WordTables;
 use crate::removal::{DropSpelling, SchemaDrop};
@@ -172,6 +174,26 @@ const DROPS: DropSpelling = DropSpelling {
     ..DropSpelling::STANDARD
 };
 
+/// An account is a user and a host; a global privilege is on `*.*` and a
+/// database's on `d.*`; a table takes no keyword and a routine its own.
+const GRANTS: GrantSpelling = GrantSpelling {
+    grantee: GranteeSpelling::Hosted,
+    system: SystemGrant::Global,
+    database: DatabaseGrant::AllTables,
+    objects: ObjectKeyword::Routines,
+    ..GrantSpelling::STANDARD
+};
+
+/// The MySQL family's, which MariaDB borrows: `IDENTIFIED BY`, a password
+/// optional, and an account lock.
+const ACCOUNTS: AccountSpelling = AccountSpelling {
+    create_user: CreateUser::IdentifiedBy,
+    change_password: ChangePassword::IdentifiedBy,
+    password_required: false,
+    lock: AccountLock::AccountLock,
+    ..AccountSpelling::STANDARD
+};
+
 impl Vendor for MySql {
     fn id(&self) -> DialectId {
         DialectId::MySql
@@ -267,6 +289,14 @@ impl Vendor for MySql {
 
     fn drop_spelling(&self) -> &'static DropSpelling {
         &DROPS
+    }
+
+    fn account_spelling(&self) -> &'static AccountSpelling {
+        &ACCOUNTS
+    }
+
+    fn grant_spelling(&self) -> &'static GrantSpelling {
+        &GRANTS
     }
 
     fn enter_scope(&self, catalog: Option<&str>, _schema: Option<&str>) -> Option<String> {

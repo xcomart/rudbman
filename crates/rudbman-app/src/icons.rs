@@ -101,6 +101,12 @@ pub const SEQUENCE: &str = "icons/sequence.svg";
 /// A trigger: the bolt of something that fires on its own.
 pub const TRIGGER: &str = "icons/trigger.svg";
 
+/// A user, or an account.
+pub const USER: &str = "icons/user.svg";
+
+/// A role: a group of people, since it is what several users share.
+pub const ROLE: &str = "icons/role.svg";
+
 /// Reloads whatever the panel is showing.
 pub const REFRESH: &str = "icons/refresh.svg";
 
@@ -326,6 +332,8 @@ const OWN: &[(&str, &[u8])] = &[
     (FUNCTION, include_bytes!("../assets/icons/function.svg")),
     (SEQUENCE, include_bytes!("../assets/icons/sequence.svg")),
     (TRIGGER, include_bytes!("../assets/icons/trigger.svg")),
+    (USER, include_bytes!("../assets/icons/user.svg")),
+    (ROLE, include_bytes!("../assets/icons/role.svg")),
     (REFRESH, include_bytes!("../assets/icons/refresh.svg")),
     (COPY, include_bytes!("../assets/icons/copy.svg")),
     (SIDEBAR, include_bytes!("../assets/icons/sidebar.svg")),

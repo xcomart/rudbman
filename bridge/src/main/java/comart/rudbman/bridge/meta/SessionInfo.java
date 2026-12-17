@@ -79,6 +79,9 @@ public final class SessionInfo {
             o.addProperty("default_transaction_isolation",
                     num(md::getDefaultTransactionIsolation));
             o.addProperty("max_statement_length", num(md::getMaxStatementLength));
+            // Whether the product keeps users and roles the bridge can list,
+            // which is whether the explorer has a security folder to offer.
+            o.addProperty("security", flag(() -> Security.queries(md) != null));
             return o;
         } finally {
             session.unlock();

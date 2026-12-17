@@ -1557,7 +1557,8 @@ impl SettingsDialog {
         )
     }
 
-    /// The scrolling form and the footer under it — the dialog's own body.
+    /// The scrolling form — the dialog's own body; the footer goes under it,
+    /// outside the modal's scroll area.
     ///
     /// Takes the body's overlay bar and the resolved theme rather than fetching
     /// them, because the caller has already had to work both out to decide
@@ -1569,42 +1570,36 @@ impl SettingsDialog {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         // The `min_h_0` chain lets the scroll area shrink below its cap when the
-        // modal hits the window height, keeping the footer on screen.
-        div()
-            .flex()
-            .flex_col()
-            .min_h_0()
-            .gap(px(12.))
-            .child(
-                // The middle box exists only to hold the overlay bar: a
-                // scrolling box cannot, because its children are what scroll
-                // away underneath it.
-                div()
-                    .relative()
-                    .flex()
-                    .flex_col()
-                    .min_h_0()
-                    .child(
-                        div()
-                            .id("settings-body")
-                            .track_scroll(&self.body_scroll)
-                            .flex()
-                            .flex_col()
-                            .min_h_0()
-                            .gap(px(14.))
-                            .max_h(rugpui::scaled(BODY_MAX_HEIGHT, cx))
-                            .overflow_y_scroll()
-                            .smooth_scroll(&self.body_scroll)
-                            .restrict_scroll_to_axis()
-                            .child(self.render_appearance(cx))
-                            .child(self.render_window(cx))
-                            .child(self.render_language(cx))
-                            .child(self.render_database(cx))
-                            .child(self.render_jvm(cx)),
-                    )
-                    .children(body_bar.render(chrome)),
-            )
-            .child(self.render_footer(cx))
+        // modal hits the window height.
+        div().flex().flex_col().min_h_0().child(
+            // The middle box exists only to hold the overlay bar: a
+            // scrolling box cannot, because its children are what scroll
+            // away underneath it.
+            div()
+                .relative()
+                .flex()
+                .flex_col()
+                .min_h_0()
+                .child(
+                    div()
+                        .id("settings-body")
+                        .track_scroll(&self.body_scroll)
+                        .flex()
+                        .flex_col()
+                        .min_h_0()
+                        .gap(px(14.))
+                        .max_h(rugpui::scaled(BODY_MAX_HEIGHT, cx))
+                        .overflow_y_scroll()
+                        .smooth_scroll(&self.body_scroll)
+                        .restrict_scroll_to_axis()
+                        .child(self.render_appearance(cx))
+                        .child(self.render_window(cx))
+                        .child(self.render_language(cx))
+                        .child(self.render_database(cx))
+                        .child(self.render_jvm(cx)),
+                )
+                .children(body_bar.render(chrome)),
+        )
     }
 
     /// The message strip and the action buttons.
@@ -1706,11 +1701,12 @@ impl Render for SettingsDialog {
         // [`rugpui_shell::theme_editor`]. The form is not even built in that
         // case — it would be built afresh on every keystroke in the editor and
         // thrown away again.
-        let (title, body) = match self.editor.clone() {
-            Some(editor) => (editor.read(cx).title(cx), editor.into_any_element()),
+        let (title, body, footer) = match self.editor.clone() {
+            Some(editor) => (editor.read(cx).title(cx), editor.into_any_element(), None),
             None => (
                 ts!("settings.title"),
                 self.render_form(body_bar, &chrome, cx).into_any_element(),
+                Some(self.render_footer(cx)),
             ),
         };
 
@@ -1759,13 +1755,16 @@ impl Render for SettingsDialog {
                     dialog.release_scrollbar(cx);
                 }),
             )
-            .child(modal(
-                "settings-modal",
-                title,
-                rugpui::scaled(DIALOG_WIDTH, cx),
-                body,
-                on_dismiss,
-            ))
+            .child(
+                modal(
+                    "settings-modal",
+                    title,
+                    rugpui::scaled(DIALOG_WIDTH, cx),
+                    body,
+                    on_dismiss,
+                )
+                .when_some(footer, |dialog, footer| dialog.footer(footer)),
+            )
     }
 }
 

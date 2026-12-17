@@ -389,7 +389,8 @@ forever.
 
 `DESCRIBE`'s `kind`: `catalogs`, `schemas`, `tables`, `columns`,
 `primary_keys`, `imported_keys`, `exported_keys`, `indexes`, `procedures`,
-`functions`, `sequences`, `ddl`, `type_info`.
+`functions`, `sequences`, `triggers`, `ddl`, `type_info`, `users`, `roles`,
+`privileges`, `role_members`.
 
 The default response shape is `{kind, items[]}`, but **`ddl` alone is
 `{kind, ddl, source}`** — the DDL of one table is one document, and a
@@ -402,7 +403,25 @@ CHECK constraints, triggers and partitions are not in JDBC metadata and do not
 come out. Items of `procedures`/`functions` carry `parameters[]` inline (so a
 schema with 200 routines does not cost 200 round trips). `sequences` has no
 standard JDBC API, so it is a per-dialect catalog query, and a database that
-is not known yields an empty list rather than an error.
+is not known yields an empty list rather than an error. Neither have the four
+security kinds (`meta/Security.java`): each product's catalog views, several
+queries a kind whose results are merged, so that a login without the rights
+to the administrator's views still lists what it can see. `users` and
+`roles` items carry `name` (`user@host` on the MySQL family), `remarks` and
+`properties` as `[label, value]` pairs; `privileges` takes the principal in
+`name` and `principal: user|role`, and answers one grant an item at one of six
+levels; `role_members` answers who holds the role in `name`. `SESSION_INFO`'s
+`security` says whether the product has any of this, which is what offers
+**Users and roles…** on a connection. That dialog (`security_dialog.rs`, over
+the model in `security.rs`) lists them and changes them: every edit is staged
+as a `Change`, `plan` orders the statements (creates, password and lock
+changes, revokes, grants, drops) and writes them on the Rust side —
+`rudbman-sql`'s `grant` (`GRANT`/`REVOKE`, `GrantSpelling` per dialect) and
+`account` (`CREATE`/`ALTER`/`DROP USER` and `ROLE`, `AccountSpelling`) — and
+they run through `struct_pane::apply_alter`, one at a time, each committed,
+as the explorer's drops do. A password is held as a `Secret`, masked in the
+review, revealed only in the plan that runs, and masked again in a failure's
+message; none of it passes through the query history or the log.
 
 Why `DESCRIBE` branches on request JSON: the kinds of metadata will keep
 growing, and adding an operation code for each one lets the Rust and Java
@@ -1056,10 +1075,11 @@ logman's `icon` slot works.
 A **different file, a different directory and a different token set** from the
 UI theme. `~/.config/rudbman/editor-themes/<id>.json`.
 
-Six editor themes ship built in, under the same six ids and names as the six UI
+Ten editor themes ship built in, under the same ten ids and names as the ten UI
 themes — One Dark, One Light, Solarized Dark, Solarized Light, Gruvbox Dark,
-Dracula — so that every built-in UI theme has a syntax palette drawn by whoever
-drew the window around it. The two tables stay independent all the same: an id
+Dracula, and Catppuccin Frappé, Macchiato, Mocha and Latte — so that every
+built-in UI theme has a syntax palette drawn by whoever drew the window around
+it. The two tables stay independent all the same: an id
 means nothing across them, and a theme of the user's own can exist on one side
 and not the other. The example below is one such palette — folke's Tokyo Night,
 which rudbman does *not* ship — because a file named after a built-in id would

@@ -824,35 +824,33 @@ impl Workspace {
                         phrase = question.phrase.as_str()
                     )),
             )
-            .child(question.input.clone())
+            .child(question.input.clone());
+        let footer = div()
+            .flex()
+            .flex_row()
+            .justify_end()
+            .gap(px(8.))
             .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .justify_end()
-                    .gap(px(8.))
-                    .child(
-                        Button::new("removal-cancel", ts!("common.cancel"))
-                            .variant(ButtonVariant::Secondary)
-                            .on_click({
-                                let this = this.clone();
-                                move |_, window, cx| {
-                                    this.update(cx, |workspace, cx| {
-                                        workspace.answer_removal(false, window, cx);
-                                    });
-                                }
-                            }),
-                    )
-                    .child(
-                        Button::new("removal-run", run_label)
-                            .variant(ButtonVariant::Danger)
-                            .disabled(!answered)
-                            .on_click(move |_, window, cx| {
-                                this.update(cx, |workspace, cx| {
-                                    workspace.answer_removal(true, window, cx);
-                                });
-                            }),
-                    ),
+                Button::new("removal-cancel", ts!("common.cancel"))
+                    .variant(ButtonVariant::Secondary)
+                    .on_click({
+                        let this = this.clone();
+                        move |_, window, cx| {
+                            this.update(cx, |workspace, cx| {
+                                workspace.answer_removal(false, window, cx);
+                            });
+                        }
+                    }),
+            )
+            .child(
+                Button::new("removal-run", run_label)
+                    .variant(ButtonVariant::Danger)
+                    .disabled(!answered)
+                    .on_click(move |_, window, cx| {
+                        this.update(cx, |workspace, cx| {
+                            workspace.answer_removal(true, window, cx);
+                        });
+                    }),
             );
 
         Some(
@@ -867,6 +865,7 @@ impl Workspace {
                     });
                 },
             )
+            .footer(footer)
             .initial_focus(&question.input.read(cx).focus_handle(cx))
             .escape_dismisses(true)
             .into_any_element(),

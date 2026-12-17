@@ -1,12 +1,16 @@
 //! Microsoft SQL Server.
 
 use super::{DialectId, Syntax, Vendor};
+use crate::account::{AccountSpelling, ChangePassword, CreateUser, PasswordLiteral};
 use crate::block::Family as Block;
 use crate::ddl::{
     AlterStyle, AttrStyle, ColumnRename, IndexDrop, ReferentialAction, TableRename, Unsupported,
 };
 use crate::explain::Explain;
 use crate::format::ddl::Family as Layout;
+use crate::grant::{
+    GrantSpelling, GrantableRevoke, ObjectKeyword, RoleGrant, SchemaGrant, SystemGrant,
+};
 use crate::ident::Folding;
 use crate::keywords::WordTables;
 use crate::removal::DropSpelling;
@@ -152,6 +156,28 @@ const DROPS: DropSpelling = DropSpelling {
     ..DropSpelling::STANDARD
 };
 
+/// A database role takes members; a permission on the database itself has
+/// the grant option; a schema is `SCHEMA::s`; an object takes no keyword.
+const GRANTS: GrantSpelling = GrantSpelling {
+    roles: RoleGrant::AddMember,
+    system: SystemGrant::GrantOption,
+    schema: SchemaGrant::Class,
+    objects: ObjectKeyword::Bare,
+    // A grantable privilege's plain `REVOKE` fails with error 4611.
+    grantable_revoke: GrantableRevoke::Cascade,
+    deny: true,
+    ..GrantSpelling::STANDARD
+};
+
+/// SQL Server's: a database user on a login, whose password is the login's.
+const ACCOUNTS: AccountSpelling = AccountSpelling {
+    create_user: CreateUser::Login,
+    change_password: ChangePassword::Login,
+    password: PasswordLiteral::NationalString,
+    password_required: false,
+    ..AccountSpelling::STANDARD
+};
+
 impl Vendor for MsSql {
     fn id(&self) -> DialectId {
         DialectId::MsSql
@@ -260,6 +286,14 @@ impl Vendor for MsSql {
 
     fn drop_spelling(&self) -> &'static DropSpelling {
         &DROPS
+    }
+
+    fn account_spelling(&self) -> &'static AccountSpelling {
+        &ACCOUNTS
+    }
+
+    fn grant_spelling(&self) -> &'static GrantSpelling {
+        &GRANTS
     }
 
     fn enter_scope(&self, catalog: Option<&str>, _schema: Option<&str>) -> Option<String> {

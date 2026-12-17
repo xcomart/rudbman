@@ -58,6 +58,11 @@ final class OracleVendor extends Vendor {
     }
 
     @Override
+    public Security.Queries security() {
+        return Security.ORACLE;
+    }
+
+    @Override
     public String routineRemarks(String remarks) {
         if (remarks != null && ROUTINE_REMARKS.matcher(remarks.trim()).matches()) {
             return null;

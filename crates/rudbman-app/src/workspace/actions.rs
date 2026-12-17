@@ -244,6 +244,24 @@ impl Workspace {
         self.open_backup(connection, scope, window, cx);
     }
 
+    /// Opens the users and roles dialog of the connection whose tab is
+    /// showing.
+    pub(super) fn manage_users_action(
+        &mut self,
+        _: &ManageUsers,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_menu_open(false, cx);
+        if !self.say_not_live(cx) {
+            return;
+        }
+        let Some(connection) = self.active_connection().map(|open| open.id) else {
+            return;
+        };
+        self.open_security(connection, window, cx);
+    }
+
     /// Opens the restore dialog over the scope the explorer's selection sits
     /// in, gated as [`Workspace::backup_schema_action`] is.
     pub(super) fn restore_schema_action(
@@ -559,6 +577,12 @@ impl Workspace {
         if self.restore.read(cx).is_open() {
             // As the backup: a running restore takes `Escape` as its question.
             self.restore.update(cx, |dialog, cx| dialog.escape(cx));
+            return;
+        }
+        if self.security.read(cx).is_open() {
+            // Routed through the dialog: it stacks dropdowns, a question and a
+            // review, and staged changes are not thrown away without asking.
+            self.security.update(cx, |dialog, cx| dialog.escape(cx));
             return;
         }
         cx.propagate();

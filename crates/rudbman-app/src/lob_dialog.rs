@@ -605,9 +605,11 @@ impl Render for LobDialog {
         let body = div()
             .key_context("LobEditor")
             .on_action(cx.listener(|dialog, _: &StageLob, _, cx| dialog.stage(cx)))
+            // Its own height: in a short window the modal scrolls it whole.
+            // Squeezed instead, what did not fit would be cut off, not
+            // scrolled to.
             .flex()
             .flex_col()
-            .min_h_0()
             .gap(px(10.))
             // In the bubble phase, after the editor has had it: with its find
             // bar open the editor closes the bar and the key goes no further,
@@ -702,7 +704,13 @@ impl Render for LobDialog {
                     .text_size(rugpui::TextSize::Xs.size(cx))
                     .text_color(chrome.text_muted)
                     .child(message)
-            }))
+            }));
+        // The question and the buttons stay under the value, however short
+        // the window: it is the editor that gives up height.
+        let footer = div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
             .children(self.confirm_close.then(|| {
                 div()
                     .flex()
@@ -753,13 +761,16 @@ impl Render for LobDialog {
         div()
             .absolute()
             .inset_0()
-            .child(modal(
-                "lob-dialog",
-                self.title.clone(),
-                rugpui::scaled(760., cx),
-                body,
-                move |_, cx| this.update(cx, |dialog, cx| dialog.request_close(cx)),
-            ))
+            .child(
+                modal(
+                    "lob-dialog",
+                    self.title.clone(),
+                    rugpui::scaled(760., cx),
+                    body,
+                    move |_, cx| this.update(cx, |dialog, cx| dialog.request_close(cx)),
+                )
+                .footer(footer),
+            )
             .children(menu)
     }
 }

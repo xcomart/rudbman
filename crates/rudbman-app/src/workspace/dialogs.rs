@@ -78,6 +78,11 @@ impl Workspace {
         if self.restore.read(cx).is_open() && !self.restore.read(cx).is_running() {
             self.restore.update(cx, |dialog, cx| dialog.close(cx));
         }
+        // What is staged there has not run, and a command reached for
+        // elsewhere throws it away like any form's input.
+        if self.security.read(cx).is_open() && !self.security.read(cx).is_running() {
+            self.security.update(cx, |dialog, cx| dialog.close(cx));
+        }
         if self.update.read(cx).is_open() {
             self.update.update(cx, |dialog, cx| dialog.close(cx));
         }
@@ -90,6 +95,7 @@ impl Workspace {
             || self.transfer.read(cx).is_running()
             || self.backup.read(cx).is_running()
             || self.restore.read(cx).is_running()
+            || self.security.read(cx).is_running()
     }
 
     /// Shows or hides the application dropdown menu.
@@ -337,6 +343,56 @@ impl Workspace {
         self.backup
             .update(cx, |dialog, cx| dialog.open(scope, session, cx));
         cx.notify();
+    }
+
+    /// Opens the users and roles dialog over `connection`'s session,
+    /// closing whatever else was showing.
+    ///
+    /// Gated on the session, and on the product keeping users and roles the
+    /// bridge can list: SQLite has none, and a dialog that could only ever
+    /// fail is not opened.
+    pub(super) fn open_security(
+        &mut self,
+        connection: ConnectionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.session_of(connection) else {
+            return;
+        };
+        let Some(open) = self.connections.iter().find(|open| open.id == connection) else {
+            return;
+        };
+        if !self.keeps_principals(connection) {
+            rugpui_shell::show_toast(rugpui_shell::Toast::info(ts!("security.unsupported")), cx);
+            return;
+        }
+        let dialect = rudbman_sql::Dialect::from_id(&Self::dialect_of(&open.profile));
+        let name = SharedString::from(open.profile.name.clone());
+        let read_only = open.profile.read_only;
+        let auto_commit = open.profile.auto_commit;
+        if !self.close_overlays(window, cx) {
+            return;
+        }
+        self.security.update(cx, |dialog, cx| {
+            dialog.open(session, dialect, name, read_only, auto_commit, cx);
+        });
+        cx.notify();
+    }
+
+    /// Whether `connection`'s product keeps users and roles the bridge can
+    /// list, as the session said when it opened.
+    ///
+    /// A bridge too old to say is taken at its silence.
+    pub(super) fn keeps_principals(&self, connection: ConnectionId) -> bool {
+        self.connections
+            .iter()
+            .find(|open| open.id == connection)
+            .and_then(|open| match &open.state {
+                ConnectionState::Open(connected) => connected.info.security,
+                _ => None,
+            })
+            .unwrap_or(false)
     }
 
     /// Opens the restore dialog over `scope`, closing whatever else was

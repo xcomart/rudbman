@@ -732,6 +732,14 @@ bridge:
     routine: null
     trigger: null
     sequence: null
+  security:
+    hosted: true
+    users:
+      - sql: \"SELECT User, Host, NULL FROM mysql.user\"
+    roles: []
+    privileges:
+      - sql: \"SELECT 'role', FROM_USER, NULL, NULL, NULL, NULL, NULL, NULL, WITH_ADMIN_OPTION FROM mysql.role_edges WHERE TO_USER = ? AND TO_HOST = ?\"
+        binds: [name, host]
   qualifies_by_catalog: true
   defers_keys: false
   comments_inline: true
@@ -785,6 +793,12 @@ bridge:
         assert_eq!(json["comments"]["escape"], "none");
         assert!(json["comments"]["columns"].is_null());
         assert_eq!(json["triggers"]["filters"]["name"], "TRIGGER_NAME");
+        assert_eq!(json["security"]["hosted"], true);
+        assert_eq!(json["security"]["roles"], serde_json::json!([]));
+        assert_eq!(
+            json["security"]["privileges"][0]["binds"],
+            serde_json::json!(["name", "host"])
+        );
 
         let bare = parse(
             "bare",

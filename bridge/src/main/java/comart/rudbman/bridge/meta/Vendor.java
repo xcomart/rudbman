@@ -229,6 +229,19 @@ public abstract class Vendor {
     public void triggerRow(String[] r) {
     }
 
+    // --------------------------------------------------------------- security
+
+    /**
+     * Where the product's users, roles and grants are read from (see
+     * {@link Security}).
+     *
+     * @return the queries, or {@code null} where the product keeps no users or
+     *         roles of its own; {@code null} by default
+     */
+    public Security.Queries security() {
+        return null;
+    }
+
     // --------------------------------------------------------------- comments
 
     /**

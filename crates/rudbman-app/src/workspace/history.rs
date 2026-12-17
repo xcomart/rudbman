@@ -576,8 +576,7 @@ impl Workspace {
                     .text_color(theme.text_muted)
                     .child(ts!("history.recording_off"))
             }))
-            .children(where_kept)
-            .child(footer);
+            .children(where_kept);
 
         let dismiss = this.clone();
         Some(
@@ -590,6 +589,7 @@ impl Workspace {
                     dismiss.update(cx, |workspace, cx| workspace.close_history(window, cx));
                 },
             )
+            .footer(footer)
             .into_any_element(),
         )
     }

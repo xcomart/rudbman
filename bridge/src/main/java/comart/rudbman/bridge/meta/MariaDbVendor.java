@@ -29,6 +29,11 @@ final class MariaDbVendor extends MySqlVendor {
         return productName.contains("mariadb");
     }
 
+    @Override
+    public Security.Queries security() {
+        return Security.MARIADB;
+    }
+
     /** Only MariaDB of the two has sequences, and lists them as tables. */
     @Override
     public List<Map<String, String>> sequences(Connection conn, Ident id, String catalog,

@@ -10,6 +10,7 @@ use crate::block::{BeginRule, Family as Block, Routines};
 use crate::ddl::{AlterStyle, DropStyle, Unsupported};
 use crate::explain::Explain;
 use crate::format::ddl::Family as Layout;
+use crate::grant::GrantSpelling;
 use crate::ident::Folding;
 use crate::keywords::WordTables;
 use crate::removal::DropSpelling;
@@ -121,6 +122,14 @@ impl Vendor for MariaDb {
 
     fn drop_spelling(&self) -> &'static DropSpelling {
         MySql.drop_spelling()
+    }
+
+    fn grant_spelling(&self) -> &'static GrantSpelling {
+        super::mysql::MySql.grant_spelling()
+    }
+
+    fn account_spelling(&self) -> &'static crate::account::AccountSpelling {
+        super::mysql::MySql.account_spelling()
     }
 
     fn enter_scope(&self, catalog: Option<&str>, schema: Option<&str>) -> Option<String> {

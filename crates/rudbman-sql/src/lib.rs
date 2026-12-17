@@ -156,6 +156,7 @@
 #![warn(missing_docs)]
 
 pub mod access;
+pub mod account;
 mod block;
 pub mod completion;
 pub mod ddl;
@@ -163,6 +164,7 @@ pub mod dialect;
 pub mod dml;
 pub mod explain;
 pub mod format;
+pub mod grant;
 pub mod ident;
 pub mod lexer;
 pub mod removal;
@@ -174,6 +176,10 @@ pub mod statement;
 mod keywords;
 
 pub use access::{StatementAccess, ends_transaction, statement_access};
+pub use account::{
+    AccountLock, AccountRefusal, AccountSpelling, ChangePassword, CreateUser, PasswordLiteral,
+    can_lock, change_password, create_role, create_user, drop_principal, set_locked,
+};
 pub use ddl::{
     ActionsTaken, ColumnChange, ColumnClause, ColumnDef, ColumnOrder, ConstraintDrop,
     ConstraintKind, DdlError, MovedColumn, ReferentialAction, TableAlter, TableConstraint,
@@ -186,6 +192,11 @@ pub use dml::{
 };
 pub use explain::{Explain, explain};
 pub use format::{format_ddl, format_sql};
+pub use grant::{
+    DatabaseGrant, Grant, GrantLevel, GrantSpelling, GrantableRevoke, GranteeSpelling,
+    ObjectKeyword, Principal, PrincipalKind, RoleGrant, SchemaGrant, SystemGrant, grant_statements,
+    member_revoke_statement, member_statement, revoke_statements,
+};
 pub use lexer::{Lexer, LineState, Token, TokenKind, lex, lex_line};
 pub use removal::{DropSpelling, RoutineDrop, SchemaDrop, TableTruncate, TriggerDrop};
 pub use scope::{ScopeMove, ScopeName, creates_scope, move_scope, same_name, statement_scope};
