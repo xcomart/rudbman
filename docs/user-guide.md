@@ -40,7 +40,7 @@ Windows are in the menu bar on macOS.
 
 Download the build for your platform from the
 [Releases](https://github.com/xcomart/rudbman/releases) page, or install it
-with `winget install Xcomart.Rudbman` on Windows or
+with `winget install Xcomart.Rudbman --source winget` on Windows or
 `brew install --cask xcomart/tap/rudbman` on a Mac, Apple Silicon or Intel. Every
 download carries its own Java runtime, so no JDK has to be installed. The
 [README](../README.md#installing) walks through each platform: the winget
