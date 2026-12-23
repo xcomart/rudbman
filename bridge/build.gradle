@@ -35,6 +35,9 @@ tasks.withType(Javadoc).configureEach {
 // the one Java test that talks to the servers.
 configurations {
     drivers
+    // CockroachDB's, which is PostgreSQL's at a release of its own: apart from
+    // the others, where Gradle would settle on one of the two.
+    cockroachDrivers
     // The Groovy runtime a dialect profile's script runs on
     // (docs/dialect-profiles.md, §5.3). The bridge is compiled without it:
     // the application downloads it from Maven Central and sends its JAR with
@@ -68,6 +71,8 @@ dependencies {
     drivers 'com.ibm.db2:jcc:12.1.5.0'
     // Firebird's, for the product its shipped dialect profile describes.
     drivers 'org.firebirdsql.jdbc:jaybird:6.0.7'
+    // The coordinate of rudbkit's dialects/cockroachdb.yml, which says why.
+    cockroachDrivers 'org.postgresql:postgresql:42.7.14'
 
     // The same coordinate as GROOVY_RUNTIME in crates/rudbman-core/src/dialects.rs,
     // which a test there holds this line to.
@@ -84,7 +89,8 @@ tasks.register('drivers') {
         'SQLite JDBC drivers, and the Groovy runtime of the dialect-profile suites, into ' +
         'the Gradle cache, where the Rust container tests ' +
         '(crates/rudbman-jdbc/tests/containers.rs) find them.'
-    def jars = configurations.drivers + configurations.groovyRuntime
+    def jars = configurations.drivers + configurations.cockroachDrivers +
+        configurations.groovyRuntime
     inputs.files jars
     doLast {
         jars.each { println it.absolutePath }

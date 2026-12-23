@@ -7,6 +7,7 @@
 //! [`Dialect::from_id`] finds it; what every file came to is kept as a
 //! [`Report`] for the driver manager to show.
 
+use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -51,6 +52,9 @@ pub struct Entry {
     /// The driver definition the profile brings, if it has a `driver`
     /// section.
     pub driver: Option<DriverDef>,
+    /// The connection properties that section asks for; see
+    /// [`Report::driver_props`].
+    driver_props: BTreeMap<String, String>,
     /// The script `bridge.script` names, as written.
     pub script: Option<String>,
     /// The script whose hooks the profile's sessions run, once it has
@@ -149,6 +153,19 @@ impl Report {
     /// The dialects of the profiles that loaded, in file order.
     pub fn loaded(&self) -> Vec<Dialect> {
         self.entries.iter().filter_map(Entry::dialect).collect()
+    }
+
+    /// The connection properties the product of a driver naming `dialect` needs
+    /// (`driver.props`), when that is a profile that loaded.
+    ///
+    /// For every connect to ask, and no part of [`Self::drivers`]: a definition
+    /// is offered once and then the user's, so one saved before its profile had
+    /// a property would never get it.
+    pub fn driver_props(&self, dialect: &str) -> BTreeMap<String, String> {
+        self.entry_for(dialect)
+            .filter(|entry| entry.dialect().is_some())
+            .map(|entry| entry.driver_props.clone())
+            .unwrap_or_default()
     }
 
     /// What a session whose driver names `dialect` opens with, when that is
@@ -283,6 +300,7 @@ pub fn load_from(dir: &Path) -> Report {
             base: None,
             state: State::Failed(String::new()),
             driver: None,
+            driver_props: BTreeMap::new(),
             script: None,
             hooks: None,
             pending: Vec::new(),
@@ -301,9 +319,14 @@ pub fn load_from(dir: &Path) -> Report {
                         entry.bridge =
                             serde_json::to_value(bridge).unwrap_or_else(|_| serde_json::json!({}));
                     }
-                    entry.driver = file.driver.as_ref().map(|driver| {
-                        dialect_profile::driver_definition(driver, &id, &file.spec.name)
-                    });
+                    if let Some(driver) = &file.driver {
+                        entry.driver = Some(dialect_profile::driver_definition(
+                            driver,
+                            &id,
+                            &file.spec.name,
+                        ));
+                        entry.driver_props = driver.props.clone();
+                    }
                     read.push((report.entries.len(), id.clone(), file.spec));
                 }
             },

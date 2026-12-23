@@ -247,7 +247,7 @@ jobs:
                       "SQLITE:org.xerial:sqlite-jdbc"; do
             var=${spec%%:*}; rest=${spec#*:}; group=${rest%%:*}; artifact=${rest#*:}
             jar=$(find ~/.gradle/caches/modules-2/files-2.1/"$group"/"$artifact" \
-                    -name "$artifact-*.jar" ! -name '*-sources.jar' | head -1)
+                    -name "$artifact-*.jar" ! -name '*-sources.jar' | sort -V | tail -1)
             test -f "$jar"
             echo "RUDBMAN_TEST_${var}_JAR=$jar" >> "$GITHUB_ENV"
           done
