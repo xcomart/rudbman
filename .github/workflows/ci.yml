@@ -281,7 +281,12 @@ jobs:
       # SQL*Plus. H2 and SQLite ride along, needing no server; Db2 skips here
       # and runs in its own job. Run even when the step above failed, so one
       # red job reports both.
-      - name: backup round trip
+      #
+      # `streamingReads` has the jobs read a table larger than the heap on the
+      # three servers whose drivers stream only under conditions of their own
+      # (bridge/.../StreamingReadTest.java); `--continue` so that neither task
+      # hides the other's failure.
+      - name: backup round trip and streaming reads
         if: ${{ !cancelled() }}
         working-directory: bridge
         shell: bash
@@ -296,7 +301,7 @@ jobs:
           RUDBMAN_TEST_MSSQL_CONTAINER: ${{ job.services.mssql.id }}
           RUDBMAN_TEST_ORACLE_URL: jdbc:oracle:thin:@//127.0.0.1:51521/FREEPDB1
           RUDBMAN_TEST_ORACLE_CONTAINER: ${{ job.services.oracle.id }}
-        run: ./gradlew backupRoundTrip --no-daemon
+        run: ./gradlew backupRoundTrip streamingReads --continue --no-daemon
 
   # Db2 runs the same file on a runner of its own. Its image unpacks to almost
   # seven gigabytes, which beside Oracle's and SQL Server's would leave the

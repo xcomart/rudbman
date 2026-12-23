@@ -53,7 +53,8 @@ import java.util.logging.Logger;
  * directions cannot deadlock. Letting go between batches is not an option: the
  * source result set and the target transaction both die if another statement
  * runs on their connection. A transfer into the same session it reads from is
- * safe because the lock is reentrant.
+ * safe because the lock is reentrant, and because its rows are read as
+ * {@link StreamingRead#runBesideWrites} has it.
  *
  * <p>The consequence for callers is the extract's, doubled: {@code EXECUTE}
  * blocks on <em>both</em> sessions while a transfer runs, so a UI that wants to
@@ -71,9 +72,6 @@ import java.util.logging.Logger;
 public final class TransferJob extends Jobs.Job {
 
     private static final Logger LOG = Logger.getLogger(TransferJob.class.getName());
-
-    /** Rows requested per round trip from the source. */
-    private static final int FETCH_SIZE = 1000;
 
     /** Rows per {@code executeBatch} when the request does not say. */
     private static final int DEFAULT_BATCH_SIZE = 500;
@@ -246,25 +244,10 @@ public final class TransferJob extends Jobs.Job {
 
     private void transfer() throws Exception {
         phase("transfer");
-        try (Statement st = session().connection().createStatement()) {
-            try {
-                st.setFetchSize(FETCH_SIZE);
-            } catch (SQLException ignored) {
-                // A driver entitled to refuse the hint; nothing is lost.
-            }
-            inFlight(SOURCE, st);
-            // A cancel that raced the statement's creation may have been
-            // answered by a Statement.cancel on a statement that was not yet
-            // executing, which a driver may treat as a no-op. The flag is the
-            // durable half of the request, so it gets one last look.
-            if (shouldStop()) {
-                return;
-            }
-            try (ResultSet rs = st.executeQuery(sourceSql)) {
-                write(rs);
-            } finally {
-                inFlight(SOURCE, null);
-            }
+        if (target == session()) {
+            StreamingRead.runBesideWrites(this, sourceSql, this::write);
+        } else {
+            StreamingRead.run(this, sourceSql, this::write);
         }
     }
 
@@ -292,7 +275,7 @@ public final class TransferJob extends Jobs.Job {
                 emptyTarget(conn, qualified);
             }
             try (PreparedStatement ps = conn.prepareStatement(sql)) {
-                inFlight(TARGET, ps);
+                inFlight(TARGET, ps::cancel);
                 try {
                     stream(rs, ps, conn, sourceIndex, savepointsUsable(dbm));
                 } finally {
@@ -346,7 +329,7 @@ public final class TransferJob extends Jobs.Job {
      */
     private void emptyTarget(Connection conn, String qualified) throws SQLException {
         try (Statement st = conn.createStatement()) {
-            inFlight(TARGET, st);
+            inFlight(TARGET, st::cancel);
             try {
                 if (shouldStop()) {
                     return;

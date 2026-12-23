@@ -666,7 +666,8 @@ JOB_POLL → { state, rows_done, rows_skipped, rows_total, bytes, phase,
 
 Rust calls `JOB_POLL` periodically (around 200ms) and draws the progress card (phase plus row/byte counters).
 Cancellation goes through `JOB_CANCEL`, which sets the job's cancel flag and
-calls `Statement.cancel()`.
+interrupts the statements in flight — with `Statement.cancel()`, or as
+**streaming** below has it.
 
 The transfer spec (settled in M6 — `JOB_START` is called with the source
 session handle):
@@ -688,16 +689,16 @@ Transfer semantics (settled in M6):
 - **Locking**: the source and target session locks are taken **in ascending
   `Session.handle()` order** and held for the whole stream. Releasing them
   mid-stream breaks the source ResultSet and the target transaction. The same
-  session on both sides (a transfer into itself) is safe through
-  `ReentrantLock` re-entrancy. `EXECUTE` on those sessions waits for the
+  session on both sides (a transfer into itself) is safe for the locks through
+  `ReentrantLock` re-entrancy, and for the ResultSet as **streaming** below
+  describes. `EXECUTE` on those sessions waits for the
   duration. The UI runs every job on the connection tab's one shared session,
   so that connection's queries wait until the job ends (a second session would
   be the way around it, as for extraction). `CLOSE_SESSION` first cancels any job that **uses that session on
   either side** — a job has to answer "do you use this session?" (looking only
   at the source makes closing the target session wait forever).
 - **There are two things to cancel**: the source SELECT statement and the
-  target batch statement are alive at once. Cancellation calls
-  `Statement.cancel()` on both.
+  target batch statement are alive at once. Cancellation interrupts both.
 - **Transactions**: auto-commit is turned off on the target and a commit
   happens every `commit_every` rows, plus once on normal completion. The
   original auto-commit state is restored on exit. On failure or cancellation
@@ -823,6 +824,26 @@ JOB_START { kind: "extract",
 Semantics the implementation settled (M4 — the contract the Rust side codes
 against):
 
+- **Streaming**: all three jobs read through `job/StreamingRead`, which has the
+  driver hand rows over as the server sends them, so a table may be larger than
+  the heap. What that takes differs per product and is `Vendor.streaming`'s to
+  say; by default it is a fetch size. pgjdbc streams only inside a transaction,
+  so on PostgreSQL auto-commit is off while one table is read and on again after
+  it, whichever way the read ends; if it cannot be turned on again the session
+  is marked unusable. A session in manual-commit mode keeps its transaction: the
+  read is fenced with a savepoint and neither commits nor rolls back.
+  Connector/J streams only at a fetch size of `Integer.MIN_VALUE`, and its
+  connection does nothing else until the last row is read, which closing the
+  result does too. Neither driver's `Statement.cancel()` reaches a query once
+  its first rows are in: PostgreSQL's is canceled through
+  `PGConnection.cancelQuery()`, MySQL's and MariaDB's by a `KILL QUERY` over a
+  second connection, opened for it and checked to be on the same server.
+- **A transfer into its own session** commits on the connection it reads from,
+  which on PostgreSQL ends the read, and which MySQL refuses. There the source
+  query runs on a second connection, opened as the session was and pointed at
+  the session's database or search path, role, time zone and SQL mode. When
+  there is none to be had, or the query fails on it — a temporary table is the
+  session's alone — the session reads the result whole, into the heap.
 - **Handle lifetime**: the `JOB_POLL` that first reports a terminal state
   (`done|failed|canceled`) unregisters the handle within that same call.
   Polls and cancels after that are `protocol` errors — once you have read a

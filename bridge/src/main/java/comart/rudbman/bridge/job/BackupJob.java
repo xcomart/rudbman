@@ -25,7 +25,6 @@ import java.sql.DatabaseMetaData;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
-import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -110,9 +109,6 @@ import java.util.regex.Pattern;
 public final class BackupJob extends Jobs.Job {
 
     private static final Logger LOG = Logger.getLogger(BackupJob.class.getName());
-
-    /** Rows requested per round trip while streaming a table. */
-    private static final int FETCH_SIZE = 1000;
 
     /** One object in the scope. */
     private static final class Obj {
@@ -1066,32 +1062,21 @@ public final class BackupJob extends Jobs.Job {
             out.line(line);
         }
 
-        try (Statement st = session().connection().createStatement()) {
-            try {
-                st.setFetchSize(FETCH_SIZE);
-            } catch (SQLException ignored) {
-                // A driver entitled to refuse the hint; nothing is lost.
+        boolean overridingSystemValue = overriding;
+        StreamingRead.run(this, "SELECT " + select + " FROM " + qualified, rs -> {
+            ResultSetMetaData md = rs.getMetaData();
+            int n = md.getColumnCount();
+            String[] names = new String[n];
+            int[] types = new int[n];
+            for (int i = 1; i <= n; i++) {
+                names[i - 1] = md.getColumnLabel(i);
+                types[i - 1] = md.getColumnType(i);
             }
-            inFlight(st);
-            // The flag is the durable half of a cancel: a Statement.cancel that
-            // landed before this statement began executing may have been a no-op.
-            if (shouldStop()) {
-                return;
-            }
-            try (ResultSet rs = st.executeQuery("SELECT " + select + " FROM " + qualified)) {
-                ResultSetMetaData md = rs.getMetaData();
-                int n = md.getColumnCount();
-                String[] names = new String[n];
-                int[] types = new int[n];
-                for (int i = 1; i <= n; i++) {
-                    names[i - 1] = md.getColumnLabel(i);
-                    types[i - 1] = md.getColumnType(i);
-                }
-                Scripts.writeInserts(this, out, rs, qualified, names, types, dialect, id,
-                        insertBatchRows, overriding);
-            } finally {
-                inFlight(null);
-            }
+            Scripts.writeInserts(this, out, rs, qualified, names, types, dialect, id,
+                    insertBatchRows, overridingSystemValue);
+        });
+        if (shouldStop()) {
+            return;
         }
 
         for (String line : fence.after()) {

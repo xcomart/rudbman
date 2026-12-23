@@ -116,6 +116,7 @@ class ProfileVendorTest {
         out.add(v.backupEpilogue(id, "db", "app", true, true));
         out.add(v.textColumn("\"c\""));
         out.add(v.overridesSystemValue());
+        out.add(v.streaming(h2, 500));
         out.add(v.sequenceQueries(id, "db"));
         StringBuilder sql = new StringBuilder();
         List<String> args = new ArrayList<>();

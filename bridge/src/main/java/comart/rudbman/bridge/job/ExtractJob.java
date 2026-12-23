@@ -22,7 +22,6 @@ import java.sql.DatabaseMetaData;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
-import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -65,9 +64,6 @@ import java.util.Map;
  * two produce the same bytes for the same rows.
  */
 public final class ExtractJob extends Jobs.Job {
-
-    /** Rows requested per round trip while streaming a table. */
-    private static final int FETCH_SIZE = 1000;
 
     /** How often the byte counter is pulled out of the output stream. */
     private static final int BYTE_SYNC_ROWS = 256;
@@ -385,53 +381,33 @@ public final class ExtractJob extends Jobs.Job {
         String sql = "SELECT " + selectList(dbm, id, o) + " FROM " + qualified
                 + (where == null || where.isEmpty() ? "" : " WHERE " + where);
 
-        try (Statement st = session().connection().createStatement()) {
-            // A hint only: several drivers ignore it, and PostgreSQL honors it
-            // only with auto-commit off. Without it, a driver that materializes
-            // the whole result would decide the heap ceiling for this job.
-            try {
-                st.setFetchSize(FETCH_SIZE);
-            } catch (SQLException ignored) {
-                // A driver entitled to refuse the hint; nothing is lost.
+        // Asked first: the connection may be busy with the rows afterwards.
+        boolean overriding = "insert".equals(mode) && overridingSystemValue(dbm, dialect, o);
+
+        StreamingRead.run(this, sql, rs -> {
+            ResultSetMetaData md = rs.getMetaData();
+            int n = md.getColumnCount();
+            String[] names = new String[n];
+            String[] typeNames = new String[n];
+            int[] types = new int[n];
+            for (int i = 1; i <= n; i++) {
+                names[i - 1] = md.getColumnLabel(i);
+                typeNames[i - 1] = md.getColumnTypeName(i);
+                types[i - 1] = md.getColumnType(i);
             }
-            inFlight(st);
-            // A cancel that raced the statement's creation was answered by
-            // Statement.cancel on a statement that was not yet executing, which
-            // JDBC lets a driver treat as a no-op — H2 does. The flag is the
-            // durable half of the request, so it gets one last look before
-            // execution begins; without it, a query the driver materializes
-            // (a view over a generator, say) would run to completion with the
-            // cancel already lost.
-            if (shouldStop()) {
-                return;
+            switch (mode) {
+                case "csv":
+                    writeCsv(out, rs, names, types);
+                    break;
+                case "template":
+                    writeTemplate(out, rs, o, qualified, names, typeNames, types, dialect,
+                            template);
+                    break;
+                default:
+                    Scripts.writeInserts(this, out, rs, qualified, names, types, dialect, id,
+                            insertBatchRows, overriding);
             }
-            try (ResultSet rs = st.executeQuery(sql)) {
-                ResultSetMetaData md = rs.getMetaData();
-                int n = md.getColumnCount();
-                String[] names = new String[n];
-                String[] typeNames = new String[n];
-                int[] types = new int[n];
-                for (int i = 1; i <= n; i++) {
-                    names[i - 1] = md.getColumnLabel(i);
-                    typeNames[i - 1] = md.getColumnTypeName(i);
-                    types[i - 1] = md.getColumnType(i);
-                }
-                switch (mode) {
-                    case "csv":
-                        writeCsv(out, rs, names, types);
-                        break;
-                    case "template":
-                        writeTemplate(out, rs, o, qualified, names, typeNames, types, dialect,
-                                template);
-                        break;
-                    default:
-                        Scripts.writeInserts(this, out, rs, qualified, names, types, dialect, id,
-                                insertBatchRows, overridingSystemValue(dbm, dialect, o));
-                }
-            } finally {
-                inFlight(null);
-            }
-        }
+        });
     }
 
     /**

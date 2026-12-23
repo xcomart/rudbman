@@ -94,10 +94,10 @@ out. What remains can be taken in any order:
    metadata-ordering bug in the bridge that only Oracle's driver was strict
    enough to expose. **Db2** joined as a sixth product (see the Db2 entry
    above), in a CI job of its own. What is still unverified against a live
-   server: the **transfer and backup** paths on the first five (only Db2's
-   upsert `MERGE` is driven through a `TransferJob` against a server; how
-   Oracle and SQL Server spell theirs remains a known gap, named in the bridge
-   README), and `BackupJob` on all six.
+   server: the **transfer** path on SQL Server and Oracle (`StreamingReadTest`
+   runs it on PostgreSQL, MySQL and MariaDB, and the container suite drives
+   Db2's upsert `MERGE` through a `TransferJob`; how Oracle and SQL Server
+   spell theirs remains a known gap, named in the bridge README).
 2. **Open features**: the list below.
 
 BLOB/CLOB viewing, full file export, text/hex editing and file replacement now

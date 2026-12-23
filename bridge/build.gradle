@@ -118,8 +118,9 @@ jar {
 
 test {
     useJUnitPlatform()
-    // The round trip against real servers is a task of its own, below.
+    // What runs against real servers has tasks of its own, below.
     exclude 'comart/rudbman/bridge/BackupRoundTripTest*'
+    exclude 'comart/rudbman/bridge/StreamingReadTest*'
     // The scripts' tests load Groovy from here, as the bridge does from the
     // path OPEN_SESSION gives it.
     def groovyRuntime = configurations.groovyRuntime
@@ -158,5 +159,26 @@ tasks.register('backupRoundTrip', Test) {
         events 'passed', 'skipped', 'failed'
         exceptionFormat 'full'
         showStandardStreams = false
+    }
+}
+
+// The jobs over a table larger than the heap they run on (StreamingReadTest):
+// what it checks is a driver's way of streaming, so it needs a small heap and a
+// real server. Opt-in like the round trip above, by the same variables.
+tasks.register('streamingReads', Test) {
+    group = 'verification'
+    description = 'Backs up, extracts and transfers a table several times the heap on ' +
+        'PostgreSQL, MySQL and MariaDB (needs the servers of docker/compose.yml).'
+    testClassesDirs = sourceSets.test.output.classesDirs
+    classpath = sourceSets.test.runtimeClasspath + configurations.drivers
+    useJUnitPlatform()
+    filter {
+        includeTestsMatching 'comart.rudbman.bridge.StreamingReadTest'
+    }
+    maxHeapSize = '128m'
+    outputs.upToDateWhen { false }
+    testLogging {
+        events 'passed', 'skipped', 'failed'
+        exceptionFormat 'full'
     }
 }

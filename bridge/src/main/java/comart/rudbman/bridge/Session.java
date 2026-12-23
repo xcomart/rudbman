@@ -44,6 +44,9 @@ public final class Session implements AutoCloseable {
     private static final long CANCEL_CHECK_MS = 50;
 
     private final Connection conn;
+    private final Driver driver;
+    /** What {@link #conn} was opened with, the password included. */
+    private final Properties props;
     private final Loaders.Lease lease;
     private final ReentrantLock connLock = new ReentrantLock();
     private final String keepAliveQuery;
@@ -81,10 +84,12 @@ public final class Session implements AutoCloseable {
     private volatile String unusableReason;
     private volatile long handle;
 
-    private Session(Connection conn, Loaders.Lease lease, String url, String driverClass,
-                    String keepAliveQuery, String tableCommentsSql, String columnCommentsSql,
-                    boolean readOnly) {
+    private Session(Connection conn, Driver driver, Properties props, Loaders.Lease lease,
+                    String url, String driverClass, String keepAliveQuery,
+                    String tableCommentsSql, String columnCommentsSql, boolean readOnly) {
         this.conn = conn;
+        this.driver = driver;
+        this.props = props;
         this.lease = lease;
         this.url = url;
         this.driverClass = driverClass;
@@ -202,7 +207,7 @@ public final class Session implements AutoCloseable {
                 }
             }
 
-            Session s = new Session(conn, lease, url, driverClass, kaQuery,
+            Session s = new Session(conn, driver, props, lease, url, driverClass, kaQuery,
                     sql(req, "table_comments_sql"), sql(req, "column_comments_sql"), readOnly);
             s.handle = Registry.put(s);
             if (kaInterval > 0) {
@@ -362,6 +367,24 @@ public final class Session implements AutoCloseable {
      */
     public Connection connection() {
         return conn;
+    }
+
+    /**
+     * Opens a second connection to where this one was opened to, as the same
+     * user, for what cannot share this one: a job that stops this one's query
+     * or that writes here while it reads. Needs no lock.
+     *
+     * @return a connection as the driver opens it, for the caller to close
+     *         before it lets go of the session
+     * @throws SQLException if the driver cannot connect
+     */
+    public Connection connectAgain() throws SQLException {
+        // A copy: what a driver does to the properties it is given is its own.
+        Connection again = driver.connect(url, (Properties) props.clone());
+        if (again == null) {
+            throw new SQLException("driver '" + driverClass + "' did not connect again");
+        }
+        return again;
     }
 
     /** Acquires the connection lock. */
