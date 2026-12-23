@@ -281,6 +281,53 @@ fn sqlite_blob_file_parameters_and_stream_only_reads_round_trip() {
     assert_eq!(batch.value(1, 1).unwrap(), Value::Str(""));
 }
 
+/// *Open the connection read-only* opens the file, reads it, and leaves the
+/// refusal of a write to SQLite.
+///
+/// The driver takes the flag only as the connection is made: asked afterwards
+/// it threw "Cannot change read-only flag after establishing a connection", so
+/// every SQLite connection with the box ticked failed to open at all.
+#[test]
+fn sqlite_opens_read_only() {
+    // A file of its own, because a read-only connection makes none and an
+    // in-memory database would be empty.
+    let Ok(_) = std::env::var(URL_VAR) else {
+        println!("skipped: no SQLite database. Set {URL_VAR}.");
+        return;
+    };
+    let path = std::env::temp_dir().join(format!("rb_read_only_{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let open = |read_only: bool| {
+        let url = format!("jdbc:sqlite:{}", path.display());
+        let mut spec = ConnectionSpec::new(url, "org.sqlite.JDBC").with_jars([driver_jar()]);
+        spec.read_only = read_only;
+        Session::open(jvm(), &spec)
+    };
+
+    let writer = open(false).expect("the database opens");
+    for sql in ["create table t (id integer)", "insert into t values (7)"] {
+        writer
+            .execute(&StatementSpec::new(sql))
+            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    }
+    writer.close().expect("the writer closes");
+
+    let reader = open(true).expect("a read-only connection opens");
+    assert_eq!(reader.info().expect("info").read_only, Some(true));
+    let cursor = reader
+        .execute(&StatementSpec::new("select id from t"))
+        .expect("a read-only connection reads");
+    let batch = cursor.fetch(10).expect("the row is fetched");
+    assert_eq!(batch.rows(), 1);
+    cursor.close().expect("the cursor closes");
+    let error = reader
+        .execute(&StatementSpec::new("insert into t values (8)"))
+        .expect_err("a write is refused");
+    assert!(error.to_string().contains("readonly"), "{error}");
+    drop(reader);
+    let _ = std::fs::remove_file(&path);
+}
+
 /// A describe item's `REMARKS`, with null and the empty string read alike —
 /// the same normalization `tests/containers.rs` applies, for the same reason.
 fn remarks(item: &serde_json::Map<String, serde_json::Value>) -> Option<String> {

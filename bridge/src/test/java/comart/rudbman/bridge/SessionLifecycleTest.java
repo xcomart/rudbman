@@ -5,6 +5,8 @@ import comart.rudbman.bridge.support.H2;
 import comart.rudbman.bridge.support.Resp;
 import org.junit.jupiter.api.Test;
 
+import java.util.Properties;
+
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -69,6 +71,32 @@ class SessionLifecycleTest {
         assertTrue(H2.call(Ops.SESSION_INFO, s, 0, null).json().get("auto_commit").getAsBoolean());
 
         H2.close(s);
+    }
+
+    @Test
+    void aReadOnlyRequestIsHonored() {
+        JsonObject extra = new JsonObject();
+        extra.addProperty("read_only", true);
+        String url = H2.freshUrl();
+        long s = H2.open(url, extra);
+        // H2 keeps the flag to itself: it does not refuse the write.
+        H2.exec(s, "create table t(id int)");
+        H2.close(s);
+
+        // SQLite's driver takes it before connecting or not at all; what comes
+        // of it is tested against the driver in tests/sqlite.rs.
+        Properties sqlite = new Properties();
+        Session.openSqliteReadOnly("org.sqlite.JDBC", sqlite);
+        assertEquals("1", sqlite.getProperty("open_mode"));
+
+        Properties chosen = new Properties();
+        chosen.setProperty("open_mode", "6");
+        Session.openSqliteReadOnly("org.sqlite.JDBC", chosen);
+        assertEquals("6", chosen.getProperty("open_mode"), "the user's own mode stays");
+
+        Properties other = new Properties();
+        Session.openSqliteReadOnly(H2.DRIVER, other);
+        assertTrue(other.isEmpty(), "no other driver is told about it");
     }
 
     @Test
