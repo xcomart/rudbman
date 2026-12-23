@@ -781,7 +781,8 @@ not change by accident.
 - **Open the connection read-only** opens the session read-only and refuses a
   write from a query tab without sending it: "This connection is read-only; the
   statement was not sent." Grids and the structure editor show the rows and
-  the shape but offer no editing.
+  the shape but offer no editing, and nothing is transferred or restored into
+  it.
 - **Ask before running a write statement** puts up **Run this statement?**,
   with the number of statements that change data and the first of them, and
   **Cancel** focused. **Run it** sends them.
@@ -1376,7 +1377,7 @@ table on the same one. Open the target connection first.
 | Option | Default | Notes |
 | --- | --- | --- |
 | **Source object** | — | The table the dialog was opened over. |
-| **Target connection** | Another open connection | The last target, while it is still open; otherwise the first open connection that is not the source's. |
+| **Target connection** | Another open connection | The last target, while it is still open; otherwise the first open connection that is not the source's and is not read-only. |
 | **Target schema** | The source's schema | Blank is wherever the target connection points. |
 | **Target table** | The source's name | It must already exist: a transfer creates no table. |
 | **Write mode** | Insert every row | **Insert every row**; **Insert, or update the row already there**; or **Empty the target table first**. |
@@ -1394,7 +1395,8 @@ table on the same one. Open the target connection first.
   skipped, each batch is fenced with a savepoint and replayed a row at a time
   on a failure, so one bad row does not cost the rest of its batch.
 - A transfer of a table into itself is refused, and so is a transfer into a
-  connection whose query tab holds an uncommitted transaction.
+  read-only connection, or into one whose query tab holds an uncommitted
+  transaction. Copying *from* a read-only connection works.
 - Progress counts the rows copied and, once any are, the rows skipped.
   <kbd>Esc</kbd> asks whether to stop; a canceled transfer keeps the rows
   already committed, and says how many.

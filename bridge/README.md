@@ -443,8 +443,8 @@ script file) and `transfer` (a query on one session → a table on another).
   poll unregisters it in the same call; a second poll is a `protocol` error. Stop
   polling as soon as a terminal state arrives, and never cancel afterwards.
 - **Specification errors are synchronous.** A bad `mode`, `charset`,
-  `on_error`, an unknown `target_session`, or an `upsert` whose target has no
-  primary key comes back as an ERROR envelope from `JOB_START` itself. The one
+  `on_error`, an unknown `target_session` or one opened `read_only`, or an
+  `upsert` whose target has no primary key comes back as an ERROR envelope from `JOB_START` itself. The one
   exception is an error that needs the query's result shape — a `column_map`
   naming a column the source did not return — which fails the job instead.
 - `rows_total` and `eta_s` are `null`: no `COUNT(*)` is run up front.

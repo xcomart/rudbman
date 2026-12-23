@@ -129,6 +129,12 @@ public final class TransferJob extends Jobs.Job {
         // Resolves, or fails with the protocol error the registry already writes
         // for an unknown handle or one that names a cursor.
         target = Registry.session(handle);
+        if (target.readOnly()) {
+            // Not left to the driver: SQL Server's, Oracle's and H2's take
+            // setReadOnly as a hint and would run the DELETE and the INSERTs.
+            throw new BridgeException("protocol",
+                    "the transfer's target session was opened read-only");
+        }
 
         JsonObject t = Json.obj(spec, "target_table");
         String name = t == null ? null : Json.str(t, "name");

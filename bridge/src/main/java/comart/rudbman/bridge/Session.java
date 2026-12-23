@@ -47,6 +47,7 @@ public final class Session implements AutoCloseable {
     private final String driverClass;
     private final String tableCommentsSql;
     private final String columnCommentsSql;
+    private final boolean readOnly;
 
     /** Attached after construction, because the timer task needs the session. */
     private ScheduledExecutorService keepAliveExec;
@@ -69,7 +70,8 @@ public final class Session implements AutoCloseable {
     private volatile long handle;
 
     private Session(Connection conn, Loaders.Lease lease, String url, String driverClass,
-                    String keepAliveQuery, String tableCommentsSql, String columnCommentsSql) {
+                    String keepAliveQuery, String tableCommentsSql, String columnCommentsSql,
+                    boolean readOnly) {
         this.conn = conn;
         this.lease = lease;
         this.url = url;
@@ -77,6 +79,7 @@ public final class Session implements AutoCloseable {
         this.keepAliveQuery = keepAliveQuery;
         this.tableCommentsSql = tableCommentsSql;
         this.columnCommentsSql = columnCommentsSql;
+        this.readOnly = readOnly;
     }
 
     /**
@@ -188,7 +191,7 @@ public final class Session implements AutoCloseable {
             }
 
             Session s = new Session(conn, lease, url, driverClass, kaQuery,
-                    sql(req, "table_comments_sql"), sql(req, "column_comments_sql"));
+                    sql(req, "table_comments_sql"), sql(req, "column_comments_sql"), readOnly);
             s.handle = Registry.put(s);
             if (kaInterval > 0) {
                 try {
@@ -331,6 +334,15 @@ public final class Session implements AutoCloseable {
      */
     public String columnCommentsSql() {
         return columnCommentsSql;
+    }
+
+    /**
+     * @return whether this session was opened read-only. What was asked for
+     *         rather than {@link Connection#isReadOnly()}: several drivers take
+     *         {@code setReadOnly} as a hint and answer {@code false}
+     */
+    public boolean readOnly() {
+        return readOnly;
     }
 
     /**

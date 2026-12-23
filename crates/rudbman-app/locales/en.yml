@@ -1224,9 +1224,11 @@ transfer:
   failed_unknown: The transfer failed for a reason the bridge did not give.
   # Why "Transfer" cannot be pressed yet. The first two: no target chosen,
   # with and without another connection open to choose. The third: the target
-  # is the very table being read, on the same connection.
+  # connection's profile is read-only. The fourth: the target is the very table
+  # being read, on the same connection.
   choose_target: Choose the connection to copy the rows into.
   no_other_connection: No other connection is open. Open the one to copy into, or choose this one and name another table.
+  read_only: "The target connection is read-only, so nothing can be copied into it."
   same_table: The target is the source table itself. Choose another connection, schema or table.
   # Asked before "Empty the target table first" deletes anything. %{table} is
   # the target connection's name, a slash, and the table as the form names it.

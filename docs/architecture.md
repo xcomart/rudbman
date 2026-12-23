@@ -701,9 +701,15 @@ Transfer semantics (settled in M6):
   the target session is marked unusable and must be reconnected. The UI also
   refuses to start a transfer into a session holding a query editor's
   uncommitted manual-commit writes.
+- **A read-only target is refused twice.** The dialog lists a connection whose
+  profile is read-only and disables "Transfer" with the reason under the form;
+  the bridge rejects a target session that was opened with `read_only`
+  synchronously, because several drivers take `setReadOnly` as a hint. A
+  read-only source is read as any other.
 - **The dialog never starts pointed at its own source.** The target connection
-  defaults to the first open connection that is not the source's, and to none
-  when the source's is the only one open; a target on the source's session
+  defaults to the first open connection that is not the source's — one that can
+  be written into before one that is read-only — and to none when the source's
+  is the only one open; a target on the source's session
   naming the source's schema and table (compared case-insensitively, a blank
   schema counting as the same) disables "Transfer" with the reason under the
   form. The bridge has no such check: the guard is the UI's, because only the

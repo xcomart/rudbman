@@ -757,6 +757,7 @@ transfer:
   failed_unknown: ブリッジが理由を示さないまま転送に失敗しました。
   choose_target: 行のコピー先の接続を選んでください。
   no_other_connection: ほかの接続が開かれていません。コピー先の接続を開くか、この接続を選んで別のテーブル名を入力してください。
+  read_only: "転送先の接続は読み取り専用のため、行をコピーできません。"
   same_table: 転送先が転送元のテーブルそのものです。別の接続、スキーマ、テーブルを選んでください。
   truncate_confirm: "コピーを始める前に %{table} のすべての行を削除します。"
   truncate_confirm_rows: "コピーを始める前に %{table} の %{rows} 行をすべて削除します。"

@@ -100,8 +100,8 @@ pub enum TransferDialogEvent {
 ///
 /// Carries the [`SessionHandle`] rather than only the [`ConnectionId`], because
 /// the dialog has to keep the target session standing for the length of the
-/// job; see the module documentation. Named rather than a tuple: three members
-/// of which two are opaque handles read as nothing at a call site.
+/// job; see the module documentation. Named rather than a tuple: members of
+/// which two are opaque handles read as nothing at a call site.
 #[derive(Clone)]
 pub struct TransferTarget {
     /// Which tab this is.
@@ -110,6 +110,9 @@ pub struct TransferTarget {
     pub name: SharedString,
     /// The session the rows are written through.
     pub session: SessionHandle,
+    /// Whether its profile is read-only: listed, so that the user sees why it
+    /// is not a target, and never started on (see [`TransferDialog::blocked`]).
+    pub read_only: bool,
 }
 
 /// Everything the form collects, apart from the object it was opened over and
@@ -219,14 +222,17 @@ fn source_sql(target: &ObjectTarget, where_clause: &str) -> String {
 ///
 /// The first open connection that is not the source's own, in tab order — the
 /// command is a copy *between* connections, and the one target a form that is
-/// accepted as it stands must never mean is the table it reads. With nothing
-/// else open there is no good guess, and the dropdown starts empty: copying
-/// into another table of the same database is a real use, but one the user
-/// says by picking the source's connection themselves.
+/// accepted as it stands must never mean is the table it reads. One that can be
+/// written into comes before one that is read-only. With nothing else open
+/// there is no good guess, and the dropdown starts empty: copying into another
+/// table of the same database is a real use, but one the user says by picking
+/// the source's connection themselves.
 fn default_target(targets: &[TransferTarget], source: ConnectionId) -> Option<usize> {
+    let other = |candidate: &TransferTarget| candidate.connection != source;
     targets
         .iter()
-        .position(|candidate| candidate.connection != source)
+        .position(|candidate| other(candidate) && !candidate.read_only)
+        .or_else(|| targets.iter().position(other))
 }
 
 /// Whether `form`, pointed at `connection`, names the table `source` is.
@@ -634,13 +640,15 @@ impl TransferDialog {
     /// Why "Transfer" cannot be pressed as the form stands, when the reason is
     /// one the user has to be told rather than one they can see.
     ///
-    /// Two of them. No target connection chosen, which only happens when the
-    /// source's was the only one open; and a target that *is* the source — the
-    /// same session, the same table — which would read a table and write it
-    /// back into itself: every row twice on a table with no primary key, and
-    /// on "empty the target first" a `DELETE` of the very rows about to be
-    /// read. An empty table name is not here: the disabled button says that
-    /// one by itself, and the field is right beside it.
+    /// Three of them. No target connection chosen, which only happens when the
+    /// source's was the only one open; a target whose profile is read-only,
+    /// which not every driver would refuse to write into by itself; and a
+    /// target that *is* the source — the same session, the same table — which
+    /// would read a table and write it back into itself: every row twice on a
+    /// table with no primary key, and on "empty the target first" a `DELETE` of
+    /// the very rows about to be read. An empty table name is not here: the
+    /// disabled button says that one by itself, and the field is right beside
+    /// it.
     fn blocked(&self, cx: &App) -> Option<SharedString> {
         let source = self.target.as_ref()?;
         let Some(chosen) = self.chosen() else {
@@ -650,6 +658,9 @@ impl TransferDialog {
                 ts!("transfer.no_other_connection")
             });
         };
+        if chosen.read_only {
+            return Some(ts!("transfer.read_only"));
+        }
         same_table(source, chosen.connection, &self.form(cx)).then(|| ts!("transfer.same_table"))
     }
 
@@ -1525,11 +1536,13 @@ mod tests {
                 connection: ConnectionId(1),
                 name: SharedString::from("source"),
                 session: source.handle(),
+                read_only: false,
             },
             TransferTarget {
                 connection: ConnectionId(2),
                 name: SharedString::from("target"),
                 session: target.handle(),
+                read_only: false,
             },
         ];
         let object = object(name);
@@ -1663,6 +1676,7 @@ mod tests {
                 connection: ConnectionId(*id),
                 name: SharedString::from(format!("connection {id}")),
                 session: session.handle(),
+                read_only: false,
             })
             .collect()
     }
@@ -1686,6 +1700,20 @@ mod tests {
             default_target(&candidates(&session, &[1]), ConnectionId(1)),
             None,
             "the source alone is no guess at all"
+        );
+
+        let mut some_read_only = candidates(&session, &[1, 2, 3]);
+        some_read_only[1].read_only = true;
+        assert_eq!(
+            default_target(&some_read_only, ConnectionId(1)),
+            Some(2),
+            "one that can be written into comes first"
+        );
+        some_read_only[2].read_only = true;
+        assert_eq!(
+            default_target(&some_read_only, ConnectionId(1)),
+            Some(1),
+            "with none, the form says why rather than pointing at nothing"
         );
     }
 
@@ -1758,6 +1786,54 @@ mod tests {
                 assert!(dialog.spec(cx).is_some());
             })
             .expect("the window is open");
+    }
+
+    /// A connection whose profile is read-only is listed and never written
+    /// into, whichever write mode asks, and the form says why. H2 would take
+    /// the rows: its `setReadOnly` changes nothing. Reading from one stays
+    /// allowed.
+    #[gpui::test]
+    fn a_read_only_target_is_shown_and_never_started_on(cx: &mut TestAppContext) {
+        let table = "CREATE TABLE ORDERS (ID INT)";
+        let source = h2(
+            "transfer-read-only-source",
+            &[table, "INSERT INTO ORDERS VALUES (1)"],
+        );
+        let target = h2(
+            "transfer-read-only-target",
+            &[table, "INSERT INTO ORDERS VALUES (7), (8)"],
+        );
+        let window = dialog(&source, &target, "ORDERS", cx);
+
+        window
+            .update(cx, |dialog, _window, cx| {
+                dialog.targets[1].read_only = true;
+                for mode in MODES {
+                    dialog.mode = mode;
+                    assert_eq!(dialog.blocked(cx), Some(ts!("transfer.read_only")));
+                    assert!(dialog.spec(cx).is_none());
+                    dialog.start(cx);
+                    assert!(dialog.truncate.is_none(), "nothing to confirm");
+                    dialog.begin(cx);
+                    assert!(dialog._poll.is_none(), "no job was started");
+                    assert!(matches!(dialog.stage, Stage::Form));
+                }
+            })
+            .expect("the window is open");
+        cx.run_until_parked();
+        assert_eq!(count(&target, "ORDERS"), 2, "nothing was emptied or added");
+
+        window
+            .update(cx, |dialog, _window, cx| {
+                dialog.targets[0].read_only = true;
+                dialog.targets[1].read_only = false;
+                dialog.mode = TransferMode::Insert;
+                assert_eq!(dialog.blocked(cx), None, "a read-only source is read");
+                dialog.start(cx);
+            })
+            .expect("the window is open");
+        drive(&window, cx);
+        assert_eq!(count(&target, "ORDERS"), 3);
     }
 
     /// "Empty the target table first" deletes nothing until it is told yes,
@@ -2059,16 +2135,19 @@ mod tests {
                         connection: ConnectionId(3),
                         name: SharedString::from("another"),
                         session: source.handle(),
+                        read_only: false,
                     },
                     TransferTarget {
                         connection: ConnectionId(1),
                         name: SharedString::from("source"),
                         session: source.handle(),
+                        read_only: false,
                     },
                     TransferTarget {
                         connection: ConnectionId(2),
                         name: SharedString::from("target"),
                         session: target.handle(),
+                        read_only: false,
                     },
                 ];
                 dialog.open(object("ORDERS"), session, candidates, cx);

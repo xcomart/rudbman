@@ -301,7 +301,7 @@ impl Workspace {
     }
 
     /// Every connection a transfer could write into: the open ones, in tab
-    /// order.
+    /// order, those with a read-only profile marked as such.
     pub(super) fn transfer_targets(&self) -> Vec<TransferTarget> {
         self.connections
             .iter()
@@ -317,6 +317,7 @@ impl Workspace {
                         SharedString::from(open.profile.name.clone())
                     },
                     session: connected.handle(),
+                    read_only: open.profile.read_only,
                 })
             })
             .collect()
