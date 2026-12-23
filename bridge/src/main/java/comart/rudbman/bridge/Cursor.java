@@ -36,6 +36,15 @@ public final class Cursor {
     private final Session session;
     private final Statement stmt;
     private final long handle;
+    private final long request;
+
+    /**
+     * Guards {@link #running}, so that a cancel meant for one call has returned
+     * before the call has: a late one would reach whatever the connection runs
+     * next.
+     */
+    private final Object cancelGuard = new Object();
+    private boolean running;
 
     private ResultSet rs;
     private int[] colTypes = new int[0];
@@ -51,10 +60,13 @@ public final class Cursor {
     /**
      * @param session owning session
      * @param stmt    the statement, not yet executed
+     * @param request the request it runs for, which a {@code CANCEL} may name;
+     *                0 for none
      */
-    Cursor(Session session, Statement stmt) {
+    Cursor(Session session, Statement stmt, long request) {
         this.session = session;
         this.stmt = stmt;
+        this.request = request;
         this.handle = Registry.put(this);
         session.addCursor(this);
     }
@@ -62,6 +74,11 @@ public final class Cursor {
     /** @return this cursor's registry handle. */
     public long handle() {
         return handle;
+    }
+
+    /** @return the request this cursor's statement runs for, 0 for none. */
+    long request() {
+        return request;
     }
 
     /** @return the owning session. */
@@ -207,6 +224,7 @@ public final class Cursor {
         }
 
         session.lock();
+        begin();
         try {
             ColumnWriter[] writers = newWriters(want);
             BatchWriter batch = new BatchWriter(writers);
@@ -222,6 +240,7 @@ public final class Cursor {
             }
             return batch.finish(last);
         } finally {
+            end();
             session.unlock();
         }
     }
@@ -242,6 +261,36 @@ public final class Cursor {
             return lobs.read(request);
         } finally {
             session.unlock();
+        }
+    }
+
+    /**
+     * Marks a driver call on this cursor as running, for {@link #cancelRunning}.
+     * Called with the session lock held: a cursor that only waits for it must
+     * not be canceled, since the cancel would reach the statement it waits for.
+     */
+    void begin() {
+        synchronized (cancelGuard) {
+            running = true;
+        }
+    }
+
+    /** Ends what {@link #begin} began. */
+    void end() {
+        synchronized (cancelGuard) {
+            running = false;
+        }
+    }
+
+    /**
+     * Cancels the call in progress on this cursor, and leaves one that has none
+     * alone - a grid's open cursor, say.
+     *
+     * @return {@code true} when a cancel was issued
+     */
+    boolean cancelRunning() {
+        synchronized (cancelGuard) {
+            return running && cancel();
         }
     }
 

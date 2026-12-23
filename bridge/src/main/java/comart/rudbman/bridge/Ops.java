@@ -19,7 +19,10 @@ public final class Ops {
     public static final int SESSION_INFO = 0x04;
     /** {@code handle} session, {@code req} JSON {@code {kind, ...}}. */
     public static final int DESCRIBE = 0x10;
-    /** {@code handle} session, {@code req} JSON statement spec. */
+    /**
+     * {@code handle} session, {@code arg} the request it runs for or 0,
+     * {@code req} JSON statement spec.
+     */
     public static final int EXECUTE = 0x20;
     /** {@code handle} cursor, {@code arg} max rows, {@code resp} RDB1 batch. */
     public static final int FETCH = 0x21;
@@ -27,7 +30,10 @@ public final class Ops {
     public static final int MORE_RESULTS = 0x22;
     /** {@code handle} cursor. */
     public static final int CLOSE_CURSOR = 0x23;
-    /** {@code handle} session. Arrives on a thread other than the worker. */
+    /**
+     * {@code handle} session, {@code arg} the request to cancel or 0 for every
+     * statement of the session. Arrives on a thread other than the worker.
+     */
     public static final int CANCEL = 0x24;
     /** {@code handle} cursor, {@code req} JSON {@code {id, offset, length}}. */
     public static final int LOB_READ = 0x25;

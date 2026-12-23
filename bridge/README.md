@@ -62,11 +62,11 @@ one after every call, clears it and reports it as a JNI error.
 | `0x03` | `PING` | session | — | — | JSON `{ok, elapsed_ms}` |
 | `0x04` | `SESSION_INFO` | session | — | — | JSON product / driver / capability facts |
 | `0x10` | `DESCRIBE` | session | — | JSON `{kind, …}` | JSON `{kind, items[]}` (`ddl`: `{kind, ddl, source}`) |
-| `0x20` | `EXECUTE` | session | — | JSON statement spec | JSON `{cursor, columns[], update_count, has_result_set, has_more}` |
+| `0x20` | `EXECUTE` | session | request, 0 = none | JSON statement spec | JSON `{cursor, columns[], update_count, has_result_set, has_more}` |
 | `0x21` | `FETCH` | cursor | max rows | — | binary `RDB1` batch |
 | `0x22` | `MORE_RESULTS` | cursor | — | — | JSON, same shape as `EXECUTE` |
 | `0x23` | `CLOSE_CURSOR` | cursor | — | — | — |
-| `0x24` | `CANCEL` | session | — | — | JSON `{canceled}` |
+| `0x24` | `CANCEL` | session | request, 0 = all | — | JSON `{canceled}` |
 | `0x25` | `LOB_READ` | cursor | — | JSON `{id, offset, length}` | binary |
 | `0x30` | `SET_AUTOCOMMIT` | session | 0/1 | — | — |
 | `0x31` | `COMMIT` | session | — | — | — |
@@ -662,6 +662,13 @@ The viewer displays up to 1 MiB; export and file replacement use the entire body
   interrupt. The cursor table is a `ConcurrentHashMap` for exactly this, and
   cursors are registered *before* the statement executes. `Statement.cancel()` is
   the one JDBC method documented as callable from another thread.
+- A session is shared by callers that must not cancel each other. `EXECUTE` takes
+  the number of the request it runs for in `arg`, and `CANCEL` with that number
+  reaches only that request's cursor, and only while a call on it is running. One
+  that arrives before the statement has started — it may be waiting for the lock a
+  job holds — is remembered, and the `EXECUTE` answers an `interrupted` error
+  instead of running. The caller never uses a number twice. `arg` 0 on either is
+  the whole session, as it was before requests had numbers.
 - Handles are never reused, so a stale handle is always reported as a stale
   handle and never mistaken for a live object.
 - A job runs on its own daemon thread and takes the session's connection lock for

@@ -12,6 +12,7 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.Map;
 import java.util.Properties;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
@@ -39,6 +40,9 @@ public final class Session implements AutoCloseable {
 
     private static final Logger LOG = Logger.getLogger(Session.class.getName());
 
+    /** How often a request waiting for the connection looks whether it was canceled. */
+    private static final long CANCEL_CHECK_MS = 50;
+
     private final Connection conn;
     private final Loaders.Lease lease;
     private final ReentrantLock connLock = new ReentrantLock();
@@ -64,6 +68,14 @@ public final class Session implements AutoCloseable {
      * mean waiting for the very statement it is trying to abort.
      */
     private final ConcurrentHashMap<Long, Cursor> cursors = new ConcurrentHashMap<>();
+
+    /**
+     * Requests canceled while their {@code EXECUTE} had yet to start, which is
+     * where it looks before it does. One left behind by a cancel that lost the
+     * race with the end of its statement is harmless: no request is ever sent
+     * under the same number twice.
+     */
+    private final Set<Long> canceledRequests = ConcurrentHashMap.newKeySet();
 
     private volatile boolean closed;
     private volatile String unusableReason;
@@ -364,6 +376,54 @@ public final class Session implements AutoCloseable {
         }
     }
 
+    /**
+     * Acquires the connection lock for a request, giving up as soon as it is
+     * canceled: a job may hold the lock for as long as its table takes.
+     *
+     * @param request the request, 0 for one that cannot be canceled by itself
+     */
+    void lockFor(long request) {
+        if (request == 0) {
+            lock();
+            return;
+        }
+        ensureUsable();
+        try {
+            while (!connLock.tryLock(CANCEL_CHECK_MS, TimeUnit.MILLISECONDS)) {
+                ensureNotCanceled(request);
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new BridgeException("interrupted", "interrupted while waiting for the connection", e);
+        }
+        try {
+            ensureUsable();
+        } catch (RuntimeException e) {
+            connLock.unlock();
+            throw e;
+        }
+    }
+
+    /**
+     * Throws when {@code request} was canceled before its statement started.
+     *
+     * @param request the request about to run, 0 for none
+     */
+    void ensureNotCanceled(long request) {
+        if (canceledRequests.remove(request)) {
+            throw new BridgeException("interrupted", "the statement was canceled before it started");
+        }
+    }
+
+    /**
+     * Drops the note of a cancel once the {@code EXECUTE} it was for is over.
+     *
+     * @param request the request that ran, 0 for none
+     */
+    void forgetCanceled(long request) {
+        canceledRequests.remove(request);
+    }
+
     /** Acquires the lock for resource cleanup, including on a poisoned session. */
     void lockForCleanup() {
         connLock.lock();
@@ -429,6 +489,28 @@ public final class Session implements AutoCloseable {
         int n = 0;
         for (Cursor c : cursors.values()) {
             if (c.cancel()) {
+                n++;
+            }
+        }
+        return n;
+    }
+
+    /**
+     * Cancels what one request is running on this session and nothing else, or
+     * keeps its {@code EXECUTE} from starting when that is still to come.
+     *
+     * <p>Takes no lock, as {@link #cancel()} does not.
+     *
+     * @param request the request, as its {@code EXECUTE} named it
+     * @return the number of statements a cancel was issued for
+     */
+    public int cancel(long request) {
+        // Noted before the cursors are looked at: an EXECUTE registers its
+        // cursor first and looks here second, so one of the two sees the other.
+        canceledRequests.add(request);
+        int n = 0;
+        for (Cursor c : cursors.values()) {
+            if (c.request() == request && c.cancelRunning()) {
                 n++;
             }
         }

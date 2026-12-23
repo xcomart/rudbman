@@ -62,6 +62,11 @@ pub enum Error {
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
 
+    /// The caller's [`CancelToken`](crate::CancelToken) was stopped before the
+    /// statement started, so it did not run.
+    #[error("the statement was canceled before it started")]
+    Canceled,
+
     /// The session's worker thread has stopped, so no further command can be
     /// run on that connection.
     #[error("the session worker thread is gone; the session is no longer usable")]

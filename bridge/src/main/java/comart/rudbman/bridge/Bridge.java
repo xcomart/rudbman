@@ -42,7 +42,8 @@ public final class Bridge {
      * @param op     operation code, see {@link Ops}
      * @param handle session, cursor or job handle; 0 when the operation takes none
      * @param arg    integer argument for hot paths (the FETCH row limit, the
-     *               SET_AUTOCOMMIT flag), so those calls parse no JSON at all
+     *               SET_AUTOCOMMIT flag, the request EXECUTE runs for and
+     *               CANCEL is about), so those calls parse no JSON at all
      * @param req    request body as UTF-8 JSON, or {@code null}
      * @return the response envelope of architecture.md 4.5
      */
@@ -73,7 +74,7 @@ public final class Bridge {
             case Ops.DESCRIBE:
                 return Envelope.ok(Describe.run(Registry.session(handle), Json.request(req)));
             case Ops.EXECUTE:
-                return execute(handle, Json.request(req));
+                return execute(handle, arg, Json.request(req));
             case Ops.FETCH:
                 return Envelope.ok(Registry.cursor(handle).fetch(arg));
             case Ops.MORE_RESULTS:
@@ -82,7 +83,7 @@ public final class Bridge {
                 Registry.cursor(handle).close();
                 return Envelope.ok();
             case Ops.CANCEL:
-                return cancel(handle);
+                return cancel(handle, arg);
             case Ops.SET_AUTOCOMMIT:
                 return setAutoCommit(handle, arg != 0);
             case Ops.COMMIT:
@@ -147,7 +148,7 @@ public final class Bridge {
         return Envelope.ok(o);
     }
 
-    private static byte[] execute(long handle, JsonObject req) throws SQLException {
+    private static byte[] execute(long handle, long request, JsonObject req) throws SQLException {
         Session s = Registry.session(handle);
         String sql = Json.str(req, "sql");
         if (sql == null || sql.isEmpty()) {
@@ -159,7 +160,7 @@ public final class Bridge {
         int timeout = Json.i32(req, "timeout_s", 0);
         boolean serverCursor = Json.bool(req, "server_cursor", false);
 
-        s.lock();
+        s.lockFor(request);
         Cursor cursor = null;
         Params bindings = new Params();
         try {
@@ -177,7 +178,7 @@ public final class Bridge {
                 stmt = conn.createStatement();
             }
             // Own the statement before binding, so an invalid parameter also closes it.
-            cursor = new Cursor(s, stmt);
+            cursor = new Cursor(s, stmt, request);
             if (prepared) bindings.bind((PreparedStatement) stmt, params);
             if (fetchSize > 0) {
                 stmt.setFetchSize(fetchSize);
@@ -192,8 +193,16 @@ public final class Bridge {
             // Registered before execute so that a CANCEL arriving mid-statement
             // finds the statement. This is the whole reason the cursor table is
             // concurrent.
-            boolean isRs = prepared ? ((PreparedStatement) stmt).execute() : stmt.execute(sql);
-            cursor.afterExecute(isRs);
+            cursor.begin();
+            try {
+                // Asked once the cursor can be found: a CANCEL either sees it
+                // running or was remembered before this line.
+                s.ensureNotCanceled(request);
+                boolean isRs = prepared ? ((PreparedStatement) stmt).execute() : stmt.execute(sql);
+                cursor.afterExecute(isRs);
+            } finally {
+                cursor.end();
+            }
             return Envelope.ok(cursor.describe());
         } catch (Throwable t) {
             if (cursor != null) {
@@ -202,6 +211,7 @@ public final class Bridge {
             throw t;
         } finally {
             bindings.close();
+            s.forgetCanceled(request);
             s.unlock();
         }
     }
@@ -232,19 +242,21 @@ public final class Bridge {
     private static byte[] moreResults(long handle) throws SQLException {
         Cursor c = Registry.cursor(handle);
         c.session().lock();
+        c.begin();
         try {
             return Envelope.ok(c.moreResults());
         } finally {
+            c.end();
             c.session().unlock();
         }
     }
 
-    private static byte[] cancel(long handle) {
+    private static byte[] cancel(long handle, long request) {
         // Deliberately takes no lock: the worker thread is holding it inside the
         // very statement this call is meant to interrupt.
         Session s = Registry.session(handle);
         JsonObject o = new JsonObject();
-        o.addProperty("canceled", s.cancel());
+        o.addProperty("canceled", request == 0 ? s.cancel() : s.cancel(request));
         return Envelope.ok(o);
     }
 

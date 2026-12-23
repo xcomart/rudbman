@@ -331,7 +331,12 @@ Java: session object (one Connection + a child ClassLoader)
   build a thread structure every time.
 - **Cancellation is the one exception**: `CANCEL` has to arrive on another
   thread while the worker is blocked. The cancellation path attaches and
-  detaches per call — it is a rare event.
+  detaches per call — it is a rare event. The panes of a connection share its
+  session, so each run of a query tab and each load of a data tab takes a
+  `CancelToken` of its own: its number travels in `arg` with `EXECUTE` and
+  `CANCEL`, and a cancel stops that run's statement and no other pane's. Once
+  the token is stopped nothing more starts under it — neither a statement still
+  waiting behind another pane's nor the rest of a script.
 - The UI awaits worker replies via `cx.background_spawn`. The UI thread never
   blocks.
 - A worker thread panic kills the session but not the process. JNI calls happen
@@ -373,11 +378,11 @@ forever.
 | `0x03` | `PING` | session | — | — | JSON `{ok, elapsed_ms}` |
 | `0x04` | `SESSION_INFO` | session | — | — | JSON DB product, version, feature flags |
 | `0x10` | `DESCRIBE` | session | — | JSON `{kind, …}` | JSON |
-| `0x20` | `EXECUTE` | session | — | JSON `{sql, params, fetch_size, max_rows, timeout_s, server_cursor}` | JSON `{cursor, columns[], update_count, has_result_set, has_more}` |
+| `0x20` | `EXECUTE` | session | request, 0 = none | JSON `{sql, params, fetch_size, max_rows, timeout_s, server_cursor}` | JSON `{cursor, columns[], update_count, has_result_set, has_more}` |
 | `0x21` | `FETCH` | cursor | max rows | — | **binary batch** (§4.6) |
 | `0x22` | `MORE_RESULTS` | cursor | — | — | JSON, same shape as `EXECUTE` |
 | `0x23` | `CLOSE_CURSOR` | cursor | — | — | — |
-| `0x24` | `CANCEL` | session | — | — | JSON `{canceled}` |
+| `0x24` | `CANCEL` | session | request, 0 = all | — | JSON `{canceled}` |
 | `0x25` | `LOB_READ` | cursor | — | JSON `{id, offset, length}` | binary |
 | `0x30` | `SET_AUTOCOMMIT` | session | 0/1 | — | — |
 | `0x31` | `COMMIT` | session | — | — | — |

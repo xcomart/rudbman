@@ -94,7 +94,7 @@ impl QueryPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((session, generation)) = self.begin_run(sort_base, cx) else {
+        let Some((session, generation, token)) = self.begin_run(sort_base, cx) else {
             return;
         };
 
@@ -146,10 +146,12 @@ impl QueryPane {
                 let outcome = cx
                     .background_spawn({
                         let session = session.clone();
+                        let token = token.clone();
                         async move {
                             let started = Instant::now();
                             let outcome = execute(
                                 &session,
+                                &token,
                                 sql,
                                 Statement {
                                     effect,
@@ -189,15 +191,15 @@ impl QueryPane {
     /// Clears the last run away and starts the next one: takes the next
     /// generation, marks the pane running and starts its elapsed clock.
     ///
-    /// Answers the session to run on and the generation every delivery of
-    /// the run will carry, or `None` — having said why — when there is
-    /// nothing to run on. Shared by [`QueryPane::start`] and the plan
+    /// Answers the session to run on, the generation every delivery of the run
+    /// will carry and the token its statements go out under, or `None` —
+    /// having said why — when there is nothing to run on. Shared by [`QueryPane::start`] and the plan
     /// [`QueryPane::explain`] reads, which differ only in what they send.
     pub(super) fn begin_run(
         &mut self,
         sort_base: Option<String>,
         cx: &mut Context<Self>,
-    ) -> Option<(SessionHandle, u64)> {
+    ) -> Option<(SessionHandle, u64, CancelToken)> {
         if self.transaction.is_some() {
             return None;
         }
@@ -243,10 +245,11 @@ impl QueryPane {
         // Whatever the editor's events left for this run; a sort round trip
         // and an apply's re-run leave nothing, and the spans then go unused.
         self.active_spans = (std::mem::take(&mut self.run_spans), self.edits);
+        let token = session.session().cancel_token();
         self.run = RunState::Running(Box::new(Running {
             generation,
             started: Instant::now(),
-            canceller: session.session().canceller(),
+            canceller: token.clone(),
             canceling: false,
         }));
 
@@ -275,7 +278,7 @@ impl QueryPane {
         })
         .detach();
 
-        Some((session, generation))
+        Some((session, generation, token))
     }
 
     /// Records what one statement produced. Answers whether the run goes on.
@@ -319,7 +322,12 @@ impl QueryPane {
                 true
             }
             Err(error) => {
-                let error = QueryError::new(error);
+                let mut error = QueryError::new(error);
+                if matches!(&self.run, RunState::Running(running) if running.canceling) {
+                    // Not every driver ends a canceled statement in a
+                    // `SQLSTATE` that says so.
+                    error.kind = BridgeErrorKind::Interrupted;
+                }
                 if self.recording {
                     let outcome = if error.is_canceled() {
                         HistoryOutcome::Canceled
@@ -502,7 +510,9 @@ impl QueryPane {
         }
     }
 
-    /// Asks the driver to abandon whatever is running.
+    /// Stops the run: the driver is asked to abandon the statement in flight,
+    /// and none after it starts — nor does this one, while it still waits for
+    /// the session behind another pane's.
     pub(super) fn cancel(&mut self, cx: &mut Context<Self>) {
         let RunState::Running(running) = &mut self.run else {
             return;
@@ -512,9 +522,11 @@ impl QueryPane {
         }
         running.canceling = true;
         let canceller = running.canceller.clone();
-        // On a thread of its own: `Canceller::cancel` attaches to the JVM and
-        // blocks, and the thread it must not block is the one drawing the
-        // button that was just pressed.
+        // At once, so that a run between two statements goes no further. What is
+        // already with the driver is interrupted on a thread of its own:
+        // `CancelToken::cancel` attaches to the JVM and blocks, and the thread it
+        // must not block is the one drawing the button that was just pressed.
+        canceller.stop();
         cx.background_spawn(async move {
             if let Err(error) = canceller.cancel() {
                 log::warn!("canceling the statement failed: {error}");
@@ -560,9 +572,10 @@ fn history_outcome(executed: &Executed) -> HistoryOutcome {
 /// a server cursor when `server_cursor` says it is one
 /// ([`statements::server_cursor_read`]), since that cursor shares the session
 /// with everything else. Either way the statement runs under `timeout_s`,
-/// Settings → *Statement timeout*, `0` for none.
+/// Settings → *Statement timeout*, `0` for none, and under `token`, the run's.
 fn execute(
     session: &SessionHandle,
+    token: &CancelToken,
     sql: String,
     statement: Statement<'_>,
     fetch_rows: u32,
@@ -575,14 +588,15 @@ fn execute(
         writer,
     } = statement;
     let started = Instant::now();
-    if effect == Effect::Opens {
+    // Not for a write the run was stopped before, which is not going out.
+    if effect == Effect::Opens && !token.is_stopped() {
         match writer {
             Some(writer) => session.mark_uncommitted_by(writer),
             None => session.mark_uncommitted(),
         }
     }
     let (steps, more) = match pager {
-        Some(pager) => match pager.read(session.session(), 0)? {
+        Some(pager) => match pager.read(session.session(), 0, Some(token))? {
             Some((step, more)) => (vec![step], more),
             // No result set from a `SELECT`: nothing to show but that it ran.
             None => (vec![Step::Message { update_count: 0 }], None),
@@ -592,12 +606,13 @@ fn execute(
                 .with_fetch_size(fetch_rows)
                 .with_timeout_s(timeout_s)
                 .with_server_cursor(server_cursor);
-            let mut cursor = session.session().execute(&spec)?;
+            let mut cursor = session.session().execute_with(&spec, Some(token))?;
             if effect == Effect::Ends {
                 session.clear_uncommitted();
             }
             let mut steps = Vec::new();
             let pageable = advance(&mut cursor, true, fetch_rows, &mut steps)?;
+            cursor.detach();
             // A cursor that cannot be paged is dropped here, which closes it;
             // `then_some` is what does the dropping.
             (steps, pageable.then_some(More::Cursor(cursor)))
