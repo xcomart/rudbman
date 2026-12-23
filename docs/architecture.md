@@ -305,7 +305,8 @@ JVM options (fixed):
 -Xrs                      # Keeps the JVM from intercepting SIGINT/SIGTERM handlers.
                           # Without it, Ctrl-C and closing the window get swallowed.
 -Xss2m                    # Deep stacks in some drivers, Oracle above all
--XX:+UseSerialGC          # A desktop tool's heap is small. Parallel GC threads are waste
+-XX:+UseSerialGC          # A desktop tool's heap is small. Parallel GC threads are waste.
+                          # Left out when the user's extra arguments name a collector
 -Duser.language / -Duser.country   # Match the app locale so driver error messages match
 ```
 
