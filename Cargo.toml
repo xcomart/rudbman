@@ -49,7 +49,7 @@ gpui_macos = { git = "https://github.com/xcomart/rugpui", rev = "77425031d7694f6
 gpui_windows = { git = "https://github.com/xcomart/rugpui", rev = "77425031d7694f63ec6a2c6d8ed0fcf3e0de0c9a" }
 
 [workspace.package]
-version = "0.3.13"
+version = "0.3.14"
 edition = "2024"
 license = "MIT"
 authors = ["rudbman contributors"]
@@ -57,9 +57,9 @@ repository = "https://github.com/xcomart/rudbman"
 
 [workspace.dependencies]
 # Shared database infrastructure; keep all three crates on the same revision.
-rudbkit-core = { git = "https://github.com/xcomart/rudbkit", rev = "07b34c794b439225f23847eb1c02df9e37974ab2" }
-rudbkit-ssh = { git = "https://github.com/xcomart/rudbkit", rev = "07b34c794b439225f23847eb1c02df9e37974ab2" }
-rudbkit-jdbc = { git = "https://github.com/xcomart/rudbkit", rev = "07b34c794b439225f23847eb1c02df9e37974ab2" }
+rudbkit-core = { git = "https://github.com/xcomart/rudbkit", rev = "89df9b2e76c9c867fb463145e93f6d2e2034c575" }
+rudbkit-ssh = { git = "https://github.com/xcomart/rudbkit", rev = "89df9b2e76c9c867fb463145e93f6d2e2034c575" }
+rudbkit-jdbc = { git = "https://github.com/xcomart/rudbkit", rev = "89df9b2e76c9c867fb463145e93f6d2e2034c575" }
 
 # --- shared utilities ---
 anyhow = "1"
