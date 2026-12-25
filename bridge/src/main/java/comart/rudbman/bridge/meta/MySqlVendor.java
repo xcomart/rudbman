@@ -10,6 +10,7 @@ import java.sql.Types;
 import java.sql.ResultSet;
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -286,6 +287,71 @@ class MySqlVendor extends Vendor {
         } catch (SQLException e) {
             LOG.log(Level.FINE, "no sql_mode for " + name, e);
             return null;
+        }
+    }
+
+    /** Names a server: a connection's id means nothing on another one. */
+    private static final String SERVER = "CONCAT_WS(' ', @@hostname, @@port, @@server_id)";
+
+    /**
+     * The rows come one after the other as the query finds them, and the
+     * connection does nothing else until the last: Connector/J, which streams
+     * at the smallest of all fetch sizes and at no other, refuses a second
+     * statement; MariaDB's driver, which streams at any, reads the rest into
+     * the heap for it. Closing the result reads the rest as well.
+     */
+    @Override
+    public Streaming streaming(Connection conn, int rows) {
+        boolean connectorJ = false;
+        try {
+            String driver = conn.getMetaData().getDriverName();
+            connectorJ = driver != null && driver.startsWith("MySQL Connector");
+        } catch (SQLException e) {
+            LOG.log(Level.FINE, "no driver name", e);
+        }
+        ReadStop stop = Attempt.<ReadStop>run(conn, "CONNECTION_ID()", st -> {
+            try (ResultSet rs = st.executeQuery("SELECT CONNECTION_ID(), " + SERVER)) {
+                rs.next();
+                return killQuery(rs.getLong(1), rs.getString(2));
+            }
+        }, null);
+        return new Streaming(connectorJ ? Integer.MIN_VALUE : rows, false, true, true, stop);
+    }
+
+    private static ReadStop killQuery(long id, String server) {
+        return second -> {
+            try (Statement st = second.get().createStatement()) {
+                try (ResultSet rs = st.executeQuery("SELECT " + SERVER)) {
+                    rs.next();
+                    if (!server.equals(rs.getString(1))) {
+                        throw new SQLException("connected to another server, " + rs.getString(1)
+                                + " and not " + server);
+                    }
+                }
+                st.execute("KILL QUERY " + id);
+            }
+        };
+    }
+
+    /**
+     * By the database, which Connector/J does not see a {@code USE} change,
+     * the mode, which decides what a double quote means, and the time zone,
+     * which decides what a {@code TIMESTAMP} reads.
+     */
+    @Override
+    public void follow(Connection session, Connection other) throws SQLException {
+        try (Statement st = session.createStatement();
+             ResultSet rs = st.executeQuery(
+                     "SELECT DATABASE(), @@SESSION.sql_mode, @@SESSION.time_zone");
+             PreparedStatement ps = other.prepareStatement(
+                     "SET SESSION sql_mode = ?, SESSION time_zone = ?")) {
+            rs.next();
+            if (rs.getString(1) != null) {
+                other.setCatalog(rs.getString(1));
+            }
+            ps.setString(1, rs.getString(2));
+            ps.setString(2, rs.getString(3));
+            ps.execute();
         }
     }
 

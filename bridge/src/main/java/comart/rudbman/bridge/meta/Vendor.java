@@ -1016,6 +1016,82 @@ public abstract class Vendor {
         return RowFence.NONE;
     }
 
+    // ------------------------------------------------------------ large reads
+
+    /**
+     * How a result larger than the heap is read, which every driver has its
+     * own conditions for: one whose conditions are not met reads the result
+     * whole, and says nothing.
+     *
+     * @param fetchSize     what {@link java.sql.Statement#setFetchSize} is given
+     * @param inTransaction whether auto-commit has to be off for it
+     * @param exclusive     whether the connection has to be left alone until
+     *                      the rows are read: no other statement, or no commit
+     * @param drains        whether closing the result reads what is left of it
+     * @param stop          what stops the query, {@code null} where
+     *                      {@link java.sql.Statement#cancel} does at any time
+     */
+    public record Streaming(int fetchSize, boolean inTransaction, boolean exclusive,
+                            boolean drains, ReadStop stop) {
+    }
+
+    /**
+     * Stops a query whose rows a connection is still sending. Several drivers
+     * take {@code Statement.cancel} for a statement being executed and ignore
+     * it once {@code executeQuery} has returned.
+     */
+    @FunctionalInterface
+    public interface ReadStop {
+        /**
+         * Called from any thread, and over again until the read has ended.
+         *
+         * @param second opens a second connection, as the same user, or hands
+         *               out the one it opened before
+         * @throws SQLException if the server cannot be told
+         */
+        void send(Second second) throws SQLException;
+    }
+
+    /** A second connection, opened when it is asked for. */
+    @FunctionalInterface
+    public interface Second {
+        /**
+         * @return the connection, closed by whoever hands it out
+         * @throws SQLException if it cannot be opened
+         */
+        Connection get() throws SQLException;
+    }
+
+    /**
+     * @param conn the connection the result will be read from, with none open
+     * @param rows the rows to ask for per round trip
+     * @return how its driver is made to stream; by default, by the fetch size
+     */
+    public Streaming streaming(Connection conn, int rows) {
+        return new Streaming(rows, false, false, false, null);
+    }
+
+    /**
+     * Has a second connection understand a query as the first does by now,
+     * whatever the user has pointed that one at since it was opened. Asked for
+     * a read that is {@linkplain Streaming#exclusive exclusive} and has to be
+     * made beside its session.
+     *
+     * @param session the session's connection
+     * @param other   the second one, just opened
+     * @throws SQLException if {@code other} cannot be set up
+     */
+    public void follow(Connection session, Connection other) throws SQLException {
+        String catalog = session.getCatalog();
+        if (catalog != null && !catalog.equals(other.getCatalog())) {
+            other.setCatalog(catalog);
+        }
+        String schema = session.getSchema();
+        if (schema != null && !schema.equals(other.getSchema())) {
+            other.setSchema(schema);
+        }
+    }
+
     // ---------------------------------------------------------------- extract
 
     /**

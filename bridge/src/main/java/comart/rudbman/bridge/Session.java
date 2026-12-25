@@ -12,6 +12,7 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.Map;
 import java.util.Properties;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
@@ -39,7 +40,13 @@ public final class Session implements AutoCloseable {
 
     private static final Logger LOG = Logger.getLogger(Session.class.getName());
 
+    /** How often a request waiting for the connection looks whether it was canceled. */
+    private static final long CANCEL_CHECK_MS = 50;
+
     private final Connection conn;
+    private final Driver driver;
+    /** What {@link #conn} was opened with, the password included. */
+    private final Properties props;
     private final Loaders.Lease lease;
     private final ReentrantLock connLock = new ReentrantLock();
     private final String keepAliveQuery;
@@ -47,6 +54,7 @@ public final class Session implements AutoCloseable {
     private final String driverClass;
     private final String tableCommentsSql;
     private final String columnCommentsSql;
+    private final boolean readOnly;
 
     /** Attached after construction, because the timer task needs the session. */
     private ScheduledExecutorService keepAliveExec;
@@ -64,19 +72,31 @@ public final class Session implements AutoCloseable {
      */
     private final ConcurrentHashMap<Long, Cursor> cursors = new ConcurrentHashMap<>();
 
+    /**
+     * Requests canceled while their {@code EXECUTE} had yet to start, which is
+     * where it looks before it does. One left behind by a cancel that lost the
+     * race with the end of its statement is harmless: no request is ever sent
+     * under the same number twice.
+     */
+    private final Set<Long> canceledRequests = ConcurrentHashMap.newKeySet();
+
     private volatile boolean closed;
     private volatile String unusableReason;
     private volatile long handle;
 
-    private Session(Connection conn, Loaders.Lease lease, String url, String driverClass,
-                    String keepAliveQuery, String tableCommentsSql, String columnCommentsSql) {
+    private Session(Connection conn, Driver driver, Properties props, Loaders.Lease lease,
+                    String url, String driverClass, String keepAliveQuery,
+                    String tableCommentsSql, String columnCommentsSql, boolean readOnly) {
         this.conn = conn;
+        this.driver = driver;
+        this.props = props;
         this.lease = lease;
         this.url = url;
         this.driverClass = driverClass;
         this.keepAliveQuery = keepAliveQuery;
         this.tableCommentsSql = tableCommentsSql;
         this.columnCommentsSql = columnCommentsSql;
+        this.readOnly = readOnly;
     }
 
     /**
@@ -150,6 +170,10 @@ public final class Session implements AutoCloseable {
                 // A caller that wants the codes alone sets it to false.
                 props.putIfAbsent("retrieveMessagesFromServerOnGetMessage", "true");
             }
+            boolean readOnly = Json.bool(req, "read_only", false);
+            if (readOnly) {
+                openSqliteReadOnly(driverClass, props);
+            }
 
             conn = driver.connect(url, props);
             if (conn == null) {
@@ -164,7 +188,7 @@ public final class Session implements AutoCloseable {
             // `Dialect.of` answers with the profile.
             Profiles.attach(conn, req);
 
-            if (Json.bool(req, "read_only", false)) {
+            if (readOnly && !conn.isReadOnly()) {
                 conn.setReadOnly(true);
             }
             if (req.has("auto_commit")) {
@@ -183,8 +207,8 @@ public final class Session implements AutoCloseable {
                 }
             }
 
-            Session s = new Session(conn, lease, url, driverClass, kaQuery,
-                    sql(req, "table_comments_sql"), sql(req, "column_comments_sql"));
+            Session s = new Session(conn, driver, props, lease, url, driverClass, kaQuery,
+                    sql(req, "table_comments_sql"), sql(req, "column_comments_sql"), readOnly);
             s.handle = Registry.put(s);
             if (kaInterval > 0) {
                 try {
@@ -208,6 +232,23 @@ public final class Session implements AutoCloseable {
             }
             lease.release();
             throw t;
+        }
+    }
+
+    /**
+     * Has SQLite's driver open the file read-only, which is the only moment it
+     * can: once connected, its {@link Connection#setReadOnly} throws "Cannot
+     * change read-only flag after establishing a connection".
+     *
+     * <p>{@code open_mode} is SQLite's own flag set, and 1 is
+     * {@code SQLITE_OPEN_READONLY}. One the user set is left alone.
+     *
+     * @param driverClass the driver class name; any other driver's is ignored
+     * @param props       the connection properties to add to
+     */
+    static void openSqliteReadOnly(String driverClass, Properties props) {
+        if (driverClass.startsWith("org.sqlite.")) {
+            props.putIfAbsent("open_mode", "1");
         }
     }
 
@@ -313,10 +354,37 @@ public final class Session implements AutoCloseable {
     }
 
     /**
+     * @return whether this session was opened read-only. What was asked for
+     *         rather than {@link Connection#isReadOnly()}: several drivers take
+     *         {@code setReadOnly} as a hint and answer {@code false}
+     */
+    public boolean readOnly() {
+        return readOnly;
+    }
+
+    /**
      * @return the underlying connection; callers must hold {@link #lock()}
      */
     public Connection connection() {
         return conn;
+    }
+
+    /**
+     * Opens a second connection to where this one was opened to, as the same
+     * user, for what cannot share this one: a job that stops this one's query
+     * or that writes here while it reads. Needs no lock.
+     *
+     * @return a connection as the driver opens it, for the caller to close
+     *         before it lets go of the session
+     * @throws SQLException if the driver cannot connect
+     */
+    public Connection connectAgain() throws SQLException {
+        // A copy: what a driver does to the properties it is given is its own.
+        Connection again = driver.connect(url, (Properties) props.clone());
+        if (again == null) {
+            throw new SQLException("driver '" + driverClass + "' did not connect again");
+        }
+        return again;
     }
 
     /** Acquires the connection lock. */
@@ -329,6 +397,54 @@ public final class Session implements AutoCloseable {
             connLock.unlock();
             throw e;
         }
+    }
+
+    /**
+     * Acquires the connection lock for a request, giving up as soon as it is
+     * canceled: a job may hold the lock for as long as its table takes.
+     *
+     * @param request the request, 0 for one that cannot be canceled by itself
+     */
+    void lockFor(long request) {
+        if (request == 0) {
+            lock();
+            return;
+        }
+        ensureUsable();
+        try {
+            while (!connLock.tryLock(CANCEL_CHECK_MS, TimeUnit.MILLISECONDS)) {
+                ensureNotCanceled(request);
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new BridgeException("interrupted", "interrupted while waiting for the connection", e);
+        }
+        try {
+            ensureUsable();
+        } catch (RuntimeException e) {
+            connLock.unlock();
+            throw e;
+        }
+    }
+
+    /**
+     * Throws when {@code request} was canceled before its statement started.
+     *
+     * @param request the request about to run, 0 for none
+     */
+    void ensureNotCanceled(long request) {
+        if (canceledRequests.remove(request)) {
+            throw new BridgeException("interrupted", "the statement was canceled before it started");
+        }
+    }
+
+    /**
+     * Drops the note of a cancel once the {@code EXECUTE} it was for is over.
+     *
+     * @param request the request that ran, 0 for none
+     */
+    void forgetCanceled(long request) {
+        canceledRequests.remove(request);
     }
 
     /** Acquires the lock for resource cleanup, including on a poisoned session. */
@@ -396,6 +512,28 @@ public final class Session implements AutoCloseable {
         int n = 0;
         for (Cursor c : cursors.values()) {
             if (c.cancel()) {
+                n++;
+            }
+        }
+        return n;
+    }
+
+    /**
+     * Cancels what one request is running on this session and nothing else, or
+     * keeps its {@code EXECUTE} from starting when that is still to come.
+     *
+     * <p>Takes no lock, as {@link #cancel()} does not.
+     *
+     * @param request the request, as its {@code EXECUTE} named it
+     * @return the number of statements a cancel was issued for
+     */
+    public int cancel(long request) {
+        // Noted before the cursors are looked at: an EXECUTE registers its
+        // cursor first and looks here second, so one of the two sees the other.
+        canceledRequests.add(request);
+        int n = 0;
+        for (Cursor c : cursors.values()) {
+            if (c.request() == request && c.cancelRunning()) {
                 n++;
             }
         }

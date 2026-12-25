@@ -105,7 +105,7 @@ use gpui::{
 };
 use rudbman_core::{AppSettings, ConnectionProfile};
 use rudbman_jdbc::{
-    BridgeErrorKind, Canceller, ColumnInfo, Cursor, Error as JdbcError, StatementSpec,
+    BridgeErrorKind, CancelToken, ColumnInfo, Cursor, Error as JdbcError, StatementSpec,
 };
 use rudbman_sql::{
     Dialect, StatementAccess, ends_transaction, holds_procedural_block, split_statements,
@@ -199,6 +199,14 @@ pub struct QueryError {
 impl QueryError {
     /// Wraps whatever came back from the JNI layer.
     pub fn new(error: JdbcError) -> Self {
+        if matches!(error, JdbcError::Canceled) {
+            // Never sent, so there are no driver's words for it.
+            return Self {
+                message: ts!("query.hint_canceled"),
+                sql_state: None,
+                kind: BridgeErrorKind::Interrupted,
+            };
+        }
         let (sql_state, kind) = match &error {
             JdbcError::Bridge(bridge) => (
                 bridge
@@ -241,7 +249,8 @@ impl QueryError {
     /// A one-line suggestion, for the classes worth one.
     pub fn hint(&self) -> Option<SharedString> {
         if self.is_canceled() {
-            return Some(ts!("query.hint_canceled"));
+            let hint = ts!("query.hint_canceled");
+            return (hint != self.message).then_some(hint);
         }
         match self.sql_state_class() {
             // Syntax error or access rule violation: the two the class cannot
@@ -357,7 +366,8 @@ impl Pager {
         }
     }
 
-    /// Reads the page that starts `offset` rows in. **Blocks.**
+    /// Reads the page that starts `offset` rows in, under `token` when it is
+    /// part of a run. **Blocks.**
     ///
     /// Answers the page as a [`Step::Rows`] — `None` for a statement that,
     /// against expectation, produced no result set — and how to read on.
@@ -365,9 +375,10 @@ impl Pager {
         self,
         session: &rudbman_jdbc::Session,
         offset: u64,
+        token: Option<&CancelToken>,
     ) -> Result<Option<(Step, Option<More>)>, JdbcError> {
-        let Some(page) = read_page(session, &self.statement(offset), self.limit, self.timeout_s)?
-        else {
+        let sql = self.statement(offset);
+        let Some(page) = read_page(session, &sql, self.limit, self.timeout_s, token)? else {
             return Ok(None);
         };
         let complete = page.rows < self.limit as usize;
@@ -393,7 +404,7 @@ impl Pager {
         session: &rudbman_jdbc::Session,
         offset: u64,
     ) -> Result<(Paged, Option<More>), JdbcError> {
-        let (batch, complete, more) = match self.read(session, offset)? {
+        let (batch, complete, more) = match self.read(session, offset, None)? {
             Some((
                 Step::Rows {
                     batch, complete, ..
@@ -532,8 +543,9 @@ enum TransactionAction {
 struct Running {
     generation: u64,
     started: Instant,
-    /// Reaches the driver without queueing behind the statement it aborts.
-    canceller: Canceller,
+    /// Stops this run's statements and no other pane's, without queueing behind
+    /// the one it aborts.
+    canceller: CancelToken,
     /// Whether the cancel has been issued, so the button says so and cannot be
     /// pressed twice.
     canceling: bool,

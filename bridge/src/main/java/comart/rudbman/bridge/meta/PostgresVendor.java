@@ -1,7 +1,10 @@
 package comart.rudbman.bridge.meta;
 
+import java.lang.reflect.Method;
 import java.util.HashSet;
 import java.util.ArrayList;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.Set;
 import com.google.gson.JsonArray;
@@ -253,5 +256,76 @@ final class PostgresVendor extends Vendor {
             }
         }
         return out;
+    }
+
+    /**
+     * pgjdbc reads a result through a portal, a fetch size at a time, only
+     * inside a transaction - a commit closes the portal, so none may come
+     * while rows are left.
+     */
+    @Override
+    public Streaming streaming(Connection conn, int rows) {
+        String version = Attempt.<String>run(conn, "version()", st -> {
+            try (ResultSet rs = st.executeQuery("SELECT version()")) {
+                return rs.next() ? rs.getString(1) : null;
+            }
+        }, null);
+        if (version != null && version.startsWith("CockroachDB")) {
+            // Refuses any other statement while a portal has rows left, and
+            // pgjdbc sends one for a type it has not met yet. So all at once.
+            return new Streaming(0, false, false, false, null);
+        }
+        return new Streaming(rows, true, true, false, cancelQuery(conn));
+    }
+
+    /**
+     * pgjdbc's {@code Statement.cancel} knows the first of the round trips and
+     * ignores the others; {@code PGConnection.cancelQuery} sends the same
+     * request to the server at any time.
+     *
+     * @return {@code null} for a connection of another driver
+     */
+    private static ReadStop cancelQuery(Connection conn) {
+        Method cancel;
+        try {
+            cancel = conn.getClass().getMethod("cancelQuery");
+        } catch (NoSuchMethodException e) {
+            return null;
+        }
+        return second -> {
+            try {
+                cancel.invoke(conn);
+            } catch (ReflectiveOperationException e) {
+                throw new SQLException("cannot send a cancel request", e);
+            }
+        };
+    }
+
+    /** By the whole search path, of which JDBC knows the first schema only, the time zone and the role. */
+    @Override
+    public void follow(Connection session, Connection other) throws SQLException {
+        String[] at = Attempt.<String[]>run(session, "search_path", st -> {
+            try (ResultSet rs = st.executeQuery("SELECT pg_catalog.current_setting('search_path'),"
+                    + " pg_catalog.current_setting('TimeZone'),"
+                    + " pg_catalog.current_setting('role')")) {
+                rs.next();
+                return new String[]{rs.getString(1), rs.getString(2), rs.getString(3)};
+            }
+        }, null);
+        if (at == null) {
+            // A relation of PostgreSQL's that has no such settings.
+            super.follow(session, other);
+            return;
+        }
+        // The role last: it may not be entitled to the rest.
+        try (PreparedStatement ps = other.prepareStatement(
+                "SELECT pg_catalog.set_config('search_path', ?, false),"
+                        + " pg_catalog.set_config('TimeZone', ?, false),"
+                        + " pg_catalog.set_config('role', ?, false)")) {
+            for (int i = 0; i < at.length; i++) {
+                ps.setString(i + 1, at[i]);
+            }
+            ps.execute();
+        }
     }
 }

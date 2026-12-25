@@ -498,6 +498,157 @@ fn a_canceled_statement_says_so_and_leaves_the_session_working(cx: &mut TestAppC
     assert_eq!(column_zero(&window, 0, cx), ["42"]);
 }
 
+/// The token of the pane's run in flight, which is what its Cancel stops.
+fn run_token(window: &WindowHandle<QueryPane>, cx: &mut TestAppContext) -> CancelToken {
+    window
+        .update(cx, |pane, _window, _cx| match &pane.run {
+            RunState::Running(running) => running.canceller.clone(),
+            RunState::Idle => panic!("nothing is running"),
+        })
+        .expect("the window is open")
+}
+
+/// Two panes, one connection: the second one's statement waits for the first
+/// one's to end, and canceling it there neither ends the first nor lets the
+/// second run once its turn comes.
+#[gpui::test]
+fn a_cancel_while_another_pane_holds_the_session_stops_only_its_own_run(cx: &mut TestAppContext) {
+    let (connected, profile) = h2(
+        "cancel-queued",
+        &[
+            "create alias NAP for 'java.lang.Thread.sleep(long)'",
+            "create table W (ID int)",
+        ],
+    );
+    let window = pane(&connected, &profile, 500, cx);
+
+    // The other pane: two seconds of a statement that looks for a cancel every
+    // 128 rows. On a thread, since the test executor has only the one.
+    let other = connected.handle();
+    let busy = std::thread::spawn(move || {
+        other
+            .session()
+            .execute(&StatementSpec::new(
+                "select max(NAP(1)) from system_range(1, 2000)",
+            ))
+            .map(drop)
+    });
+    std::thread::sleep(Duration::from_millis(300));
+
+    window
+        .update(cx, |pane, window, cx| {
+            pane.request(vec!["insert into W values (1)".to_string()], window, cx);
+        })
+        .expect("the window is open");
+    let token = run_token(&window, cx);
+    let stopper = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        token.cancel()
+    });
+    cx.run_until_parked();
+
+    assert!(
+        !busy.is_finished(),
+        "the canceled run waited for the other pane's statement"
+    );
+    window
+        .update(cx, |pane, _window, _cx| {
+            let error = pane.error.as_ref().expect("a cancel is a failure here");
+            assert!(error.is_canceled(), "{error:?}");
+            assert_eq!(error.message, ts!("query.hint_canceled"));
+            assert_eq!(error.hint(), None, "the message already says it");
+            assert!(!pane.is_running(), "the run ended with the cancel");
+        })
+        .expect("the window is open");
+    stopper
+        .join()
+        .expect("the canceling thread finished")
+        .expect("cancel is answered");
+    busy.join()
+        .expect("the other pane's thread finished")
+        .expect("the other pane's statement was not canceled");
+
+    run(&window, "select count(*) from W", cx);
+    assert_eq!(column_zero(&window, 0, cx), ["0"], "the insert ran anyway");
+    connected.close().expect("close");
+}
+
+/// A cancel that lands between two statements of a script, where the driver
+/// has nothing to interrupt: the statement that finished keeps its result, and
+/// none after it is sent.
+#[gpui::test]
+fn a_cancel_between_two_statements_starts_no_further_one(cx: &mut TestAppContext) {
+    let (connected, mut profile) = h2(
+        "cancel-between",
+        &[
+            "create alias NAP for 'java.lang.Thread.sleep(long)'",
+            "create table W (ID int)",
+        ],
+    );
+    // Manual commit, for what the pane says of a write it never sent.
+    profile.auto_commit = false;
+    connected
+        .session()
+        .set_auto_commit(false)
+        .expect("manual commit");
+    let window = pane(&connected, &profile, 500, cx);
+    let script = [
+        "select NAP(100), 7 from system_range(1, 3)",
+        "insert into W values (1)",
+        "insert into W values (2)",
+    ];
+    window
+        .update(cx, |pane, window, cx| {
+            pane.request(script.map(str::to_string).to_vec(), window, cx);
+        })
+        .expect("the window is open");
+    // One step of the executor at a time, up to the first statement's answer:
+    // the second has not been handed to the background by then.
+    let answered = |cx: &mut TestAppContext| {
+        window
+            .update(cx, |pane, _window, _cx| !pane.results.is_empty())
+            .expect("the window is open")
+    };
+    while !answered(cx) {
+        assert!(cx.executor().tick(), "the first statement never answered");
+    }
+    window
+        .update(cx, |pane, _window, cx| {
+            assert!(pane.is_running(), "two statements are still to come");
+            pane.cancel(cx);
+            // Pressed again, as anyone would whose script kept running.
+            pane.cancel(cx);
+        })
+        .expect("the window is open");
+    cx.run_until_parked();
+
+    window
+        .update(cx, |pane, _window, cx| {
+            assert!(!pane.is_running(), "the run ended with the cancel");
+            let error = pane.error.as_ref().expect("a cancel is a failure here");
+            assert!(error.is_canceled(), "{error:?}");
+            let grid = pane.grid_at(0).read(cx).source().row_count();
+            assert_eq!(grid, 3, "the finished statement's rows are gone");
+            let log = pane.log_at(0);
+            assert_eq!(log.len(), 2, "one that ran and the one it stopped at");
+            assert!(log[1].failed);
+            assert!(
+                log[1].message.contains(ts!("query.hint_canceled").as_ref()),
+                "{}",
+                log[1].message
+            );
+        })
+        .expect("the window is open");
+    assert!(
+        !connected.handle().has_uncommitted(),
+        "a write that was never sent opened no transaction"
+    );
+
+    run(&window, "select count(*) from W", cx);
+    assert_eq!(column_zero(&window, 0, cx), ["0"], "the script went on");
+    connected.close().expect("close");
+}
+
 /// Settings → *Statement timeout* reaches the driver on both ways a statement
 /// is sent: a plain read goes a page at a time, and one with its own `LIMIT`
 /// keeps its cursor. Before the setting was wired up, both would have run

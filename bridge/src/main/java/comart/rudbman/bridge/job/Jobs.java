@@ -45,8 +45,9 @@ import java.util.logging.Logger;
  * <h2>Cancellation</h2>
  *
  * <p>{@code JOB_CANCEL} sets a flag and calls {@link Statement#cancel()} on
- * whatever statement is in flight, exactly as {@code CANCEL} does for a cursor,
- * and for the same reason it takes no lock: the thread being canceled is
+ * whatever statement is in flight, exactly as {@code CANCEL} does for a cursor -
+ * a {@link StreamingRead} has more to do on some products - and for the same
+ * reason it takes no lock: the thread being canceled is
  * holding it. The worker notices the flag at the next row or phase boundary and
  * finishes in state {@code canceled}. A job that writes a file writes it beside
  * the target and only moves it into place on success (see {@link OutputFile}),
@@ -241,7 +242,7 @@ public final class Jobs {
         private final long startedNanos = System.nanoTime();
 
         /**
-         * The statements a cancel has to interrupt, by slot. Each entry is
+         * What interrupts the statements a cancel has to, by slot. Each entry is
          * cleared as soon as its statement is done with, so that a cancel
          * arriving a moment late does not touch a closed statement.
          *
@@ -249,7 +250,7 @@ public final class Jobs {
          * set into a target batch: both statements are alive at the same time and
          * a cancel that only reached one of them would leave the other blocked.
          */
-        private final AtomicReferenceArray<Statement> inFlight =
+        private final AtomicReferenceArray<Interrupt> inFlight =
                 new AtomicReferenceArray<>(SLOTS);
 
         /** Errors collected so far, in the ERROR envelope's shape. */
@@ -415,31 +416,30 @@ public final class Jobs {
             T call() throws Exception;
         }
 
-        /**
-         * Publishes the statement a cancel should interrupt.
-         *
-         * <p>Called with the statement before it is executed and with
-         * {@code null} once it is closed. A cancel that arrived before this call
-         * is applied immediately, so that the window between "cancel requested"
-         * and "statement created" cannot swallow a cancel.
-         *
-         * @param stmt the statement, or {@code null} to clear
-         */
-        protected final void inFlight(Statement stmt) {
-            inFlight(SOURCE, stmt);
+        /** What makes a statement in flight end early, from another thread. */
+        @FunctionalInterface
+        protected interface Interrupt {
+            /** @throws SQLException if the driver refuses */
+            void send() throws SQLException;
         }
 
         /**
-         * Publishes one of the statements a cancel should interrupt.
+         * Publishes how a cancel should interrupt one of the statements in
+         * flight: {@link Statement#cancel()}, but for a {@link StreamingRead}.
          *
-         * @param slot {@link #SOURCE} or {@link #TARGET}; the two are
-         *             independent, so clearing one leaves the other armed
-         * @param stmt the statement, or {@code null} to clear
+         * <p>Called before the statement is executed and with {@code null} once
+         * it is closed. A cancel that arrived before this call is applied
+         * immediately, so that the window between "cancel requested" and
+         * "statement created" cannot swallow a cancel.
+         *
+         * @param slot      {@link #SOURCE} or {@link #TARGET}; the two are
+         *                  independent, so clearing one leaves the other armed
+         * @param interrupt what to do, or {@code null} to clear
          */
-        protected final void inFlight(int slot, Statement stmt) {
-            inFlight.set(slot, stmt);
-            if (stmt != null && cancelRequested) {
-                cancelStatement(stmt);
+        protected final void inFlight(int slot, Interrupt interrupt) {
+            inFlight.set(slot, interrupt);
+            if (interrupt != null && cancelRequested) {
+                send(interrupt);
             }
         }
 
@@ -462,19 +462,19 @@ public final class Jobs {
             return true;
         }
 
-        /** Issues {@link Statement#cancel()} on every statement still armed. */
+        /** Interrupts every statement still armed. */
         private void cancelInFlight() {
             for (int i = 0; i < SLOTS; i++) {
-                Statement stmt = inFlight.get(i);
-                if (stmt != null) {
-                    cancelStatement(stmt);
+                Interrupt interrupt = inFlight.get(i);
+                if (interrupt != null) {
+                    send(interrupt);
                 }
             }
         }
 
-        private static void cancelStatement(Statement stmt) {
+        private static void send(Interrupt interrupt) {
             try {
-                stmt.cancel();
+                interrupt.send();
             } catch (SQLException | RuntimeException e) {
                 // Not every driver supports cancel and a finished statement may
                 // reject it; the flag alone still stops the worker at the next

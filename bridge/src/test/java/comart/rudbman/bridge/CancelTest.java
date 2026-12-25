@@ -72,6 +72,84 @@ class CancelTest {
     }
 
     @Test
+    void aRequestIsCanceledWithoutTouchingTheOthers() throws Exception {
+        long session = H2.open(H2.freshUrl());
+        AtomicReference<Resp> result = new AtomicReference<>();
+        Thread worker = new Thread(() -> result.set(execute(session, 1, LONG_QUERY)), "rudbman-test-worker");
+        worker.setDaemon(true);
+        worker.start();
+
+        // Long enough for the statement to be running, by what the test above
+        // needs; and a cancel for another request finds nothing, however often.
+        for (int i = 0; i < 10; i++) {
+            Thread.sleep(100);
+            assertEquals(0, cancel(session, 2));
+        }
+        assertTrue(worker.isAlive(), "a cancel for request 2 ended request 1");
+        for (int i = 0; i < 150 && worker.isAlive(); i++) {
+            cancel(session, 1);
+            worker.join(100);
+        }
+        assertFalse(worker.isAlive(), "the canceled statement never returned");
+        assertFalse(result.get().ok);
+        H2.close(session);
+    }
+
+    @Test
+    void aCancelThatArrivesFirstKeepsTheStatementFromStarting() {
+        long session = H2.open(H2.freshUrl());
+        H2.exec(session, "create table t(id int)");
+
+        assertEquals(0, cancel(session, 7));
+        Resp refused = execute(session, 7, "insert into t values (1)");
+        assertFalse(refused.ok, "the canceled statement ran");
+        assertEquals("interrupted", refused.error().get("kind").getAsString());
+
+        // Remembered for that one request, not held against the next.
+        execute(session, 8, "insert into t values (2)").assertOk();
+        assertEquals(1, H2.query(session, "update t set id = 3").json().get("update_count").getAsInt());
+        H2.close(session);
+    }
+
+    /** A job holds the connection lock for as long as its table takes. */
+    @Test
+    void aStatementWaitingForTheConnectionIsCanceledWhileItWaits() throws Exception {
+        long session = H2.open(H2.freshUrl());
+        H2.exec(session, "create table t(id int)");
+        AtomicReference<Resp> result = new AtomicReference<>();
+        Thread worker = new Thread(() -> result.set(execute(session, 1, "insert into t values (1)")),
+                "rudbman-test-worker");
+        worker.setDaemon(true);
+
+        Session s = Registry.session(session);
+        s.lock();
+        try {
+            worker.start();
+            Thread.sleep(200);
+            cancel(session, 1);
+            worker.join(5_000);
+            assertFalse(worker.isAlive(), "the canceled statement still waits");
+        } finally {
+            s.unlock();
+        }
+        assertEquals("interrupted", result.get().error().get("kind").getAsString());
+        assertEquals(0, H2.query(session, "update t set id = 3").json().get("update_count").getAsInt());
+        H2.close(session);
+    }
+
+    /** Runs a statement for a request. */
+    private static Resp execute(long session, long request, String sql) {
+        JsonObject req = new JsonObject();
+        req.addProperty("sql", sql);
+        return H2.call(Ops.EXECUTE, session, request, req);
+    }
+
+    /** Cancels a request, and answers how many statements that reached. */
+    private static int cancel(long session, long request) {
+        return H2.call(Ops.CANCEL, session, request, null).json().get("canceled").getAsInt();
+    }
+
+    @Test
     void cancelOnAnIdleSessionIsHarmless() {
         long session = H2.open(H2.freshUrl());
         JsonObject o = H2.call(Ops.CANCEL, session, 0, null).json();

@@ -1094,6 +1094,18 @@ final class ProfileVendor extends Vendor {
         return line == null ? List.of() : List.of(line);
     }
 
+    // ------------------------------------------------------------ large reads
+
+    @Override
+    public Streaming streaming(Connection conn, int rows) {
+        return base.streaming(conn, rows);
+    }
+
+    @Override
+    public void follow(Connection session, Connection other) throws SQLException {
+        base.follow(session, other);
+    }
+
     // ---------------------------------------------------------------- extract
 
     @Override

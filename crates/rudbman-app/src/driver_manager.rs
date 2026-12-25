@@ -39,7 +39,7 @@
 //! one read rather than at the end of the transfer.
 
 use rugpui::SmoothScrollExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use futures::StreamExt;
@@ -284,6 +284,15 @@ struct Download {
 pub struct DriverManager {
     /// The store as it stands, including unsaved edits to the selected driver.
     store: DriverStore,
+    /// The store as it was last read or written, which is what tells the
+    /// definitions this dialog changed or removed from the ones it only shows.
+    base: DriverStore,
+    /// Why `drivers.json` could not be read when the manager opened, while
+    /// that still stands. Shown whenever nothing newer is.
+    load_error: Option<SharedString>,
+    /// The file read and written in place of the application's own, for a
+    /// test; `None` is the application's.
+    file: Option<PathBuf>,
     /// Id of the driver being edited, or `None` when the store is empty.
     selected: Option<String>,
     /// A download in flight, if any.
@@ -343,14 +352,19 @@ impl DriverManager {
     /// Builds the manager over the drivers on disk.
     ///
     /// A `drivers.json` that cannot be read is reported and the built-in
-    /// definitions are shown instead, so the manager is still the place the
-    /// problem can be fixed from.
+    /// definitions are shown instead. They are only shown: [`Self::write`]
+    /// leaves the file alone for as long as it cannot be read.
     pub fn new(cx: &mut Context<Self>) -> Self {
+        Self::over(None, cx)
+    }
+
+    /// The manager over `file`, or over the application's own.
+    fn over(file: Option<PathBuf>, cx: &mut Context<Self>) -> Self {
         let field = |cx: &mut Context<Self>, placeholder: SharedString, index: isize| {
             cx.new(move |cx| TextInput::new(cx).placeholder(placeholder).tab_index(index))
         };
 
-        let (store, status) = match DriverStore::load() {
+        let (store, load_error) = match load_drivers(file.as_deref()) {
             Ok(store) => (store, None),
             Err(error) => {
                 log::error!("could not read drivers.json: {error:#}");
@@ -365,12 +379,15 @@ impl DriverManager {
         // The placeholders are examples, and every one of them is a value a
         // driver actually uses; none of them is a word, so none is translated.
         let mut manager = Self {
+            base: store.clone(),
             store,
+            load_error,
+            file,
             selected,
             download: None,
             probe: None,
-            status_is_error: status.is_some(),
-            status,
+            status: None,
+            status_is_error: false,
             confirming: false,
             trusting: None,
             focus_handle: cx.focus_handle(),
@@ -548,32 +565,73 @@ impl DriverManager {
         let Some(id) = self.selected.clone() else {
             return;
         };
+        self.collect(cx);
+        let kept = self.store.clone();
         self.store.remove(&id);
-        self.selected = self.store.drivers().first().map(|driver| driver.id.clone());
-        self.fill_form(cx);
-        self.persist(cx);
+        if !self.write(cx) {
+            // Still in the file, so still in the list.
+            self.store = kept;
+        }
         cx.notify();
     }
 
-    /// Writes `drivers.json` and tells the connection dialog to re-read it.
-    fn persist(&mut self, cx: &mut Context<Self>) {
+    /// Reads the form, writes `drivers.json` and tells the connection dialog
+    /// to re-read it. Answers whether the file was written; when it was not,
+    /// the reason is under the form.
+    fn persist(&mut self, cx: &mut Context<Self>) -> bool {
         self.collect(cx);
-        if let Err(error) = self.store.save() {
-            log::error!("could not write drivers.json: {error:#}");
-            self.report(
-                ts!("driver.save_failed", error = format!("{error:#}")),
-                true,
-                cx,
+        self.write(cx)
+    }
+
+    /// [`Self::persist`] once the form has been read.
+    ///
+    /// The manager's list was read when it opened, and another window may have
+    /// written the file since; saving the list would undo that, and saving it
+    /// after the read failed would replace every definition with the built-ins
+    /// on screen. So the file is read again and only what was changed here is
+    /// applied to it. One that cannot be read is left exactly as it is.
+    fn write(&mut self, cx: &mut Context<Self>) -> bool {
+        let written = load_drivers(self.file.as_deref()).and_then(|mut store| {
+            let selected = apply_edits(
+                &mut store,
+                &self.base,
+                &self.store,
+                self.selected.as_deref(),
             );
-            return;
+            match &self.file {
+                Some(path) => store.save_to(path)?,
+                None => store.save()?,
+            }
+            Ok((store, selected))
+        });
+        let (store, selected) = match written {
+            Ok(written) => written,
+            Err(error) => {
+                log::error!("drivers.json was not changed: {error:#}");
+                self.report(
+                    ts!("driver.save_failed", error = format!("{error:#}")),
+                    true,
+                    cx,
+                );
+                return false;
+            }
+        };
+        let shown = self.current().cloned();
+        self.base = store.clone();
+        self.store = store;
+        self.load_error = None;
+        self.selected =
+            selected.or_else(|| self.store.drivers().first().map(|driver| driver.id.clone()));
+        if self.current() != shown.as_ref() {
+            self.fill_form(cx);
         }
         cx.emit(DriverManagerEvent::Changed);
+        true
     }
 
     /// Saves and closes.
     fn save(&mut self, cx: &mut Context<Self>) {
-        self.persist(cx);
-        if !self.status_is_error {
+        if self.persist(cx) {
             cx.emit(DriverManagerEvent::Dismissed);
         }
     }
@@ -621,12 +679,14 @@ impl DriverManager {
     /// Order is part of the identity of the loader the bridge caches: when two
     /// JARs carry the same class, the first one wins, so appending rather than
     /// sorting is what keeps a user-chosen precedence.
-    fn install_jars(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+    ///
+    /// Answers whether they are on it in `drivers.json` too.
+    fn install_jars(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) -> bool {
         let Some(id) = self.selected.clone() else {
-            return;
+            return false;
         };
         let Some(mut driver) = self.store.get(&id).cloned() else {
-            return;
+            return false;
         };
         for path in paths {
             if !driver.jars.contains(&path) {
@@ -635,8 +695,8 @@ impl DriverManager {
         }
         self.store.upsert(driver);
         self.status = None;
-        self.persist(cx);
         cx.notify();
+        self.persist(cx)
     }
 
     /// Drops one JAR from the selected driver's class path.
@@ -738,8 +798,9 @@ impl DriverManager {
         match outcome {
             Ok(path) => {
                 let name = file_name_of(&path);
-                self.install_jars(vec![path], cx);
-                self.report(ts!("driver.downloaded", file = name), false, cx);
+                if self.install_jars(vec![path], cx) {
+                    self.report(ts!("driver.downloaded", file = name), false, cx);
+                }
             }
             // A canceled download is a thing the user did, not a failure, so it
             // is reported in the neutral color.
@@ -2060,10 +2121,15 @@ impl DriverManager {
         let this = cx.entity();
         let has_selection = self.selected.is_some();
 
-        let status = self.status.clone().map(|message| {
+        let status = self
+            .status
+            .clone()
+            .map(|message| (message, self.status_is_error))
+            .or_else(|| self.load_error.clone().map(|message| (message, true)));
+        let status = status.map(|(message, is_error)| {
             div()
                 .text_size(rugpui::TextSize::Xs.size(cx))
-                .text_color(if self.status_is_error {
+                .text_color(if is_error {
                     chrome.danger
                 } else {
                     chrome.success
@@ -2270,6 +2336,106 @@ impl Render for DriverManager {
     }
 }
 
+/// Reads the definitions from `file`, or from the application's own.
+fn load_drivers(file: Option<&Path>) -> anyhow::Result<DriverStore> {
+    match file {
+        Some(path) => DriverStore::load_from(path),
+        None => DriverStore::load(),
+    }
+}
+
+/// Applies to `file` what turned `base` into `shown`, and nothing else: the
+/// definitions added, the ones removed, and the fields changed in the rest.
+///
+/// Answers the id `selected` goes by in `file`, or `None` when it is not
+/// there. That is another id where a new driver's was taken by one another
+/// window added meanwhile.
+fn apply_edits(
+    file: &mut DriverStore,
+    base: &DriverStore,
+    shown: &DriverStore,
+    selected: Option<&str>,
+) -> Option<String> {
+    let mut renamed = selected.map(ToString::to_string);
+    for driver in shown.drivers() {
+        let mut driver = driver.clone();
+        match base.get(&driver.id) {
+            Some(before) if *before == driver => continue,
+            Some(before) => {
+                if let Some(now) = file.get(&driver.id) {
+                    driver = merge_edits(before, driver, now.clone());
+                }
+            }
+            None if file.get(&driver.id).is_some() => {
+                let id = unique_id("driver", file);
+                if selected == Some(driver.id.as_str()) {
+                    renamed = Some(id.clone());
+                }
+                driver.id = id;
+            }
+            None => {}
+        }
+        file.upsert(driver);
+    }
+    for driver in base.drivers() {
+        if shown.get(&driver.id).is_none() {
+            file.remove(&driver.id);
+        }
+    }
+    renamed.filter(|id| file.get(id).is_some())
+}
+
+/// `now` with the fields that differ between `before` and `mine` as `mine`
+/// has them.
+///
+/// Field by field, because the definition edited may not be the one in the
+/// file: another window changed another part of it, or the file could not be
+/// read and what was edited was the built-in shown in its place — whose empty
+/// JAR list must not replace the user's.
+fn merge_edits(before: &DriverDef, mine: DriverDef, now: DriverDef) -> DriverDef {
+    fn pick<T: PartialEq>(before: &T, mine: T, now: T) -> T {
+        if mine == *before { now } else { mine }
+    }
+    let mut jars = now.jars;
+    jars.retain(|jar| !before.jars.contains(jar) || mine.jars.contains(jar));
+    for jar in mine.jars {
+        if !before.jars.contains(&jar) && !jars.contains(&jar) {
+            jars.push(jar);
+        }
+    }
+    DriverDef {
+        id: now.id,
+        name: pick(&before.name, mine.name, now.name),
+        icon: pick(&before.icon, mine.icon, now.icon),
+        class: pick(&before.class, mine.class, now.class),
+        jars,
+        maven: pick(&before.maven, mine.maven, now.maven),
+        url_template: pick(&before.url_template, mine.url_template, now.url_template),
+        default_port: pick(&before.default_port, mine.default_port, now.default_port),
+        dialect: pick(&before.dialect, mine.dialect, now.dialect),
+        use_table_comments: pick(
+            &before.use_table_comments,
+            mine.use_table_comments,
+            now.use_table_comments,
+        ),
+        table_comments_sql: pick(
+            &before.table_comments_sql,
+            mine.table_comments_sql,
+            now.table_comments_sql,
+        ),
+        use_column_comments: pick(
+            &before.use_column_comments,
+            mine.use_column_comments,
+            now.use_column_comments,
+        ),
+        column_comments_sql: pick(
+            &before.column_comments_sql,
+            mine.column_comments_sql,
+            now.column_comments_sql,
+        ),
+    }
+}
+
 /// An id nothing in `store` answers to yet.
 fn unique_id(prefix: &str, store: &DriverStore) -> String {
     let mut index = 1;
@@ -2331,6 +2497,153 @@ mod tests {
             ..DriverDef::default()
         });
         assert_eq!(unique_id("driver", &store), "driver-2");
+    }
+
+    /// A manager over `path`, with every event it emits counted.
+    fn manager_at(
+        path: &Path,
+        cx: &mut gpui::TestAppContext,
+    ) -> (Entity<DriverManager>, std::rc::Rc<std::cell::Cell<usize>>) {
+        cx.update(|cx| {
+            app_settings::init(cx);
+            rugpui::init(cx);
+        });
+        let manager = cx.new(|cx| DriverManager::over(Some(path.to_path_buf()), cx));
+        let events = std::rc::Rc::new(std::cell::Cell::new(0));
+        cx.update(|cx| {
+            let events = events.clone();
+            cx.subscribe(&manager, move |_, _: &DriverManagerEvent, _| {
+                events.set(events.get() + 1);
+            })
+            .detach();
+        });
+        (manager, events)
+    }
+
+    /// While `drivers.json` cannot be read, nothing the manager does writes
+    /// it: every way there is to a save says why and leaves the file as it is.
+    /// Once the file is repaired, the next save goes through and adds to the
+    /// user's definitions rather than putting the built-ins in their place.
+    #[gpui::test]
+    fn a_damaged_drivers_file_is_never_written_over(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("drivers.json");
+        let damaged = r#"{ "drivers": [ { "id": "postgresql", "#;
+        std::fs::write(&path, damaged).expect("write");
+        let (manager, events) = manager_at(&path, cx);
+
+        cx.update(|cx| {
+            manager.update(cx, |manager, cx| {
+                // Selecting clears the message strip, but not this.
+                manager.show_driver("postgresql", cx);
+                assert!(manager.load_error.is_some(), "the user is told");
+
+                let refused = |manager: &mut DriverManager, what: &str| {
+                    let now = std::fs::read_to_string(&path).expect("read");
+                    assert_eq!(now, damaged, "{what}");
+                    let status = manager.status.take().unwrap_or_default();
+                    assert!(manager.status_is_error, "{what}: {status}");
+                    assert!(status.contains("drivers.json"), "{what}: {status}");
+                };
+                manager.save(cx);
+                refused(manager, "save");
+                let listed = manager.store.len();
+                manager.delete_driver(cx);
+                refused(manager, "delete");
+                assert_eq!(manager.store.len(), listed, "still in the list");
+                assert_eq!(manager.selected.as_deref(), Some("postgresql"));
+                assert!(!manager.install_jars(vec!["/opt/one.jar".into()], cx));
+                refused(manager, "add JAR");
+                manager.downloaded(Ok("/opt/two.jar".into()), cx);
+                refused(manager, "download");
+                manager.remove_jar(1, cx);
+                refused(manager, "remove JAR");
+            });
+        });
+        assert_eq!(events.get(), 0, "nothing changed and nothing closed");
+
+        // Repaired: the user's own PostgreSQL, one more driver, and none of
+        // the built-ins they had deleted.
+        let mut mine = DriverStore::load_from(&dir.path().join("absent.json")).expect("built-ins");
+        let all: Vec<String> = mine.drivers().iter().map(|d| d.id.clone()).collect();
+        for id in all.iter().filter(|id| *id != "postgresql") {
+            mine.remove(id);
+        }
+        let mut postgres = mine.get("postgresql").cloned().expect("built-in");
+        postgres.name = "Ours".to_owned();
+        postgres.jars = vec!["/opt/mine.jar".into()];
+        mine.upsert(postgres);
+        mine.upsert(DriverDef {
+            id: "house".to_owned(),
+            ..DriverDef::default()
+        });
+        mine.save_to(&path).expect("repaired");
+
+        cx.update(|cx| manager.update(cx, |manager, cx| manager.save(cx)));
+        assert_eq!(events.get(), 2, "changed, then closed");
+        let store = DriverStore::load_from(&path).expect("reads");
+        let ids: Vec<&str> = store.drivers().iter().map(|d| d.id.as_str()).collect();
+        assert_eq!(ids, ["postgresql", "house"]);
+        let postgres = store.get("postgresql").expect("kept");
+        assert_eq!(postgres.name, "Ours");
+        assert_eq!(
+            postgres.jars,
+            [PathBuf::from("/opt/mine.jar"), "/opt/one.jar".into()]
+        );
+        cx.update(|cx| {
+            let manager = manager.read(cx);
+            assert!(manager.load_error.is_none());
+            assert_eq!(manager.name_input.read(cx).content(), "Ours");
+        });
+    }
+
+    /// Another window's changes survive a save here: only what this one
+    /// changed, added or removed is applied to the file as it is now.
+    #[gpui::test]
+    fn a_save_keeps_what_another_window_wrote(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("drivers.json");
+        DriverStore::default().save_to(&path).expect("write");
+        let (here, _) = manager_at(&path, cx);
+        let there = cx.new(|cx| DriverManager::over(Some(path.clone()), cx));
+
+        cx.update(|cx| {
+            there.update(cx, |manager, cx| {
+                manager.show_driver("h2", cx);
+                assert!(manager.install_jars(vec!["/opt/h2.jar".into()], cx));
+                set_text(&manager.name_input, "H2 there", cx);
+                manager.show_driver("sqlite", cx);
+                manager.delete_driver(cx);
+                manager.new_driver(cx);
+                set_text(&manager.name_input, "Added there", cx);
+                assert!(manager.persist(cx));
+            });
+            here.update(cx, |manager, cx| {
+                manager.show_driver("h2", cx);
+                set_text(&manager.class_input, "org.h2.Here", cx);
+                manager.show_driver("mysql", cx);
+                manager.delete_driver(cx);
+                manager.new_driver(cx);
+                set_text(&manager.name_input, "Added here", cx);
+                assert!(manager.persist(cx));
+                assert_eq!(
+                    manager.current().expect("the new driver").name,
+                    "Added here",
+                    "still the one being edited, under the id it was given"
+                );
+            });
+        });
+
+        let store = DriverStore::load_from(&path).expect("reads");
+        let h2 = store.get("h2").expect("h2");
+        assert_eq!(h2.name, "H2 there");
+        assert_eq!(h2.jars, [PathBuf::from("/opt/h2.jar")]);
+        assert_eq!(h2.class, "org.h2.Here");
+        assert!(store.get("sqlite").is_none(), "removed there");
+        assert!(store.get("mysql").is_none(), "removed here");
+        let name = |id: &str| store.get(id).map(|driver| driver.name.as_str());
+        assert_eq!(name("driver-1"), Some("Added there"));
+        assert_eq!(name("driver-2"), Some("Added here"));
     }
 
     /// The two custom comment queries survive the trip through the form.

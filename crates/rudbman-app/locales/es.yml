@@ -757,6 +757,7 @@ transfer:
   failed_unknown: La transferencia falló y el puente no dijo por qué.
   choose_target: Elige la conexión a la que copiar las filas.
   no_other_connection: No hay otra conexión abierta. Abre la conexión de destino, o elige esta e indica otra tabla.
+  read_only: "La conexión de destino es de solo lectura; no se puede copiar nada en ella."
   same_table: El destino es la propia tabla de origen. Elige otra conexión, esquema o tabla.
   truncate_confirm: "Antes de empezar la copia se eliminarán todas las filas de %{table}."
   truncate_confirm_rows: "Antes de empezar la copia se eliminarán las %{rows} filas de %{table}."

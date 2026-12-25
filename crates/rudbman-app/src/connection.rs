@@ -525,11 +525,26 @@ pub fn build_spec(
     credentials: &Credentials,
     url: &str,
 ) -> ConnectionSpec {
+    let profiles = rudbman_core::dialects::current();
+    build_spec_on(&profiles, profile, driver, credentials, url)
+}
+
+/// [`build_spec`], with the dialect profiles it reads.
+fn build_spec_on(
+    profiles: &rudbman_core::dialects::Report,
+    profile: &ConnectionProfile,
+    driver: &DriverDef,
+    credentials: &Credentials,
+    url: &str,
+) -> ConnectionSpec {
     let mut spec = ConnectionSpec::new(url, &driver.class);
     spec.jars = driver.jars.clone();
     spec.username = (!profile.username.is_empty()).then(|| profile.username.clone());
     spec.password = credentials.password.clone();
-    spec.props = profile.props.clone();
+    // What the product needs of its driver, by its dialect profile, and the
+    // connection's own over it.
+    spec.props = profiles.driver_props(&driver.dialect);
+    spec.props.extend(profile.props.clone());
     spec.read_only = profile.read_only;
     spec.auto_commit = profile.auto_commit;
     spec.keep_alive = profile.keep_alive.as_ref().map(|keep| KeepAliveSpec {
@@ -546,7 +561,6 @@ pub fn build_spec(
     // The dialect profile the driver names, for the bridge to answer with; a
     // driver on generic SQL, or on a profile that did not load, lets the
     // bridge find one by the server's product name instead.
-    let profiles = rudbman_core::dialects::current();
     match profiles.session_profile(&driver.dialect) {
         Some(profile) => spec.profile = Some(profile),
         None => {
@@ -1091,6 +1105,46 @@ mod tests {
         // The password is in the spec and nowhere in its rendering.
         assert_eq!(spec.password.as_deref(), Some("hunter2"));
         assert!(!format!("{spec:?}").contains("hunter2"), "{spec:?}");
+    }
+
+    /// What a dialect profile asks of its driver reaches every connection of a
+    /// driver naming it, a definition saved without it included, and the
+    /// connection's own properties go over it.
+    #[test]
+    fn the_dialect_profiles_properties_are_under_the_connections_own() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        rudbman_core::dialects::sync_shipped(dir.path(), rudbman_core::dialects::SHIPPED)
+            .expect("the shipped profiles");
+        let profiles = rudbman_core::dialects::load_from(dir.path());
+        let driver = |dialect: &str| DriverDef {
+            class: "com.mysql.cj.jdbc.Driver".into(),
+            jars: vec!["/tmp/mysql.jar".into()],
+            dialect: dialect.into(),
+            ..DriverDef::default()
+        };
+        let mut profile = ConnectionProfile::new("x", "tidb", "jdbc:mysql://h:4000/d", "root");
+        let read_only = |profile: &ConnectionProfile, dialect: &str| {
+            let credentials = Credentials::typed(None, None);
+            let mut spec = build_spec_on(
+                &profiles,
+                profile,
+                &driver(dialect),
+                &credentials,
+                "jdbc:mysql://h:4000/d",
+            );
+            spec.props.remove("readOnlyPropagatesToServer")
+        };
+
+        assert_eq!(read_only(&profile, "tidb").as_deref(), Some("false"));
+        assert_eq!(
+            read_only(&profile, "mysql"),
+            None,
+            "MySQL's server keeps it"
+        );
+        profile
+            .props
+            .insert("readOnlyPropagatesToServer".into(), "true".into());
+        assert_eq!(read_only(&profile, "tidb").as_deref(), Some("true"));
     }
 
     /// The settings' login timeout reaches every driver in the name it reads,

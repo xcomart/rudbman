@@ -60,8 +60,9 @@
 //! folder of the test's own) and open their sessions with them. TiDB and
 //! CockroachDB log in as `root` with no password, and their
 //! `RUDBMAN_TEST_TIDB_USER`-style variables override that. TiDB takes MySQL's
-//! driver JAR and CockroachDB PostgreSQL's; `RUDBMAN_TEST_FIREBIRD_JAR`
-//! overrides the search for Jaybird.
+//! driver JAR, and CockroachDB PostgreSQL's at the version its profile names;
+//! `RUDBMAN_TEST_COCKROACH_JAR` and `RUDBMAN_TEST_FIREBIRD_JAR` override the
+//! search for that and for Jaybird.
 //!
 //! The user and password default to `rudbman`/`rudbman`, which is what
 //! `docker/compose.yml` sets up for five of the six; `RUDBMAN_TEST_PG_USER`,
@@ -167,12 +168,43 @@ fn driver_jar(env: &str, group: &str, artifact: &str) -> PathBuf {
     })
 }
 
+/// The JAR a shipped dialect profile names for its product, at the version it
+/// names: a product need not take its driver's newest release.
+fn profile_jar(env: &str, driver: &rudbman_core::DriverDef) -> PathBuf {
+    if std::env::var_os(env).is_some() {
+        return driver_jar(env, "", "");
+    }
+    let maven = driver.maven.as_deref().expect("a coordinate");
+    let [group, artifact, version] = maven.split(':').collect::<Vec<_>>()[..] else {
+        panic!("{maven} is no group:artifact:version");
+    };
+    find_version_in_gradle_cache(group, artifact, Some(version)).unwrap_or_else(|| {
+        panic!(
+            "the {maven} driver JAR was not found.\n\
+             \n\
+             Fetch the drivers into the Gradle cache with:\n\
+             \n    cd bridge && ./gradlew drivers\n\
+             \n\
+             or point {env} at a JAR you already have."
+        )
+    })
+}
+
 /// Walks `<gradle home>/caches/modules-2/files-2.1/<group>/<artifact>/*/*/<artifact>-<version>.jar`.
 ///
 /// The same two-level walk `tests/h2.rs` does, with the coordinates as
 /// arguments rather than baked in: the shape of the cache is fixed, and one
 /// crate with three copies of it would be three places for the same mistake.
 fn find_in_gradle_cache(group: &str, artifact: &str) -> Option<PathBuf> {
+    find_version_in_gradle_cache(group, artifact, None)
+}
+
+/// [`find_in_gradle_cache`], for one version rather than the newest.
+fn find_version_in_gradle_cache(
+    group: &str,
+    artifact: &str,
+    only: Option<&str>,
+) -> Option<PathBuf> {
     let gradle_home = std::env::var_os("GRADLE_USER_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".gradle")))?;
@@ -184,6 +216,9 @@ fn find_in_gradle_cache(group: &str, artifact: &str) -> Option<PathBuf> {
     let mut newest: Option<(String, PathBuf)> = None;
     for version in std::fs::read_dir(&root).ok()?.flatten() {
         let number = version.file_name().to_string_lossy().into_owned();
+        if only.is_some_and(|only| only != number) {
+            continue;
+        }
         // Only the binary artifact. The same directory also holds
         // `-javadoc.jar` and `-sources.jar`, and picking one of those gets a
         // class loader with no classes in it — a ClassNotFoundException a long
@@ -287,7 +322,14 @@ impl Product {
             ),
             Product::Db2 => driver_jar("RUDBMAN_TEST_DB2_JAR", "com.ibm.db2", "jcc"),
             Product::TiDb => Product::MySql.jar(),
-            Product::Cockroach => Product::Postgres.jar(),
+            Product::Cockroach => {
+                let entry = registry().report.entry_for("cockroachdb");
+                let driver = entry.and_then(|entry| entry.driver.as_ref());
+                profile_jar(
+                    "RUDBMAN_TEST_COCKROACH_JAR",
+                    driver.expect("the profile brings a driver"),
+                )
+            }
             Product::Firebird => driver_jar(
                 "RUDBMAN_TEST_FIREBIRD_JAR",
                 "org.firebirdsql.jdbc",
@@ -4612,6 +4654,34 @@ fn cockroach_comments_come_back_as_remarks() {
     let server = server!(Product::Cockroach);
     let t = commented_table(&server);
     assert_comments(&server, &t);
+}
+
+/// A connection marked read-only opens on TiDB and refuses a write, with the
+/// properties the application takes from the profile. Without them it does not
+/// open: TiDB has no `SET SESSION TRANSACTION READ ONLY`.
+#[test]
+fn tidb_opens_read_only() {
+    let server = server!(Product::TiDb);
+    let t = commented_table(&server);
+    let url = std::env::var(Product::TiDb.url_var()).expect("the server is open");
+    let (user, password) = Product::TiDb.credentials();
+    let mut spec = ConnectionSpec::new(url, Product::TiDb.driver_class())
+        .with_credentials(user, password)
+        .with_jars([Product::TiDb.jar()]);
+    spec.read_only = true;
+    spec.props = registry().report.driver_props("tidb");
+    let session = Session::open(jvm(), &spec).expect("opens read-only");
+
+    let count = format!("select count(*) from {t}");
+    let before = scalar(&session, &count);
+    session
+        .execute(&StatementSpec::new(format!("delete from {t}")))
+        .expect_err("a write on a read-only connection");
+    assert_eq!(scalar(&session, &count), before);
+
+    spec.props.clear();
+    let error = Session::open(jvm(), &spec).expect_err("TiDB has learned it: drop the property");
+    assert!(error.to_string().contains("READ ONLY"), "{error}");
 }
 
 /// Firebird keeps a comment as RDB$DESCRIPTION, which Jaybird reports as

@@ -51,7 +51,8 @@
 //!   carries [`Jvm::probe_drivers`], the one question that has to be answerable
 //!   before any connection exists: what driver does this JAR contain?
 //! * [`Session`] owns a connection and the worker thread that serializes every
-//!   command for it. [`Canceller`] is the one path that does not queue.
+//!   command for it. [`CancelToken`] — one caller's statements — and
+//!   [`Canceller`] — all of them — are the one path that does not queue.
 //! * [`Cursor`] executes and fetches; [`Batch`] decodes what comes back.
 //! * [`Job`] is the data plane: a script extraction ([`ExtractSpec`]) whose rows
 //!   never cross the boundary at all, watched through [`JobProgress`].
@@ -113,7 +114,7 @@ pub use response::{
     Canceled, ColumnInfo, DdlResult, DescribeResult, DriverProbe, ExecuteResult, JobProgress,
     JobState, Ping, SQL_TYPE_REAL, SessionInfo,
 };
-pub use session::{Canceller, Cursor, Job, Session};
+pub use session::{CancelToken, Canceller, Cursor, Job, Session};
 pub use spec::{
     BackupDataOptions, BackupObjects, BackupSpec, ColumnMapping, Compression, ConnectionSpec,
     Constraints, DataMode, DataOptions, DdlOptions, DdlSource, DescribeRequest, ExtractSpec,

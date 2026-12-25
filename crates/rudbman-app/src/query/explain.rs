@@ -97,7 +97,7 @@ impl QueryPane {
         };
 
         self.run_spans = vec![span];
-        let Some((session, generation)) = self.begin_run(None, cx) else {
+        let Some((session, generation, token)) = self.begin_run(None, cx) else {
             return;
         };
         self.explaining = true;
@@ -108,7 +108,7 @@ impl QueryPane {
             let (outcome, elapsed, restore) = cx
                 .background_spawn(async move {
                     let started = Instant::now();
-                    let (outcome, restore) = read_plan(&session, &plan);
+                    let (outcome, restore) = read_plan(&session, &plan, &token);
                     (outcome, started.elapsed(), restore)
                 })
                 .await;
@@ -156,12 +156,16 @@ impl QueryPane {
 /// Sends `plan`'s statements and reads the plan's rows. **Blocks**; only ever
 /// called from a background thread.
 ///
+/// Under `token` all but the statements that put the session back, which have to
+/// go out after a cancel too.
+///
 /// Answers what the plan statement produced, and — apart from it — whatever
 /// went wrong putting the session back, since a plan that was read is worth
 /// showing even when the statement after it failed.
 fn read_plan(
     session: &SessionHandle,
     plan: &Explain,
+    token: &CancelToken,
 ) -> (Result<Executed, JdbcError>, Option<JdbcError>) {
     let started = Instant::now();
     let session_ref = session.session();
@@ -172,12 +176,12 @@ fn read_plan(
             // Dropped at once, which closes it: these answer nothing worth
             // reading.
             session_ref
-                .execute(&StatementSpec::new(sql.clone()))
+                .execute_with(&StatementSpec::new(sql.clone()), Some(token))
                 .map(drop)
         })
         .and_then(|()| {
             let spec = StatementSpec::new(plan.plan.clone()).with_fetch_size(PLAN_ROWS);
-            let mut cursor = session_ref.execute(&spec)?;
+            let mut cursor = session_ref.execute_with(&spec, Some(token))?;
             let mut steps = Vec::new();
             advance(&mut cursor, true, PLAN_ROWS, &mut steps)?;
             // Closed before anything is put back, and the rows that were read

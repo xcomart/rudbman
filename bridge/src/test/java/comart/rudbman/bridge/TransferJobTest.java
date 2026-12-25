@@ -119,6 +119,40 @@ class TransferJobTest {
         assertEquals("2", one(source, "select count(*) from src"));
     }
 
+    /**
+     * A session opened read-only is never written into, by this check rather
+     * than by the driver: H2 would run the DELETE and the INSERTs. Reading from
+     * one is what it is for.
+     */
+    @Test
+    void aReadOnlySessionIsASourceAndNeverATarget() throws Exception {
+        String url = H2.freshUrl();
+        long writer = H2.open(url);
+        H2.exec(writer, "create table src (id int)");
+        H2.exec(writer, "insert into src values (1), (2)");
+        JsonObject extra = new JsonObject();
+        extra.addProperty("read_only", true);
+        long readOnly = H2.open(url, extra);
+        H2.exec(target, "create table src (id int)");
+
+        for (String mode : new String[]{"insert", "upsert", "truncate_insert"}) {
+            JsonObject into = spec("select * from src", "SRC", mode, null);
+            into.addProperty("target_session", readOnly);
+            JsonObject error = H2.call(Ops.JOB_START, target, 0, into).error();
+            assertEquals("protocol", error.get("kind").getAsString());
+            assertTrue(error.get("message").getAsString().contains("read-only"), error.toString());
+        }
+        assertEquals("2", one(writer, "select count(*) from src"));
+
+        Resp started = H2.call(Ops.JOB_START, readOnly, 0,
+                spec("select * from src", "SRC", "insert", null));
+        started.assertOk();
+        assertEquals("done", await(started.num("job")).get("state").getAsString());
+        assertEquals("2", one(target, "select count(*) from src"));
+        H2.close(readOnly);
+        H2.close(writer);
+    }
+
     @Test
     void truncateInsertReplacesWhatWasThere() throws Exception {
         H2.exec(source, "create table src (id int, v varchar(20))");

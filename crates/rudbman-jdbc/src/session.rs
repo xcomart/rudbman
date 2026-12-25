@@ -21,10 +21,14 @@
 //! the thing being canceled. It attaches the calling thread for the duration
 //! of the call and detaches again — expensive, and rare.
 //!
-//! [`Canceller`] is the `Send + Sync` handle for that, so the cancel button can
-//! hold one while the query it aborts is still running. [`Job::cancel`] takes
-//! the same path and for the same reason: the worker may be blocked in a
-//! statement that is waiting for the connection lock the job holds.
+//! [`Canceller`] is the `Send + Sync` handle for that. It reaches every
+//! statement of the session, which is right for a caller that has the session to
+//! itself. One that shares it runs its statements under a [`CancelToken`]
+//! instead ([`Session::execute_with`]), which stops those and no others — also
+//! the one still waiting behind another caller's statement, which then never
+//! starts. [`Job::cancel`] takes the same path and for the same reason: the
+//! worker may be blocked in a statement that is waiting for the connection lock
+//! the job holds.
 //!
 //! # Jobs run beside the worker, not on it
 //!
@@ -49,14 +53,16 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
-use parking_lot::Mutex;
+use parking_lot::{Mutex, MutexGuard};
 use serde::Deserialize;
 
 use crate::codec::Batch;
-use crate::error::{Error, Result};
+use crate::error::{BridgeErrorKind, Error, Result};
 use crate::jvm::Jvm;
 use crate::protocol::{Op, parse_json, take_payload};
 use crate::response::{
@@ -253,12 +259,43 @@ impl Session {
     /// so that [`Cursor::more_results`] always has something to advance and
     /// [`Cursor::close`] always has something to close.
     pub fn execute(&self, statement: &StatementSpec) -> Result<Cursor> {
+        self.execute_with(statement, None)
+    }
+
+    /// [`Session::execute`], under a token that can stop it and what is then
+    /// read from its cursor; see [`CancelToken`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Canceled`] when the token was stopped before the statement
+    /// started. One stopped while it ran ends in whatever the driver throws.
+    pub fn execute_with(
+        &self,
+        statement: &StatementSpec,
+        token: Option<&CancelToken>,
+    ) -> Result<Cursor> {
         let body = serde_json::to_vec(statement)?;
-        let result: ExecuteResult = self.json_call(Op::Execute, self.handle, 0, Some(body))?;
+        let request = token.map_or(0, |token| token.request);
+        let response =
+            self.worker
+                .call_under(token, Op::Execute, self.handle, request, Some(body))?;
+        let result: ExecuteResult = match take_payload(response) {
+            Ok(payload) => parse_json(&payload)?,
+            // The bridge's half of the same refusal: the cancel arrived after
+            // the call had left here and before the statement started.
+            Err(Error::Bridge(error))
+                if error.kind == BridgeErrorKind::Interrupted
+                    && token.is_some_and(CancelToken::is_stopped) =>
+            {
+                return Err(Error::Canceled);
+            }
+            Err(error) => return Err(error),
+        };
         Ok(Cursor {
             worker: Arc::clone(&self.worker),
             handle: result.cursor,
             result,
+            token: token.cloned(),
             closed: false,
         })
     }
@@ -372,6 +409,19 @@ impl Session {
         self.canceller().cancel()
     }
 
+    /// A token for one caller's own statements on this session.
+    pub fn cancel_token(&self) -> CancelToken {
+        // Unique in the process, and so in the bridge, which runs in it: a
+        // cancel that arrives late names a request that is never sent again.
+        static NEXT_REQUEST: AtomicI64 = AtomicI64::new(1);
+        CancelToken {
+            jvm: self.jvm,
+            session: self.handle,
+            request: NEXT_REQUEST.fetch_add(1, Ordering::Relaxed),
+            state: Arc::default(),
+        }
+    }
+
     /// A handle that can cancel this session from any thread.
     pub fn canceller(&self) -> Canceller {
         Canceller {
@@ -436,7 +486,7 @@ impl Drop for Session {
     }
 }
 
-/// Cancels a session's running statement from another thread.
+/// Cancels everything a session is running from another thread.
 ///
 /// Cheap to clone and safe to keep: a stale handle is reported as a stale
 /// handle, because the bridge never reuses one.
@@ -461,6 +511,92 @@ impl Canceller {
     }
 }
 
+/// How many times [`CancelToken::cancel`] asks, and how long it waits between
+/// two: the driver may not have entered the statement yet when the first arrives,
+/// and a cancel that comes too early cancels nothing.
+const CANCEL_ATTEMPTS: u32 = 20;
+const CANCEL_RETRY: Duration = Duration::from_millis(100);
+
+/// Cancels the statements one caller runs on a session it shares, and no others.
+///
+/// Every statement run with it ([`Session::execute_with`]) and every read from
+/// their cursors belongs to it. Once stopped it stays stopped: nothing that has
+/// not started yet does, whether it waits behind another caller's statement or
+/// has not been sent at all. So a token is for one run, one statement at a time,
+/// and the next run takes a new one ([`Session::cancel_token`]).
+///
+/// Cheap to clone; the clones are the same token.
+#[derive(Clone, Debug)]
+pub struct CancelToken {
+    jvm: &'static Jvm,
+    session: i64,
+    /// What the bridge knows this token's calls by. Never zero, which is "no
+    /// request" on the wire.
+    request: i64,
+    state: Arc<Mutex<TokenState>>,
+}
+
+/// Where the calls of a [`CancelToken`] stand.
+#[derive(Debug, Default)]
+struct TokenState {
+    /// Whether nothing more may start.
+    stopped: bool,
+    /// Whether the bridge has one of its calls.
+    in_flight: bool,
+}
+
+impl CancelToken {
+    /// Keeps anything more from starting under this token, without interrupting
+    /// what already has. Does not block.
+    pub fn stop(&self) {
+        self.state.lock().stopped = true;
+    }
+
+    /// Whether the token has been stopped.
+    pub fn is_stopped(&self) -> bool {
+        self.state.lock().stopped
+    }
+
+    /// Stops the token and interrupts its statement in flight, if there is one.
+    ///
+    /// Returns whether a cancel reached a statement; `false` when none was
+    /// running, which is not an error. Blocks for as long as the driver takes to
+    /// let go, two seconds at most.
+    pub fn cancel(&self) -> Result<bool> {
+        self.stop();
+        let mut reached = false;
+        for _ in 0..CANCEL_ATTEMPTS {
+            // Only while one of its calls is out: what the session runs after
+            // that is somebody else's.
+            if !self.state.lock().in_flight {
+                break;
+            }
+            let response = self
+                .jvm
+                .call_detached(Op::Cancel, self.session, self.request, None)?;
+            let canceled: Canceled = parse_json(&take_payload(response)?)?;
+            reached |= canceled.canceled > 0;
+            std::thread::sleep(CANCEL_RETRY);
+        }
+        Ok(reached)
+    }
+
+    /// Marks a call as sent, unless the token has been stopped.
+    fn begin(&self) -> Result<()> {
+        let mut state = self.state.lock();
+        if state.stopped {
+            return Err(Error::Canceled);
+        }
+        state.in_flight = true;
+        Ok(())
+    }
+
+    /// Marks the call [`CancelToken::begin`] let through as answered.
+    fn end(&self) {
+        self.state.lock().in_flight = false;
+    }
+}
+
 /// One executed statement: its result metadata and its rows.
 ///
 /// A cursor runs on the session's worker thread and does not keep the session
@@ -474,6 +610,9 @@ pub struct Cursor {
     worker: Arc<Worker>,
     handle: i64,
     result: ExecuteResult,
+    /// What the statement was run under, for as long as reading from it is part
+    /// of the same run; see [`Cursor::detach`].
+    token: Option<CancelToken>,
     closed: bool,
 }
 
@@ -507,6 +646,15 @@ impl Cursor {
         &self.result.columns
     }
 
+    /// Takes the cursor out of the [`CancelToken`] it was executed with.
+    ///
+    /// For a cursor that is kept once the run it came from is over: what is read
+    /// from it later is not that run's, and a cancel pressed just as the run
+    /// ended must not refuse it.
+    pub fn detach(&mut self) {
+        self.token = None;
+    }
+
     /// Reads the next batch of rows.
     ///
     /// `max_rows` is the row limit; `0` asks the bridge for its default of 500.
@@ -516,11 +664,13 @@ impl Cursor {
     /// find out without asking. Keep fetching until
     /// [`Batch::is_last`](crate::Batch::is_last).
     pub fn fetch(&self, max_rows: u32) -> Result<Batch> {
-        let payload =
-            take_payload(
-                self.worker
-                    .call(Op::Fetch, self.handle, i64::from(max_rows), None)?,
-            )?;
+        let payload = take_payload(self.worker.call_under(
+            self.token.as_ref(),
+            Op::Fetch,
+            self.handle,
+            i64::from(max_rows),
+            None,
+        )?)?;
         Ok(Batch::decode(&payload)?)
     }
 
@@ -582,7 +732,13 @@ impl Cursor {
     /// [`ExecuteResult::is_exhausted`] holds: `may_have_more` is a hint, and a
     /// single reading of it proves nothing.
     pub fn more_results(&mut self) -> Result<&ExecuteResult> {
-        let payload = take_payload(self.worker.call(Op::MoreResults, self.handle, 0, None)?)?;
+        let payload = take_payload(self.worker.call_under(
+            self.token.as_ref(),
+            Op::MoreResults,
+            self.handle,
+            0,
+            None,
+        )?)?;
         self.result = parse_json(&payload)?;
         Ok(&self.result)
     }
@@ -765,6 +921,10 @@ enum Command {
     Stop,
 }
 
+/// How often a command waiting at a worker's door looks whether its token has
+/// been stopped.
+const DOOR_CHECK: Duration = Duration::from_millis(50);
+
 /// The worker thread of one session.
 struct Worker {
     /// `None` once the worker has been told to stop.
@@ -802,9 +962,47 @@ impl Worker {
 
     /// Hands one command to the worker and waits for its answer.
     fn call(&self, op: Op, handle: i64, arg: i64, request: Option<Vec<u8>>) -> Result<Vec<u8>> {
+        Self::send(&self.sender.lock(), op, handle, arg, request)
+    }
+
+    /// [`Worker::call`] for a command that belongs to a token: refused once that
+    /// is stopped, also while the command waits at the door for another
+    /// caller's to be answered.
+    fn call_under(
+        &self,
+        token: Option<&CancelToken>,
+        op: Op,
+        handle: i64,
+        arg: i64,
+        request: Option<Vec<u8>>,
+    ) -> Result<Vec<u8>> {
+        let Some(token) = token else {
+            return self.call(op, handle, arg, request);
+        };
+        let door = loop {
+            if token.is_stopped() {
+                return Err(Error::Canceled);
+            }
+            if let Some(door) = self.sender.try_lock_for(DOOR_CHECK) {
+                break door;
+            }
+        };
+        token.begin()?;
+        let answer = Self::send(&door, op, handle, arg, request);
+        token.end();
+        answer
+    }
+
+    /// Sends one command through the held door and waits for its answer.
+    fn send(
+        door: &MutexGuard<'_, Option<Sender<Command>>>,
+        op: Op,
+        handle: i64,
+        arg: i64,
+        request: Option<Vec<u8>>,
+    ) -> Result<Vec<u8>> {
         let (reply, answer) = channel();
-        let guard = self.sender.lock();
-        let sender = guard.as_ref().ok_or(Error::WorkerGone)?;
+        let sender = door.as_ref().ok_or(Error::WorkerGone)?;
         sender
             .send(Command::Call {
                 op,

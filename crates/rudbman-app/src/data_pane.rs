@@ -62,7 +62,7 @@ use gpui::{
     Point, Render, SharedString, Styled, Subscription, Window, div, prelude::*, px,
 };
 use rudbman_core::{AppSettings, ConnectionProfile};
-use rudbman_jdbc::{ColumnInfo, Cursor, Error as JdbcError, Session, StatementSpec};
+use rudbman_jdbc::{CancelToken, ColumnInfo, Cursor, Error as JdbcError, Session, StatementSpec};
 use rudbman_sql::Dialect;
 use rugpui::{Button, ButtonVariant, ContextMenu, TextInput, Theme, theme};
 use rugpui_grid::{
@@ -490,9 +490,9 @@ pub struct DataPane {
     /// the grid does not say where its cells are, so the menu hangs just
     /// inside its top edge.
     grid_bounds: std::rc::Rc<std::cell::Cell<gpui::Bounds<Pixels>>>,
-    /// Reaches the driver under the load in flight, for its "Cancel"; `None`
-    /// while nothing is loading.
-    canceller: Option<rudbman_jdbc::Canceller>,
+    /// Stops the load in flight and nothing else on the session, for its
+    /// "Cancel"; `None` while nothing is loading.
+    canceller: Option<CancelToken>,
     /// The generation of the newest load. Every delivery carries one, and one
     /// that is not this is an answer a later load has already replaced.
     generation: u64,
@@ -912,9 +912,10 @@ impl DataPane {
         self.generation += 1;
         let generation = self.generation;
         // A read of a big table sorted by a column with no index can take as
-        // long as the server needs to sort it; the canceller reaches the
-        // statement without queueing behind it, as the query pane's does.
-        self.canceller = Some(session.session().canceller());
+        // long as the server needs to sort it; the token reaches the statement
+        // without queueing behind it, as the query pane's does.
+        let token = session.session().cancel_token();
+        self.canceller = Some(token.clone());
         // Dropping what was there drops its cursor, which closes it.
         self.load = Load::Running;
         self.keys_read = false;
@@ -936,7 +937,7 @@ impl DataPane {
         // there is no window to be had inside a plain `cx.subscribe`.
         cx.spawn_in(window, async move |pane, cx| {
             let outcome = cx
-                .background_spawn(async move { open(session.session(), &target, select) })
+                .background_spawn(async move { open(session.session(), &target, select, &token) })
                 .await;
             pane.update_in(cx, |pane, window, cx| {
                 pane.deliver(generation, outcome, window, cx);
@@ -2153,6 +2154,7 @@ impl DataPane {
             return;
         }
         self.generation += 1;
+        canceller.stop();
         cx.background_spawn(async move {
             if let Err(error) = canceller.cancel() {
                 log::warn!("canceling the data load failed: {error}");
@@ -2404,7 +2406,8 @@ fn filter_condition(text: &str) -> Option<String> {
     (!condition.is_empty()).then(|| condition.to_string())
 }
 
-/// Reads one table's key and its first batch of rows.
+/// Reads one table's key and its first batch of rows, under `token`, which stops
+/// the load.
 ///
 /// **Blocks**, and is called from `cx.background_spawn` with a
 /// [`SessionHandle`]. Both halves go through the session's own worker thread,
@@ -2414,7 +2417,12 @@ fn filter_condition(text: &str) -> Option<String> {
 /// The key first, for two reasons: the grid marks its columns and the source
 /// has to be told before it is built, and a statement paged by offset orders
 /// by it, so it is part of what the first page's statement says.
-fn open(session: &Session, target: &ObjectTarget, select: Select) -> Result<Opened, JdbcError> {
+fn open(
+    session: &Session,
+    target: &ObjectTarget,
+    select: Select,
+    token: &CancelToken,
+) -> Result<Opened, JdbcError> {
     let keys = primary_key(
         session,
         target.catalog.as_deref(),
@@ -2425,7 +2433,7 @@ fn open(session: &Session, target: &ObjectTarget, select: Select) -> Result<Open
 
     if select.pages_by_offset() {
         let limit = select.limit();
-        return Ok(match read_page(session, &sql, limit, 0)? {
+        return Ok(match read_page(session, &sql, limit, 0, Some(token))? {
             Some(ReadPage {
                 columns,
                 batch,
@@ -2461,9 +2469,10 @@ fn open(session: &Session, target: &ObjectTarget, select: Select) -> Result<Open
     let spec = StatementSpec::new(sql)
         .with_fetch_size(fetch_rows)
         .with_server_cursor(select.dialect.reads_by_server_cursor());
-    let mut cursor = session.execute(&spec)?;
+    let mut cursor = session.execute_with(&spec, Some(token))?;
     let mut steps = Vec::new();
     let pageable = advance(&mut cursor, true, fetch_rows, &mut steps)?;
+    cursor.detach();
 
     // The first — and, for a `SELECT` over one table, the only — result set.
     // Anything else the walk picked up is dropped rather than drawn: this pane
@@ -2513,7 +2522,7 @@ fn next_page(
 ) -> Result<Page, JdbcError> {
     let limit = select.limit();
     let sql = select.statement(keys, offset);
-    Ok(match read_page(session, &sql, limit, 0)? {
+    Ok(match read_page(session, &sql, limit, 0, None)? {
         Some(ReadPage { batch, rows, .. }) => {
             let complete = rows < limit as usize;
             Page {
@@ -3355,7 +3364,7 @@ mod tests {
     fn a_canceled_load_says_so_and_drops_its_answer(cx: &mut TestAppContext) {
         let (connected, profile) = person("data-cancel");
         let window = pane(&connected, &profile, target("PERSON"), 500, cx);
-        let canceller = connected.session().canceller();
+        let canceller = connected.session().cancel_token();
         let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
         window
             .update(&mut visual, |pane, _window, cx| {

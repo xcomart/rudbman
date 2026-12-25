@@ -305,7 +305,8 @@ JVM options (fixed):
 -Xrs                      # Keeps the JVM from intercepting SIGINT/SIGTERM handlers.
                           # Without it, Ctrl-C and closing the window get swallowed.
 -Xss2m                    # Deep stacks in some drivers, Oracle above all
--XX:+UseSerialGC          # A desktop tool's heap is small. Parallel GC threads are waste
+-XX:+UseSerialGC          # A desktop tool's heap is small. Parallel GC threads are waste.
+                          # Left out when the user's extra arguments name a collector
 -Duser.language / -Duser.country   # Match the app locale so driver error messages match
 ```
 
@@ -331,7 +332,12 @@ Java: session object (one Connection + a child ClassLoader)
   build a thread structure every time.
 - **Cancellation is the one exception**: `CANCEL` has to arrive on another
   thread while the worker is blocked. The cancellation path attaches and
-  detaches per call — it is a rare event.
+  detaches per call — it is a rare event. The panes of a connection share its
+  session, so each run of a query tab and each load of a data tab takes a
+  `CancelToken` of its own: its number travels in `arg` with `EXECUTE` and
+  `CANCEL`, and a cancel stops that run's statement and no other pane's. Once
+  the token is stopped nothing more starts under it — neither a statement still
+  waiting behind another pane's nor the rest of a script.
 - The UI awaits worker replies via `cx.background_spawn`. The UI thread never
   blocks.
 - A worker thread panic kills the session but not the process. JNI calls happen
@@ -373,11 +379,11 @@ forever.
 | `0x03` | `PING` | session | — | — | JSON `{ok, elapsed_ms}` |
 | `0x04` | `SESSION_INFO` | session | — | — | JSON DB product, version, feature flags |
 | `0x10` | `DESCRIBE` | session | — | JSON `{kind, …}` | JSON |
-| `0x20` | `EXECUTE` | session | — | JSON `{sql, params, fetch_size, max_rows, timeout_s, server_cursor}` | JSON `{cursor, columns[], update_count, has_result_set, has_more}` |
+| `0x20` | `EXECUTE` | session | request, 0 = none | JSON `{sql, params, fetch_size, max_rows, timeout_s, server_cursor}` | JSON `{cursor, columns[], update_count, has_result_set, has_more}` |
 | `0x21` | `FETCH` | cursor | max rows | — | **binary batch** (§4.6) |
 | `0x22` | `MORE_RESULTS` | cursor | — | — | JSON, same shape as `EXECUTE` |
 | `0x23` | `CLOSE_CURSOR` | cursor | — | — | — |
-| `0x24` | `CANCEL` | session | — | — | JSON `{canceled}` |
+| `0x24` | `CANCEL` | session | request, 0 = all | — | JSON `{canceled}` |
 | `0x25` | `LOB_READ` | cursor | — | JSON `{id, offset, length}` | binary |
 | `0x30` | `SET_AUTOCOMMIT` | session | 0/1 | — | — |
 | `0x31` | `COMMIT` | session | — | — | — |
@@ -661,7 +667,8 @@ JOB_POLL → { state, rows_done, rows_skipped, rows_total, bytes, phase,
 
 Rust calls `JOB_POLL` periodically (around 200ms) and draws the progress card (phase plus row/byte counters).
 Cancellation goes through `JOB_CANCEL`, which sets the job's cancel flag and
-calls `Statement.cancel()`.
+interrupts the statements in flight — with `Statement.cancel()`, or as
+**streaming** below has it.
 
 The transfer spec (settled in M6 — `JOB_START` is called with the source
 session handle):
@@ -683,16 +690,16 @@ Transfer semantics (settled in M6):
 - **Locking**: the source and target session locks are taken **in ascending
   `Session.handle()` order** and held for the whole stream. Releasing them
   mid-stream breaks the source ResultSet and the target transaction. The same
-  session on both sides (a transfer into itself) is safe through
-  `ReentrantLock` re-entrancy. `EXECUTE` on those sessions waits for the
+  session on both sides (a transfer into itself) is safe for the locks through
+  `ReentrantLock` re-entrancy, and for the ResultSet as **streaming** below
+  describes. `EXECUTE` on those sessions waits for the
   duration. The UI runs every job on the connection tab's one shared session,
   so that connection's queries wait until the job ends (a second session would
   be the way around it, as for extraction). `CLOSE_SESSION` first cancels any job that **uses that session on
   either side** — a job has to answer "do you use this session?" (looking only
   at the source makes closing the target session wait forever).
 - **There are two things to cancel**: the source SELECT statement and the
-  target batch statement are alive at once. Cancellation calls
-  `Statement.cancel()` on both.
+  target batch statement are alive at once. Cancellation interrupts both.
 - **Transactions**: auto-commit is turned off on the target and a commit
   happens every `commit_every` rows, plus once on normal completion. The
   original auto-commit state is restored on exit. On failure or cancellation
@@ -701,9 +708,15 @@ Transfer semantics (settled in M6):
   the target session is marked unusable and must be reconnected. The UI also
   refuses to start a transfer into a session holding a query editor's
   uncommitted manual-commit writes.
+- **A read-only target is refused twice.** The dialog lists a connection whose
+  profile is read-only and disables "Transfer" with the reason under the form;
+  the bridge rejects a target session that was opened with `read_only`
+  synchronously, because several drivers take `setReadOnly` as a hint. A
+  read-only source is read as any other.
 - **The dialog never starts pointed at its own source.** The target connection
-  defaults to the first open connection that is not the source's, and to none
-  when the source's is the only one open; a target on the source's session
+  defaults to the first open connection that is not the source's — one that can
+  be written into before one that is read-only — and to none when the source's
+  is the only one open; a target on the source's session
   naming the source's schema and table (compared case-insensitively, a blank
   schema counting as the same) disables "Transfer" with the reason under the
   form. The bridge has no such check: the guard is the UI's, because only the
@@ -812,6 +825,26 @@ JOB_START { kind: "extract",
 Semantics the implementation settled (M4 — the contract the Rust side codes
 against):
 
+- **Streaming**: all three jobs read through `job/StreamingRead`, which has the
+  driver hand rows over as the server sends them, so a table may be larger than
+  the heap. What that takes differs per product and is `Vendor.streaming`'s to
+  say; by default it is a fetch size. pgjdbc streams only inside a transaction,
+  so on PostgreSQL auto-commit is off while one table is read and on again after
+  it, whichever way the read ends; if it cannot be turned on again the session
+  is marked unusable. A session in manual-commit mode keeps its transaction: the
+  read is fenced with a savepoint and neither commits nor rolls back.
+  Connector/J streams only at a fetch size of `Integer.MIN_VALUE`, and its
+  connection does nothing else until the last row is read, which closing the
+  result does too. Neither driver's `Statement.cancel()` reaches a query once
+  its first rows are in: PostgreSQL's is canceled through
+  `PGConnection.cancelQuery()`, MySQL's and MariaDB's by a `KILL QUERY` over a
+  second connection, opened for it and checked to be on the same server.
+- **A transfer into its own session** commits on the connection it reads from,
+  which on PostgreSQL ends the read, and which MySQL refuses. There the source
+  query runs on a second connection, opened as the session was and pointed at
+  the session's database or search path, role, time zone and SQL mode. When
+  there is none to be had, or the query fails on it — a temporary table is the
+  session's alone — the session reads the result whole, into the heap.
 - **Handle lifetime**: the `JOB_POLL` that first reports a terminal state
   (`done|failed|canceled`) unregisters the handle within that same call.
   Polls and cancels after that are `protocol` errors — once you have read a

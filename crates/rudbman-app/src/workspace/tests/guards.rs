@@ -146,6 +146,20 @@ fn a_running_transfer_outlasts_every_other_dialog(cx: &mut gpui::TestAppContext)
         .expect("the window is open");
 }
 
+/// A connection opened read-only is offered to a transfer as one, which is
+/// what the dialog refuses to write into.
+#[gpui::test]
+fn a_read_only_connection_reaches_the_transfer_dialog_as_one(cx: &mut gpui::TestAppContext) {
+    let (window, _) = workspace_over_h2("guards-read-only-target", cx);
+    window
+        .update(cx, |workspace, _window, _cx| {
+            assert!(!workspace.transfer_targets()[0].read_only);
+            workspace.connections[0].profile.read_only = true;
+            assert!(workspace.transfer_targets()[0].read_only);
+        })
+        .expect("the window is open");
+}
+
 /// The data pane on top of the active pane, which the staging tests write
 /// into.
 fn active_data(workspace: &Workspace) -> Entity<DataPane> {

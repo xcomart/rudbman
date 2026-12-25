@@ -49,7 +49,8 @@
 //! the answer the same way.
 
 use rudbman_jdbc::{
-    Batch, ColumnInfo, ColumnKind, Cursor, Error as JdbcError, Session, StatementSpec, Value,
+    Batch, CancelToken, ColumnInfo, ColumnKind, Cursor, Error as JdbcError, Session, StatementSpec,
+    Value,
 };
 use rugpui_grid::{GridCell, GridColumn, GridColumnKind, GridSource, GridSourceState};
 
@@ -452,14 +453,17 @@ pub struct ReadPage {
 /// pane landing in that gap is exactly what makes MariaDB's Connector/J read
 /// the rest of it into the heap (`fetchRemaining`).
 ///
-/// `timeout_s` is the statement's query timeout in seconds, `0` for none.
+/// `timeout_s` is the statement's query timeout in seconds, `0` for none, and
+/// `token` what a cancel of the read goes through, when it can be canceled.
 pub fn read_page(
     session: &Session,
     sql: &str,
     limit: u32,
     timeout_s: u32,
+    token: Option<&CancelToken>,
 ) -> Result<Option<ReadPage>, JdbcError> {
-    let cursor = session.execute(&StatementSpec::new(sql.to_string()).with_timeout_s(timeout_s))?;
+    let spec = StatementSpec::new(sql.to_string()).with_timeout_s(timeout_s);
+    let cursor = session.execute_with(&spec, token)?;
     if !cursor.result().has_result_set {
         return Ok(None);
     }

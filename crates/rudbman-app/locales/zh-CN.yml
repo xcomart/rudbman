@@ -757,6 +757,7 @@ transfer:
   failed_unknown: 传输失败，桥接层没有给出原因。
   choose_target: 请选择要把数据行复制到的连接。
   no_other_connection: 没有打开其他连接。请打开要复制到的连接，或选择此连接并填写另一个表名。
+  read_only: "目标连接为只读，无法向其中复制数据行。"
   same_table: 目标就是源表本身。请选择其他连接、模式（Schema）或表。
   truncate_confirm: "开始复制前将删除 %{table} 中的所有行。"
   truncate_confirm_rows: "开始复制前将删除 %{table} 中的全部 %{rows} 行。"

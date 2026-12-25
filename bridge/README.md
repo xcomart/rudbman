@@ -62,11 +62,11 @@ one after every call, clears it and reports it as a JNI error.
 | `0x03` | `PING` | session | — | — | JSON `{ok, elapsed_ms}` |
 | `0x04` | `SESSION_INFO` | session | — | — | JSON product / driver / capability facts |
 | `0x10` | `DESCRIBE` | session | — | JSON `{kind, …}` | JSON `{kind, items[]}` (`ddl`: `{kind, ddl, source}`) |
-| `0x20` | `EXECUTE` | session | — | JSON statement spec | JSON `{cursor, columns[], update_count, has_result_set, has_more}` |
+| `0x20` | `EXECUTE` | session | request, 0 = none | JSON statement spec | JSON `{cursor, columns[], update_count, has_result_set, has_more}` |
 | `0x21` | `FETCH` | cursor | max rows | — | binary `RDB1` batch |
 | `0x22` | `MORE_RESULTS` | cursor | — | — | JSON, same shape as `EXECUTE` |
 | `0x23` | `CLOSE_CURSOR` | cursor | — | — | — |
-| `0x24` | `CANCEL` | session | — | — | JSON `{canceled}` |
+| `0x24` | `CANCEL` | session | request, 0 = all | — | JSON `{canceled}` |
 | `0x25` | `LOB_READ` | cursor | — | JSON `{id, offset, length}` | binary |
 | `0x30` | `SET_AUTOCOMMIT` | session | 0/1 | — | — |
 | `0x31` | `COMMIT` | session | — | — | — |
@@ -443,8 +443,8 @@ script file) and `transfer` (a query on one session → a table on another).
   poll unregisters it in the same call; a second poll is a `protocol` error. Stop
   polling as soon as a terminal state arrives, and never cancel afterwards.
 - **Specification errors are synchronous.** A bad `mode`, `charset`,
-  `on_error`, an unknown `target_session`, or an `upsert` whose target has no
-  primary key comes back as an ERROR envelope from `JOB_START` itself. The one
+  `on_error`, an unknown `target_session` or one opened `read_only`, or an
+  `upsert` whose target has no primary key comes back as an ERROR envelope from `JOB_START` itself. The one
   exception is an error that needs the query's result shape — a `column_map`
   naming a column the source did not return — which fails the job instead.
 - `rows_total` and `eta_s` are `null`: no `COUNT(*)` is run up front.
@@ -453,9 +453,10 @@ script file) and `transfer` (a query on one session → a table on another).
   file, and lags by up to one buffer for the ones that do, exact at the end.
 - `errors[]` holds error-envelope objects and is **capped at 100**; past that,
   dropped rows are only counted. `rows_skipped` is the total.
-- Cancellation sets a flag and calls `Statement.cancel()` on every statement the
-  job has in flight — two of them for a transfer. Each poll re-delivers the
-  cancel until the worker acknowledges it, because a cancel that lands in the
+- Cancellation sets a flag and interrupts every statement the job has in
+  flight — two of them for a transfer — with `Statement.cancel()`, or as the
+  product has it where that does not stop a read (below). Each poll re-delivers
+  the cancel until the worker acknowledges it, because a cancel that lands in the
   sliver before the driver enters execution cancels nothing.
 - An extract or a backup writes to a hidden sibling of `output.path` and only
   renames it over the target once the job is `done`. A `failed` or `canceled`
@@ -465,6 +466,29 @@ script file) and `transfer` (a query on one session → a table on another).
 - `CLOSE_SESSION` cancels and unregisters the jobs that use that session, **in
   either direction** — a transfer holds the target's connection lock too, and
   closing it would otherwise wait on a lock only a cancel releases.
+
+**Every job reads through `job/StreamingRead`**, so that a table may be larger
+than the heap. `Vendor.streaming` says what makes the product's driver stream:
+
+| product | how | meanwhile |
+|---|---|---|
+| PostgreSQL | auto-commit off, a fetch size | a commit ends the read; `Statement.cancel()` stops working after the first fetch |
+| MySQL | fetch size `Integer.MIN_VALUE` | the connection refuses any other statement; `Statement.cancel()` stops working after `executeQuery`; closing the result reads what is left of it |
+| MariaDB, or its driver | a fetch size | another statement reads what is left into the heap, closing reads it too |
+| CockroachDB | does not: it keeps no result open beside another statement, and pgjdbc sends some of its own | the result is in the heap |
+| any other | a fetch size | — |
+
+- Auto-commit is turned off for one table and on again after it, on every way
+  out; a session whose auto-commit cannot be restored is marked unusable. A
+  session in manual-commit mode is in the user's transaction: the read is
+  fenced with a savepoint, and neither commits nor rolls back.
+- A cancel that `Statement.cancel()` would lose goes through
+  `PGConnection.cancelQuery()` on PostgreSQL, and on MySQL and MariaDB as
+  `KILL QUERY` over a second connection (`Session.connectAgain`), which first
+  checks that it is on the same server. The latter also runs before a result is
+  closed early, so that closing it has nothing left to read. A user who cannot
+  open a second connection waits for the next row.
+- A job must not run a statement on the connection while it takes the rows.
 
 **Extract and backup** keep the foreign keys out of the creation order's way,
 because two tables that reference each other cannot be created in any order at
@@ -521,9 +545,14 @@ counts the compressed file, matching its size.
 
 **Transfer** holds both connection locks for the whole stream, taken in ascending
 session-handle order so that two transfers in opposite directions cannot
-deadlock; a transfer into its own session is safe on the reentrant lock. Values
-move by `getObject` / `setObject`, so type coercion is the target driver's
-problem and an exotic vendor type is a known edge that takes the `on_error` path.
+deadlock; a transfer into its own session is safe on the reentrant lock. On the
+products above that cannot write on a connection they read from, such a transfer
+reads over a second connection, pointed where the session is by now
+(`Vendor.follow`: database or search path, role, time zone, SQL mode); when there
+is none to be had, or the query fails there because only the session sees a
+temporary table, the session reads the result whole first. Values move by
+`getObject` / `setObject`, so type coercion is the target driver's problem and
+an exotic vendor type is a known edge that takes the `on_error` path.
 The target's auto-commit is turned off and restored at the end; a commit happens
 every `commit_every` rows (`0` = once at the end) and once on success. **A cancel
 or a failure rolls back the uncommitted tail and leaves what was committed**,
@@ -662,6 +691,13 @@ The viewer displays up to 1 MiB; export and file replacement use the entire body
   interrupt. The cursor table is a `ConcurrentHashMap` for exactly this, and
   cursors are registered *before* the statement executes. `Statement.cancel()` is
   the one JDBC method documented as callable from another thread.
+- A session is shared by callers that must not cancel each other. `EXECUTE` takes
+  the number of the request it runs for in `arg`, and `CANCEL` with that number
+  reaches only that request's cursor, and only while a call on it is running. One
+  that arrives before the statement has started — it may be waiting for the lock a
+  job holds — is remembered, and the `EXECUTE` answers an `interrupted` error
+  instead of running. The caller never uses a number twice. `arg` 0 on either is
+  the whole session, as it was before requests had numbers.
 - Handles are never reused, so a stale handle is always reported as a stale
   handle and never mistaken for a live object.
 - A job runs on its own daemon thread and takes the session's connection lock for
@@ -712,6 +748,7 @@ src/main/java/comart/rudbman/bridge/
 │   ├── ExtractJob.java    kind: "extract"
 │   ├── BackupJob.java     kind: "backup"
 │   ├── TransferJob.java   kind: "transfer"
+│   ├── StreamingRead.java one query of a job, its rows never all in the heap
 │   ├── Scripts.java       DROP and batched INSERT text, shared by the two writers
 │   ├── Literals.java      value → SQL literal or plain text, per dialect
 │   ├── ScriptOut.java     counting, charset-encoding, optionally gzipped output
@@ -791,6 +828,17 @@ backup of the restore is the backup it came from. A product with no
 `RUDBMAN_TEST_*_URL` is skipped; `RUDBMAN_TEST_*_CONTAINER` names its
 container when it is not the one compose starts. H2 and SQLite always run.
 CI runs it in the two container jobs.
+
+`StreamingReadTest` is the same kind of task, on the same variables:
+
+```
+./gradlew streamingReads
+```
+
+On PostgreSQL, MySQL and MariaDB it backs up, extracts and transfers a table of
+300 MB on a heap of 128 MB, and cancels reads whose rows are slow to come. What
+a read does to the session's transaction needs no server: `JobTransactionTest`.
+CI runs it beside the round trip.
 
 ## Known gaps
 

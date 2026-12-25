@@ -26,7 +26,7 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rudbman_jdbc::{
     BackupDataOptions, BackupSpec, Batch, BridgeErrorKind, ColumnKind, Compression, ConnectionSpec,
@@ -897,6 +897,111 @@ fn cancel_reaches_a_statement_the_worker_is_blocked_in() {
         0,
         "nothing was running, which is not an error"
     );
+}
+
+/// Runs a statement that keeps the session busy for two seconds and answers
+/// with what became of it. H2 looks for a cancel every 128 rows, so one that
+/// reached it would end it early.
+fn nap(session: &Session) -> Result<(), Error> {
+    let cursor = session.execute(&StatementSpec::new(
+        "select max(nap(1)) from system_range(1, 2000)",
+    ))?;
+    cursor.fetch(1).map(drop)
+}
+
+#[test]
+fn a_token_stops_a_statement_waiting_behind_another_callers() {
+    let session = session();
+    exec(
+        &session,
+        "create alias nap for 'java.lang.Thread.sleep(long)'",
+    );
+    exec(&session, "create table w(id int, txt varchar(40))");
+    let token = session.cancel_token();
+
+    std::thread::scope(|scope| {
+        let busy = scope.spawn(|| nap(&session));
+        std::thread::sleep(Duration::from_millis(300));
+        let waiting = scope.spawn(|| {
+            session.execute_with(
+                &StatementSpec::new("insert into w values (1, null)"),
+                Some(&token),
+            )
+        });
+        std::thread::sleep(Duration::from_millis(300));
+
+        assert!(
+            !token.cancel().expect("cancel is answered"),
+            "the statement it waits behind is not the token's"
+        );
+        let refused = waiting.join().expect("no panic");
+        assert!(matches!(refused, Err(Error::Canceled)), "{refused:?}");
+        assert!(
+            !busy.is_finished(),
+            "the canceled statement waited for the other one to end"
+        );
+        busy.join()
+            .expect("no panic")
+            .expect("the other caller's statement ran to its end");
+    });
+
+    assert!(rows_of(&session, "w").is_empty(), "it ran all the same");
+    // The same token starts nothing more; a new one is a new run.
+    let insert = StatementSpec::new("insert into w values (2, null)");
+    assert!(matches!(
+        session.execute_with(&insert, Some(&token)),
+        Err(Error::Canceled)
+    ));
+    session
+        .execute_with(&insert, Some(&session.cancel_token()))
+        .expect("a stopped token leaves the next one alone");
+    assert_eq!(rows_of(&session, "w"), [(2, None)]);
+}
+
+#[test]
+fn a_token_interrupts_its_own_statement_the_moment_it_is_sent() {
+    let session = session();
+    // No waiting for the statement to be under way first: whichever side of its
+    // start the cancel lands on, one is enough.
+    for _ in 0..20 {
+        let token = session.cancel_token();
+        let started = Instant::now();
+        std::thread::scope(|scope| {
+            let running = scope.spawn(|| {
+                session.execute_with(
+                    &StatementSpec::new(
+                        "select count(*) from system_range(1, 200000) a, \
+                         system_range(1, 200000) b where a.x <> b.x",
+                    )
+                    // What ends it, late, should the cancel ever miss.
+                    .with_timeout_s(20),
+                    Some(&token),
+                )
+            });
+            token.cancel().expect("cancel is answered");
+            assert!(running.join().expect("no panic").is_err());
+        });
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+    assert!(session.ping().expect("still alive").ok);
+}
+
+#[test]
+fn a_kept_cursor_reads_on_after_its_token_was_stopped() {
+    let session = session();
+    let token = session.cancel_token();
+    let rows = StatementSpec::new("select x from system_range(1, 30)").with_fetch_size(10);
+    let mut kept = session.execute_with(&rows, Some(&token)).expect("executes");
+    let dropped = session.execute_with(&rows, Some(&token)).expect("executes");
+    assert_eq!(kept.fetch(10).expect("fetches").rows(), 10);
+
+    kept.detach();
+    assert!(!token.cancel().expect("cancel is answered"), "nothing runs");
+
+    assert_eq!(kept.fetch(10).expect("no longer the run's").rows(), 10);
+    assert!(matches!(dropped.fetch(10), Err(Error::Canceled)));
+    // Closing is not a read: the token keeps no statement open.
+    dropped.close().expect("closes");
 }
 
 // --- jobs: the data plane --------------------------------------------------

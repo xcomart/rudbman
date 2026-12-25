@@ -476,11 +476,11 @@ fn escape_stops_a_running_statement_and_otherwise_passes_on(cx: &mut TestAppCont
         .update(&mut cx, |pane, _window, _cx| {
             assert!(!pane.is_running());
             // Standing in for a statement in flight: the cancel goes to the
-            // driver through the canceller, which an idle session shrugs off.
+            // driver through the token, which has nothing to stop here.
             pane.run = RunState::Running(Box::new(Running {
                 generation: pane.generation,
                 started: Instant::now(),
-                canceller: connected.session().canceller(),
+                canceller: connected.session().cancel_token(),
                 canceling: false,
             }));
         })

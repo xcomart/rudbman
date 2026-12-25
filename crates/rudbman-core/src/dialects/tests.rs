@@ -67,6 +67,25 @@ fn profiles_load_with_what_they_bring() {
     );
 }
 
+/// A profile's connection properties are asked of the report at each connect and
+/// kept out of the definition, which is saved; one that does not load has none.
+#[test]
+fn a_profiles_properties_are_the_reports_to_give() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let text = format!("{TIDB}  props:\n    useSSL: \"false\"\n");
+    write(dir.path(), "tidb.yml", &text);
+    write(dir.path(), "tidb.groovy", SCRIPT);
+    write(
+        dir.path(),
+        "lost.yml",
+        &text.replace("base: mysql", "base: nowhere"),
+    );
+    let report = load_from(dir.path());
+    assert_eq!(report.driver_props("TiDB")["useSSL"], "false");
+    assert!(report.driver_props("lost").is_empty(), "did not load");
+    assert!(report.driver_props("mysql").is_empty(), "a built-in");
+}
+
 #[test]
 fn a_profile_that_fails_says_why_and_brings_nothing() {
     let dir = tempfile::tempdir().expect("tempdir");

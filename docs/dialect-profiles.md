@@ -347,6 +347,8 @@ driver:
   url_template: "jdbc:mysql://{host}:{port}/{database}"
   default_port: 4000            # optional; none for a file-backed database
   icon: tidb                    # optional; a mark the application ships, or an image file
+  props:                        # optional; connection properties, all text
+    readOnlyPropagatesToServer: "false"
 ```
 
 A driver definition of the profile's product, its id and `dialect` the
@@ -354,6 +356,13 @@ profile's id. It is offered to `drivers.json` once, the way a built-in
 definition released since the file was written is (§12): the user may change
 it or delete it, and a deleted one is not offered again. Only a profile that
 loads offers one.
+
+`props` are the connection properties the product needs of its driver. They
+are not part of the definition: every connection whose driver names the profile
+takes them from the profile as it opens (`Report::driver_props`), so a
+definition saved before the profile had them has them too. A driver
+definition's own properties, which only rudbgen's have, go over them, and the
+connection's go over both.
 
 `icon` is drawn beside the driver in the connection dialog's picker and the
 driver manager's list. It names a mark both applications ship (`mysql`,
@@ -805,8 +814,8 @@ code (§1).
 
 | Profile | Base | Driver | What the profile carries |
 | --- | --- | --- | --- |
-| `tidb` | `mysql` | MySQL Connector/J | its words; `triggers: null`; sequences from `information_schema.SEQUENCES` and their text from `SHOW CREATE SEQUENCE`; `tidb.groovy`: a sequence's value from `SHOW TABLE ... NEXT_ROW_ID`, set back with `SETVAL` |
-| `cockroachdb` | `postgres` | PostgreSQL JDBC | its words; `alter.unique_drop`; the text of a sequence from `SHOW CREATE SEQUENCE` and of a trigger from `crdb_internal.create_trigger_statements` |
+| `tidb` | `mysql` | MySQL Connector/J (`readOnlyPropagatesToServer=false`) | its words; `triggers: null`; sequences from `information_schema.SEQUENCES` and their text from `SHOW CREATE SEQUENCE`; `tidb.groovy`: a sequence's value from `SHOW TABLE ... NEXT_ROW_ID`, set back with `SETVAL` |
+| `cockroachdb` | `postgres` | PostgreSQL JDBC 42.7.14 | its words; `alter.unique_drop`; the text of a sequence from `SHOW CREATE SEQUENCE` and of a trigger from `crdb_internal.create_trigger_statements` |
 | `firebird` | `generic` | Jaybird (`?encoding=UTF8`) | the whole `sql` half, `alter.column_move: position` and the four actions without `RESTRICT` among it; the catalog from the `RDB$` tables; `firebird.groovy`: a trigger's type code read as its timing and events, a sequence's value and `RESTART`, a routine's header rebuilt from `RDB$FIELDS`, and the constraint behind each index |
 
 What the products themselves do not do, which their profiles report rather
@@ -815,9 +824,12 @@ than paper over:
 - **TiDB** has no triggers and no stored routines. It ignores `CHECK`
   unless `tidb_enable_check_constraint` is on, and does not drop a
   clustered primary key. A sequence resumes past the values its nodes have
-  cached, not at the next one.
+  cached, not at the next one. It has no `SET SESSION TRANSACTION READ ONLY`,
+  so a read-only connection is the driver's to keep, not the server's.
 - **CockroachDB** does not drop a primary key on its own; a table's key is
-  changed with `ALTER PRIMARY KEY`.
+  changed with `ALTER PRIMARY KEY`. It answers the metadata queries of the
+  PostgreSQL driver's 42.7.15 with a syntax error, so its profile stays at
+  42.7.14.
 - **Firebird** has no catalogs or schemas, no statement that renames a table,
   and no `IF EXISTS`. Its DDL takes turns between sessions: two sessions
   changing the catalog at once fail with an update conflict.

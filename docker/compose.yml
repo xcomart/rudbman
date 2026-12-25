@@ -24,11 +24,13 @@
 #     export RUDBMAN_TEST_COCKROACH_URL='jdbc:postgresql://127.0.0.1:56257/defaultdb?sslmode=disable'
 #     export RUDBMAN_TEST_FIREBIRD_URL='jdbc:firebird://127.0.0.1:53050//var/lib/firebird/data/rudbman.fdb?encoding=UTF8'
 #     cargo test -p rudbman-jdbc --test containers
-#     (cd bridge && ./gradlew backupRoundTrip)
+#     (cd bridge && ./gradlew backupRoundTrip streamingReads)
 #
-# The second command backs each server's fixture up and restores it with the
+# `backupRoundTrip` backs each server's fixture up and restores it with the
 # server's own client inside the container named here (`docker exec`), then
-# compares the two - see BackupRoundTripTest.
+# compares the two - see BackupRoundTripTest. `streamingReads` runs the jobs
+# over a table larger than their heap on PostgreSQL, MySQL and MariaDB - see
+# StreamingReadTest.
 #
 # The user and the password default to `rudbman`/`rudbman`, matching this
 # file, for every service except SQL Server; RUDBMAN_TEST_PG_USER,

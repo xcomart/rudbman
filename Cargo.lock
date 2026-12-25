@@ -5550,8 +5550,8 @@ dependencies = [
 
 [[package]]
 name = "rudbkit-core"
-version = "0.1.9"
-source = "git+https://github.com/xcomart/rudbkit?rev=39913283bac97eba4b8a20210397d5fccbbfd078#39913283bac97eba4b8a20210397d5fccbbfd078"
+version = "0.1.10"
+source = "git+https://github.com/xcomart/rudbkit?rev=89df9b2e76c9c867fb463145e93f6d2e2034c575#89df9b2e76c9c867fb463145e93f6d2e2034c575"
 dependencies = [
  "anyhow",
  "log",
@@ -5564,8 +5564,8 @@ dependencies = [
 
 [[package]]
 name = "rudbkit-jdbc"
-version = "0.1.9"
-source = "git+https://github.com/xcomart/rudbkit?rev=39913283bac97eba4b8a20210397d5fccbbfd078#39913283bac97eba4b8a20210397d5fccbbfd078"
+version = "0.1.10"
+source = "git+https://github.com/xcomart/rudbkit?rev=89df9b2e76c9c867fb463145e93f6d2e2034c575#89df9b2e76c9c867fb463145e93f6d2e2034c575"
 dependencies = [
  "jni",
  "log",
@@ -5575,8 +5575,8 @@ dependencies = [
 
 [[package]]
 name = "rudbkit-ssh"
-version = "0.1.9"
-source = "git+https://github.com/xcomart/rudbkit?rev=39913283bac97eba4b8a20210397d5fccbbfd078#39913283bac97eba4b8a20210397d5fccbbfd078"
+version = "0.1.10"
+source = "git+https://github.com/xcomart/rudbkit?rev=89df9b2e76c9c867fb463145e93f6d2e2034c575#89df9b2e76c9c867fb463145e93f6d2e2034c575"
 dependencies = [
  "async-trait",
  "futures",
@@ -5590,7 +5590,7 @@ dependencies = [
 
 [[package]]
 name = "rudbman-app"
-version = "0.3.13"
+version = "0.3.14"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5627,7 +5627,7 @@ dependencies = [
 
 [[package]]
 name = "rudbman-core"
-version = "0.3.13"
+version = "0.3.14"
 dependencies = [
  "anyhow",
  "directories",
@@ -5645,7 +5645,7 @@ dependencies = [
 
 [[package]]
 name = "rudbman-erd"
-version = "0.3.13"
+version = "0.3.14"
 dependencies = [
  "gpui",
  "rugpui",
@@ -5654,7 +5654,7 @@ dependencies = [
 
 [[package]]
 name = "rudbman-jdbc"
-version = "0.3.13"
+version = "0.3.14"
 dependencies = [
  "anyhow",
  "jni",
@@ -5671,7 +5671,7 @@ dependencies = [
 
 [[package]]
 name = "rudbman-sql"
-version = "0.3.13"
+version = "0.3.14"
 
 [[package]]
 name = "rugpui"

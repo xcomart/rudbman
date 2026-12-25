@@ -29,7 +29,8 @@ pub enum Op {
     SessionInfo,
     /// Metadata query. Handle: session. Request: `{kind, …}`.
     Describe,
-    /// Run a statement. Handle: session. Request: a statement spec.
+    /// Run a statement. Handle: session. `arg`: the number of the request it
+    /// runs for, which [`Op::Cancel`] may name, or 0. Request: a statement spec.
     Execute,
     /// Read the next batch. Handle: cursor. `arg`: the row limit. Response: an
     /// `RDB1` batch, which is why this path parses no JSON at all.
@@ -38,7 +39,9 @@ pub enum Op {
     MoreResults,
     /// Close a cursor. Handle: cursor.
     CloseCursor,
-    /// Cancel whatever is running on a session. Handle: session.
+    /// Cancel what is running on a session. Handle: session. `arg`: the request
+    /// to cancel — also before its statement has started — or 0 for every
+    /// statement of the session.
     ///
     /// The one operation that arrives on a thread other than the session
     /// worker — the worker is blocked inside the statement being canceled.
