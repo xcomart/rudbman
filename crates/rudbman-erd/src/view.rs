@@ -29,8 +29,8 @@ use std::rc::Rc;
 
 use gpui::{
     AnyElement, App, Context, DragMoveEvent, ElementId, EventEmitter, FocusHandle, Focusable,
-    KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
-    ScrollWheelEvent, Window, actions, canvas, div, prelude::*,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollEvent, Window,
+    actions, canvas, div, prelude::*,
 };
 use rugpui::scrollbar::{
     DraggedThumb, Scrollbar, ScrollbarAxis, ScrollbarState, hide_later, hide_now,
@@ -426,13 +426,8 @@ impl ErdView {
         }
     }
 
-    fn on_scroll_wheel(
-        &mut self,
-        event: &ScrollWheelEvent,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.viewport.scroll(event) {
+    fn on_scroll(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.viewport.scroll(event, cx) {
             cx.notify();
         }
     }
@@ -643,7 +638,7 @@ impl Render for ErdView {
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_mouse_down))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
-            .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))
+            .on_scroll(cx.listener(Self::on_scroll))
             .on_drag_move::<DraggedThumb>(cx.listener(Self::on_drag_bar))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             // A box dragged out of the window lets go with the pointer outside,
@@ -668,14 +663,14 @@ pub fn init(cx: &mut App) {
     };
 
     cx.bind_keys([
-        KeyBinding::new(
+        rugpui::key_binding(
             &format!("{modifier}-shift-a"),
             AutoArrange,
             Some(KEY_CONTEXT),
         ),
         // `L` for logical, and free: nothing in the app, the editor, the grid
         // or the other canvas claims this chord.
-        KeyBinding::new(
+        rugpui::key_binding(
             &format!("{modifier}-shift-l"),
             ToggleNames,
             Some(KEY_CONTEXT),
@@ -820,33 +815,19 @@ mod tests {
         wheel(&mut cx, window_point(100., 100.), -120., Modifiers::none());
         assert_eq!(erd.read(&mut cx, |erd| erd.zoom()), 1.);
 
-        wheel(
-            &mut cx,
-            window_point(100., 100.),
-            -100.,
-            Modifiers::secondary_key(),
-        );
+        let secondary = cx.update(|_, cx| Modifiers::secondary_key(cx));
+        wheel(&mut cx, window_point(100., 100.), -100., secondary);
         let zoomed = erd.read(&mut cx, |erd| erd.zoom());
         assert!(zoomed < 1., "the scale stayed at {zoomed}");
 
         // And it stops at the floor rather than running away.
         for _ in 0..40 {
-            wheel(
-                &mut cx,
-                window_point(100., 100.),
-                -200.,
-                Modifiers::secondary_key(),
-            );
+            wheel(&mut cx, window_point(100., 100.), -200., secondary);
         }
         assert_eq!(erd.read(&mut cx, |erd| erd.zoom()), MIN_ZOOM);
 
         for _ in 0..80 {
-            wheel(
-                &mut cx,
-                window_point(100., 100.),
-                200.,
-                Modifiers::secondary_key(),
-            );
+            wheel(&mut cx, window_point(100., 100.), 200., secondary);
         }
         assert_eq!(erd.read(&mut cx, |erd| erd.zoom()), MAX_ZOOM);
     }

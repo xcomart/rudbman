@@ -36,9 +36,8 @@ use std::collections::HashSet;
 use std::rc::Rc;
 
 use gpui::{
-    App, Bounds, ContentMask, Hsla, IsZero, KeyBinding, PaintQuad, PathBuilder, Pixels, Point,
-    ScrollWheelEvent, ShapedLine, SharedString, TextAlign, TextRun, Window, actions, fill, outline,
-    point, px, size,
+    App, Bounds, ContentMask, Hsla, IsZero, PaintQuad, PathBuilder, Pixels, Point, ScrollEvent,
+    ShapedLine, SharedString, TextAlign, TextRun, Window, actions, fill, outline, point, px, size,
 };
 use rugpui::scrollbar::ScrollbarAxis;
 use rugpui::theme::Theme;
@@ -122,10 +121,10 @@ pub(crate) fn init(cx: &mut App) {
     };
 
     cx.bind_keys([
-        KeyBinding::new(&format!("{modifier}-="), ZoomIn, Some(CANVAS_KEY_CONTEXT)),
-        KeyBinding::new(&format!("{modifier}-+"), ZoomIn, Some(CANVAS_KEY_CONTEXT)),
-        KeyBinding::new(&format!("{modifier}--"), ZoomOut, Some(CANVAS_KEY_CONTEXT)),
-        KeyBinding::new(
+        rugpui::key_binding(&format!("{modifier}-="), ZoomIn, Some(CANVAS_KEY_CONTEXT)),
+        rugpui::key_binding(&format!("{modifier}-+"), ZoomIn, Some(CANVAS_KEY_CONTEXT)),
+        rugpui::key_binding(&format!("{modifier}--"), ZoomOut, Some(CANVAS_KEY_CONTEXT)),
+        rugpui::key_binding(
             &format!("{modifier}-0"),
             ZoomActual,
             Some(CANVAS_KEY_CONTEXT),
@@ -304,12 +303,12 @@ impl Viewport {
     }
 
     /// Pans or zooms with the wheel, and says whether anything changed.
-    pub(crate) fn scroll(&mut self, event: &ScrollWheelEvent) -> bool {
+    pub(crate) fn scroll(&mut self, event: &ScrollEvent, cx: &App) -> bool {
         let delta = event.delta.pixel_delta(px(ROW_HEIGHT));
 
         // The secondary modifier — command on macOS, control everywhere else —
         // is what every canvas in this app turns the wheel into a zoom with.
-        if event.modifiers.secondary() {
+        if event.modifiers.secondary(cx) {
             if delta.y.is_zero() {
                 return false;
             }
@@ -971,7 +970,7 @@ pub(crate) mod test_support {
     use gpui::{
         AppContext as _, Context, Entity, EventEmitter, Focusable, IntoElement, Modifiers,
         MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels,
-        Point, Render, ScrollDelta, ScrollWheelEvent, Styled as _, TestAppContext, TouchPhase,
+        Point, Render, ScrollDelta, ScrollEvent, Styled as _, TestAppContext, TouchPhase,
         VisualTestContext, Window, div, point, px,
     };
 
@@ -1115,11 +1114,12 @@ pub(crate) mod test_support {
         dy: f32,
         modifiers: Modifiers,
     ) {
-        cx.simulate_event(ScrollWheelEvent {
+        cx.simulate_event(ScrollEvent {
             position: at,
             delta: ScrollDelta::Pixels(point(px(0.), px(dy))),
             modifiers,
             touch_phase: TouchPhase::Moved,
+            ..Default::default()
         });
         cx.run_until_parked();
     }

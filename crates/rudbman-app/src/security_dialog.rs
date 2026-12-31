@@ -2837,7 +2837,7 @@ mod tests {
             .expect("the window is open");
         assert!(reach > px(0.), "the box has something to scroll");
         for _ in 0..40 {
-            cx.simulate_event(gpui::ScrollWheelEvent {
+            cx.simulate_event(gpui::ScrollEvent {
                 position: detail.center(),
                 delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-40.))),
                 ..Default::default()

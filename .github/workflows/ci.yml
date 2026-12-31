@@ -2,8 +2,8 @@
 #
 # Inherited from rulogman, whose notes still hold here — russh and ureq are
 # pinned to the `ring` backend so no NASM is needed anywhere, the OS-keychain
-# tests are `#[ignore]`d, and gpui comes from a pinned revision of Zed's
-# monorepo with four crates patched on top of it — plus one thing rulogman does
+# tests are `#[ignore]`d, and gpui comes from crates.io with four of its
+# crates patched — plus one thing rulogman does
 # not have: a JVM. Those four patched crates are no longer carried here: they
 # are vendored in [rugpui](https://github.com/xcomart/rugpui), the widget kit the
 # editor and the grid come from, and the root manifest's patch table points at
@@ -44,7 +44,7 @@ env:
   # the `latest stable` job below is where that shows up first, without
   # blocking. Keep it equal to rugpui's and rudbkit's pin, and bump it
   # deliberately, together with whatever new lints it brings.
-  RUST_TOOLCHAIN: "1.98.0"
+  RUST_TOOLCHAIN: "1.100.0"
 
 jobs:
   check:

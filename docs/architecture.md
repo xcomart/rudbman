@@ -48,7 +48,7 @@ What gets copied (paths relative to `crates/logman-app/src/`):
 | all of `logman-core/` | `crates/rudbman-core/` | `settings`/`profile`/`secrets`/`paths`. Only the profile schema is replaced |
 | `logman-ssh/` | `rudbkit-ssh` in [rudbkit](https://github.com/xcomart/rudbkit), used directly by `rudbman-app` | M1. Only transport, auth and host keys are inherited; shell and SFTP dropped, forwarding added (§9). Written here first, then moved to rudbkit with the profile's tunnel block and the JVM bootstrap (§3.3) |
 | `known_hosts.rs`, `verifier.rs` | `rudbman-core` / `rudbman-app` | Host key storage and the confirmation dialog |
-| `vendor/gpui/`, `vendor/gpui_linux/`, `vendor/gpui_macos/`, `vendor/gpui_windows/` | `vendor/` in [rugpui](https://github.com/xcomart/rugpui) (§3.2) | **Leave the `RULOGMAN PATCH` comments exactly where they are** — rugpui's copy is now the single one rulogman and rudbman both take. Do not remove them before upstream grows its own answer |
+| `vendor/gpui/`, `vendor/gpui_platform_linux/`, `vendor/gpui_platform_macos/`, `vendor/gpui_platform_windows/` | `vendor/` in [rugpui](https://github.com/xcomart/rugpui) (§3.2) | **Leave the `RULOGMAN PATCH` comments exactly where they are** — rugpui's copy is now the single one rulogman and rudbman both take. Do not remove them before upstream grows its own answer |
 
 What is not brought over: `logman-pty`, `logman-term`, `terminal_view.rs`,
 `file_panel.rs`, `connection.rs` (SSH shell only), `files.rs`, and
@@ -94,8 +94,8 @@ result schemas from `ResultSetMetaData`.
 
 ```
 rudbman/
-├── Cargo.toml                  workspace. gpui from a pinned Zed revision,
-│                            patched from rugpui's vendor/ by [patch."…/zed"]
+├── Cargo.toml                  workspace. gpui from crates.io, patched
+│                            from rugpui's vendor/ by [patch.crates-io]
 ├── docs/architecture.md        this document
 ├── bridge/                     Gradle project → rudbman-bridge.jar
 │   ├── build.gradle
@@ -243,10 +243,8 @@ them, and a test in `workspace/tests/settings.rs` asserts that both serialize to
 the same two `snake_case` words.
 
 The four patched gpui crates went to rugpui with the widgets, and rudbman's
-`[patch."https://github.com/zed-industries/zed"]` table points at that copy.
-Keeping one gpui in the binary is not a tidiness question: two would put two
-copies of every `Global` in the process, and the ones the widgets install would
-be invisible to the application.
+`[patch.crates-io]` table points at that copy. Cargo reads only the
+root workspace's patch table, so rugpui's own does not reach this build.
 
 ### 3.3 The database plumbing is a repository of its own too
 
@@ -2126,7 +2124,7 @@ relative search for the runtime and the JAR keeps working.
 
 CI (`ci.yml`, on pushes to `dev` and `main` and on pull requests) is a
 three-platform matrix: JDK setup → Gradle (`./gradlew build`) → cargo
-fmt/clippy/test on the pinned toolchain (`RUST_TOOLCHAIN`, 1.98.0). Beside it
+fmt/clippy/test on the pinned toolchain (`RUST_TOOLCHAIN`, 1.100.0). Beside it
 run a Linux `containers` job, a non-blocking `latest-stable` clippy and
 `cargo deny` (advisories non-blocking). `release.yml` first runs `verify` (the
 tag must equal `v` + `[workspace.package] version` and be contained in
@@ -2271,13 +2269,10 @@ Things logman and jdbgen already paid for.
   `RULOGMAN PATCH` comments in them — rugpui's copy is the single origin that
   rulogman takes too, and the markers are what lets a diff against upstream
   show the whole of what is carried
-- **Dropping rudbman's `[patch."https://github.com/zed-industries/zed"]`
-  table** → this workspace resolves gpui from Zed's monorepo while `rugpui`
-  resolves it from the patched copy, two gpui crates end up in one binary, and
-  the `Global`s the widgets install become invisible to the application:
-  nothing draws, and nothing says why. The table's revision and the four `rugpui`
-  dependencies' revision have to match — all eight entries move together, for
-  the same reason
+- **Dropping rudbman's `[patch.crates-io]` table** → the widgets are built
+  against the published gpui, which has none of the patches they call, and the
+  build fails inside rugpui. The table's revision and the four `rugpui`
+  dependencies' revision have to match: all eight entries move together
 - **Calling `apply_pending` or `clean_leftovers` before
   `rugpui_shell::init_process_identity`** → both read the identity through a
   process-wide slot that call fills, and answer as if there were nothing to do
