@@ -494,61 +494,71 @@ pub(super) fn run() {
         })
         .detach();
 
-        let bounds = opening_bounds(&settings.window, cx);
-        // Read once, here: `appears_transparent` is what strips the platform
-        // caption, and both Windows and macOS decide that when the window is
-        // created. Changing the setting later cannot reach an open window,
-        // which is why the settings dialog has to say a restart is needed.
-        let titlebar = settings.window.titlebar;
-        let opening = cx.open_window(
-            WindowOptions {
-                window_bounds: Some(bounds),
-                titlebar: Some(TitlebarOptions {
-                    title: Some(APP_NAME.into()),
-                    appears_transparent: titlebar == TitlebarStyle::Custom,
-                    // Ignored unless the caption is transparent; it moves the
-                    // traffic lights AppKit keeps drawing into the toolbar band
-                    // the app puts in the caption's place.
-                    traffic_light_position: (titlebar == TitlebarStyle::Custom)
-                        .then_some(TRAFFIC_LIGHT_ORIGIN),
-                }),
-                // Only the Linux backends read this. `appears_transparent`
-                // above means nothing to X11 and Wayland: the caption stays the
-                // compositor's until the window asks for client-side
-                // decorations outright. gpui falls back to server decorations
-                // on its own when no compositor is present, and
-                // [`draws_own_titlebar`] follows what the window actually got.
-                window_decorations: (titlebar == TitlebarStyle::Custom)
-                    .then_some(gpui::WindowDecorations::Client),
-                // The shadow band the frame will carry, announced before the
-                // window is mapped: X11 window managers disagree about extents
-                // that only arrive with the first frame, and xfwm4 shrank the
-                // window by the band on every launch.
-                client_inset: opening_client_inset(chrome_titlebar(titlebar)),
-                window_min_size: Some(min_window_size()),
-                app_id: Some(APP_ID.into()),
-                // A translucent or blurred window needs the platform surface to
-                // permit alpha; the body then tints its own background.
-                window_background: window_appearance(
-                    settings.window.background_blur,
-                    settings.window.background_opacity,
-                ),
-                ..Default::default()
-            },
-            move |window, cx| {
-                let workspace = cx.new(|cx| Workspace::new(titlebar, window, cx));
-                let handle = workspace.read(cx).focus_handle.clone();
-                window.focus(&handle, cx);
-                apply_caption_theme(window, &theme(cx), cx);
-                workspace
-            },
-        );
         // The window opens in a turn of its own, and dropping the task before
         // then would cancel it.
         cx.spawn(async move |cx| {
-            opening.await.expect("failed to open the rudbman window");
+            // Asked for again while Windows has no desktop to show it on.
+            rugpui_shell::open_first_window(cx, move |cx| open_main_window(&settings, cx))
+                .await
+                .expect("failed to open the rudbman window");
             cx.update(|cx| cx.activate(true));
         })
         .detach();
     });
+}
+
+/// Opens the window the launch shows, where and how `settings` left it.
+fn open_main_window(
+    settings: &AppSettings,
+    cx: &mut App,
+) -> Task<anyhow::Result<gpui::WindowHandle<Workspace>>> {
+    let bounds = opening_bounds(&settings.window, cx);
+    // Read once, here: `appears_transparent` is what strips the platform
+    // caption, and both Windows and macOS decide that when the window is
+    // created. Changing the setting later cannot reach an open window,
+    // which is why the settings dialog has to say a restart is needed.
+    let titlebar = settings.window.titlebar;
+    cx.open_window(
+        WindowOptions {
+            window_bounds: Some(bounds),
+            titlebar: Some(TitlebarOptions {
+                title: Some(APP_NAME.into()),
+                appears_transparent: titlebar == TitlebarStyle::Custom,
+                // Ignored unless the caption is transparent; it moves the
+                // traffic lights AppKit keeps drawing into the toolbar band
+                // the app puts in the caption's place.
+                traffic_light_position: (titlebar == TitlebarStyle::Custom)
+                    .then_some(TRAFFIC_LIGHT_ORIGIN),
+            }),
+            // Only the Linux backends read this. `appears_transparent`
+            // above means nothing to X11 and Wayland: the caption stays the
+            // compositor's until the window asks for client-side
+            // decorations outright. gpui falls back to server decorations
+            // on its own when no compositor is present, and
+            // [`draws_own_titlebar`] follows what the window actually got.
+            window_decorations: (titlebar == TitlebarStyle::Custom)
+                .then_some(gpui::WindowDecorations::Client),
+            // The shadow band the frame will carry, announced before the
+            // window is mapped: X11 window managers disagree about extents
+            // that only arrive with the first frame, and xfwm4 shrank the
+            // window by the band on every launch.
+            client_inset: opening_client_inset(chrome_titlebar(titlebar)),
+            window_min_size: Some(min_window_size()),
+            app_id: Some(APP_ID.into()),
+            // A translucent or blurred window needs the platform surface to
+            // permit alpha; the body then tints its own background.
+            window_background: window_appearance(
+                settings.window.background_blur,
+                settings.window.background_opacity,
+            ),
+            ..Default::default()
+        },
+        move |window, cx| {
+            let workspace = cx.new(|cx| Workspace::new(titlebar, window, cx));
+            let handle = workspace.read(cx).focus_handle.clone();
+            window.focus(&handle, cx);
+            apply_caption_theme(window, &theme(cx), cx);
+            workspace
+        },
+    )
 }

@@ -34,10 +34,10 @@ members = ["crates/*"]
 # `rugpui-shell` and `vendor/gpui*` siblings) to `.cargo/config.toml`, which is
 # not committed.
 [patch.crates-io]
-gpui = { git = "https://github.com/xcomart/rugpui", rev = "69abba6cddf773d4ee39ddc4dbf41f78aa9bdbfd" }
-gpui_platform_linux = { git = "https://github.com/xcomart/rugpui", rev = "69abba6cddf773d4ee39ddc4dbf41f78aa9bdbfd" }
-gpui_platform_macos = { git = "https://github.com/xcomart/rugpui", rev = "69abba6cddf773d4ee39ddc4dbf41f78aa9bdbfd" }
-gpui_platform_windows = { git = "https://github.com/xcomart/rugpui", rev = "69abba6cddf773d4ee39ddc4dbf41f78aa9bdbfd" }
+gpui = { git = "https://github.com/xcomart/rugpui", rev = "65bf9e653669ebcfc48131bee9493b470ba2ecbe" }
+gpui_platform_linux = { git = "https://github.com/xcomart/rugpui", rev = "65bf9e653669ebcfc48131bee9493b470ba2ecbe" }
+gpui_platform_macos = { git = "https://github.com/xcomart/rugpui", rev = "65bf9e653669ebcfc48131bee9493b470ba2ecbe" }
+gpui_platform_windows = { git = "https://github.com/xcomart/rugpui", rev = "65bf9e653669ebcfc48131bee9493b470ba2ecbe" }
 
 [workspace.package]
 version = "0.3.14"
@@ -166,10 +166,10 @@ jni = { version = "0.22", features = ["invocation"] }
 #
 # The same `rev` of `https://github.com/xcomart/rugpui` as the patch table at
 # the top of this file.
-rugpui = { git = "https://github.com/xcomart/rugpui", rev = "69abba6cddf773d4ee39ddc4dbf41f78aa9bdbfd" }
-rugpui-grid = { git = "https://github.com/xcomart/rugpui", rev = "69abba6cddf773d4ee39ddc4dbf41f78aa9bdbfd" }
-rugpui-editor = { git = "https://github.com/xcomart/rugpui", rev = "69abba6cddf773d4ee39ddc4dbf41f78aa9bdbfd" }
-rugpui-shell = { git = "https://github.com/xcomart/rugpui", rev = "69abba6cddf773d4ee39ddc4dbf41f78aa9bdbfd" }
+rugpui = { git = "https://github.com/xcomart/rugpui", rev = "65bf9e653669ebcfc48131bee9493b470ba2ecbe" }
+rugpui-grid = { git = "https://github.com/xcomart/rugpui", rev = "65bf9e653669ebcfc48131bee9493b470ba2ecbe" }
+rugpui-editor = { git = "https://github.com/xcomart/rugpui", rev = "65bf9e653669ebcfc48131bee9493b470ba2ecbe" }
+rugpui-shell = { git = "https://github.com/xcomart/rugpui", rev = "65bf9e653669ebcfc48131bee9493b470ba2ecbe" }
 
 # --- internal crates ---
 rudbman-core = { path = "crates/rudbman-core" }
