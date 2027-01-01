@@ -303,6 +303,11 @@ JVM options (fixed):
 -Xrs                      # Keeps the JVM from intercepting SIGINT/SIGTERM handlers.
                           # Without it, Ctrl-C and closing the window get swallowed.
 -Xss2m                    # Deep stacks in some drivers, Oracle above all
+-Xms32m                   # Starts small. Left alone, the heap starts with a 64th of the
+                          # machine's memory, and no collection runs until much of that is used.
+-XX:MinHeapFreeRatio=10
+-XX:MaxHeapFreeRatio=30   # Gives back what a large result no longer needs.
+                          # Left out when the user's extra arguments name the same options
 -XX:+UseSerialGC          # A desktop tool's heap is small. Parallel GC threads are waste.
                           # Left out when the user's extra arguments name a collector
 -Duser.language / -Duser.country   # Match the app locale so driver error messages match
