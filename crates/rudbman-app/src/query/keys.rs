@@ -84,7 +84,7 @@ pub(super) fn init(cx: &mut App) {
         KeyBinding::new("escape", CancelRun, Some(KEY_CONTEXT)),
         KeyBinding::new("f11", CommitTransaction, Some(KEY_CONTEXT)),
         KeyBinding::new("f12", RollbackTransaction, Some(KEY_CONTEXT)),
-        KeyBinding::new(
+        rugpui::key_binding(
             &format!("{modifier}-shift-e"),
             ExplainStatement,
             Some(KEY_CONTEXT),

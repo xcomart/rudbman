@@ -498,7 +498,7 @@ mod tests {
 
     #[test]
     fn the_caption_glyphs_come_from_the_shell_rather_than_from_a_copy_here() {
-        // The four files live in `rugpui-shell/assets`, and this is the assertion
+        // The files live in `rugpui-shell/assets`, and this is the assertion
         // that would fail if a copy of them crept back into `assets/icons`.
         for path in [
             rugpui_shell::icons::WINDOW_MINIMIZE,

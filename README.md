@@ -217,16 +217,13 @@ then copied twice. It knows nothing about rudbman either: the name, the version,
 the release endpoints, the words and the ignored-release tag are handed to it by
 `crates/rudbman-app/src/app_identity.rs` at start-up.
 
-gpui comes from a pinned revision of Zed's monorepo rather than from crates.io,
-whose newest release (0.2.2) predates the split of the crate into a
-platform-independent core, a `gpui_platform` facade and per-OS backends. Four of
-those crates — `gpui`, `gpui_linux`, `gpui_macos`, `gpui_windows` — are patched
-back over the git source, each change marked `RULOGMAN PATCH`: among them the
-live title-bar switch, three X11 fixes and a macOS 26 blur fix upstream has no
-answer for, all listed in rugpui's root manifest. rugpui vendors them and
-rudbman's `[patch."https://github.com/zed-industries/zed"]` table points at
-that copy, which is what keeps one gpui in the binary — two would make the
-`Global`s the widgets install invisible to the application. rugpui is the
+gpui comes from crates.io at an exact version, split into a platform-independent
+core, a `gpui_platform` facade and per-OS backends. Four of those crates —
+`gpui`, `gpui_platform_linux`, `gpui_platform_macos`, `gpui_platform_windows` —
+are patched, each change marked `RULOGMAN PATCH`: among them the live title-bar
+switch, three X11 fixes and a macOS 26 blur fix upstream has no answer for, all
+listed in rugpui's root manifest. rugpui vendors them and rudbman's
+`[patch.crates-io]` table points at that copy. rugpui is the
 single origin of those trees:
 [rulogman](https://github.com/xcomart/rulogman) points its patch table at the
 same copy, so a fix made there reaches both projects.
@@ -237,7 +234,7 @@ The heavy lifting is done by these projects:
 
 | Library | Role | License |
 | --- | --- | --- |
-| [gpui](https://github.com/zed-industries/zed/tree/main/crates/gpui) | GPU-accelerated UI framework, from the Zed editor (a pinned git revision, partly vendored and patched in rugpui) | Apache-2.0 |
+| [gpui](https://github.com/zed-industries/gpui) | GPU-accelerated UI framework, from the makers of the Zed editor (partly vendored and patched in rugpui) | Apache-2.0 |
 | [jni](https://github.com/jni-rs/jni-rs) | Starts the embedded JVM and calls into the JDBC bridge | MIT OR Apache-2.0 |
 | [Gson](https://github.com/google/gson) | The bridge's one Java dependency: JSON for metadata and requests | Apache-2.0 |
 | [russh](https://github.com/warp-tech/russh) | Pure-Rust SSH client behind the tunnels, through rudbkit | Apache-2.0 |

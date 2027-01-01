@@ -33,8 +33,8 @@ use std::rc::Rc;
 
 use gpui::{
     AnyElement, App, Context, DragMoveEvent, ElementId, EventEmitter, FocusHandle, Focusable,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollWheelEvent,
-    Window, canvas, div, prelude::*,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollEvent, Window,
+    canvas, div, prelude::*,
 };
 use rugpui::scrollbar::{
     DraggedThumb, Scrollbar, ScrollbarAxis, ScrollbarState, hide_later, hide_now,
@@ -562,13 +562,8 @@ impl BuilderView {
         }
     }
 
-    fn on_scroll_wheel(
-        &mut self,
-        event: &ScrollWheelEvent,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.viewport.scroll(event) {
+    fn on_scroll(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.viewport.scroll(event, cx) {
             cx.notify();
         }
     }
@@ -794,7 +789,7 @@ impl Render for BuilderView {
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_mouse_down))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
-            .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))
+            .on_scroll(cx.listener(Self::on_scroll))
             .on_drag_move::<DraggedThumb>(cx.listener(Self::on_drag_bar))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             // A join dragged out of the window lets go with the pointer
@@ -1146,12 +1141,8 @@ mod tests {
         // The wheel pans without the secondary modifier and zooms with it.
         wheel(&mut cx, window_point(100., 100.), -120., Modifiers::none());
         assert_eq!(builder.read(&mut cx, |builder| builder.zoom()), 1.);
-        wheel(
-            &mut cx,
-            window_point(100., 100.),
-            -100.,
-            Modifiers::secondary_key(),
-        );
+        let secondary = cx.update(|_, cx| Modifiers::secondary_key(cx));
+        wheel(&mut cx, window_point(100., 100.), -100., secondary);
         let zoomed = builder.read(&mut cx, |builder| builder.zoom());
         assert!(zoomed < 1., "the scale stayed at {zoomed}");
     }

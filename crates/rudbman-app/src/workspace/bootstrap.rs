@@ -251,46 +251,46 @@ pub(super) fn bind_shortcuts(cx: &mut App) {
     let pane = PANE_SHORTCUT_MODIFIER;
 
     let mut bindings = vec![
-        KeyBinding::new(&format!("{modifier}-q"), Quit, None),
-        KeyBinding::new(&format!("{modifier}-n"), NewConnection, Some(KEY_CONTEXT)),
-        KeyBinding::new(&format!("{modifier}-,"), OpenSettings, Some(KEY_CONTEXT)),
+        rugpui::key_binding(&format!("{modifier}-q"), Quit, None),
+        rugpui::key_binding(&format!("{modifier}-n"), NewConnection, Some(KEY_CONTEXT)),
+        rugpui::key_binding(&format!("{modifier}-,"), OpenSettings, Some(KEY_CONTEXT)),
         // `Ctrl+B` is what every editor with a sidebar binds it to, and unlike
         // the pane chords it has no contender inside a SQL editor.
-        KeyBinding::new(&format!("{modifier}-b"), ToggleExplorer, Some(KEY_CONTEXT)),
+        rugpui::key_binding(&format!("{modifier}-b"), ToggleExplorer, Some(KEY_CONTEXT)),
         // `Ctrl+T` is free: the SQL editor binds no `T` chord, and the shell has
         // no tab-cycling gesture to clash with.
-        KeyBinding::new(&format!("{modifier}-t"), NewQuery, Some(KEY_CONTEXT)),
+        rugpui::key_binding(&format!("{modifier}-t"), NewQuery, Some(KEY_CONTEXT)),
         // `Ctrl+O` is "open a file" everywhere, and the SQL editor binds no `O`
         // chord of its own for it to be taken away from.
-        KeyBinding::new(&format!("{modifier}-o"), OpenSqlFile, Some(KEY_CONTEXT)),
+        rugpui::key_binding(&format!("{modifier}-o"), OpenSqlFile, Some(KEY_CONTEXT)),
         // Free in the SQL editor, the grid and every panel; "Save as" has its
         // own entry below, because it has no chord on macOS.
-        KeyBinding::new(&format!("{modifier}-s"), SaveSqlFile, Some(KEY_CONTEXT)),
+        rugpui::key_binding(&format!("{modifier}-s"), SaveSqlFile, Some(KEY_CONTEXT)),
         // Scoped to the sidebar rather than the window, because the same chord
         // is the editor's "run the statement" — see `explorer::KEY_CONTEXT`.
-        KeyBinding::new(
+        rugpui::key_binding(
             &format!("{modifier}-enter"),
             QueryObject,
             Some(explorer::KEY_CONTEXT),
         ),
         // Scoped to the sidebar for the same reason: it acts on what is
         // selected there, and `Ctrl+E` is a line command in several editors.
-        KeyBinding::new(
+        rugpui::key_binding(
             &format!("{modifier}-e"),
             OpenErd,
             Some(explorer::KEY_CONTEXT),
         ),
         KeyBinding::new("escape", DismissDialog, Some(KEY_CONTEXT)),
-        KeyBinding::new(&format!("{pane}-w"), ClosePane, Some(KEY_CONTEXT)),
-        KeyBinding::new(&format!("{pane}-]"), FocusNextPane, Some(KEY_CONTEXT)),
-        KeyBinding::new(&format!("{pane}-["), FocusPrevPane, Some(KEY_CONTEXT)),
+        rugpui::key_binding(&format!("{pane}-w"), ClosePane, Some(KEY_CONTEXT)),
+        rugpui::key_binding(&format!("{pane}-]"), FocusNextPane, Some(KEY_CONTEXT)),
+        rugpui::key_binding(&format!("{pane}-["), FocusPrevPane, Some(KEY_CONTEXT)),
         // Shifted because off macOS the pane modifier is `alt`, and a bare
         // `Alt+D`/`Alt+S` is a menu mnemonic on Windows. The bracket keys above
         // stay unshifted on purpose: macOS and Windows both report a shifted
         // bracket as `}` with the shift flag already consumed, so a `shift-]`
         // binding would never match.
-        KeyBinding::new(&format!("{pane}-shift-d"), SplitRight, Some(KEY_CONTEXT)),
-        KeyBinding::new(&format!("{pane}-shift-s"), SplitBelow, Some(KEY_CONTEXT)),
+        rugpui::key_binding(&format!("{pane}-shift-d"), SplitRight, Some(KEY_CONTEXT)),
+        rugpui::key_binding(&format!("{pane}-shift-s"), SplitBelow, Some(KEY_CONTEXT)),
     ];
     if let Some((chord, _)) = SAVE_AS_SHORTCUT {
         bindings.push(KeyBinding::new(chord, SaveSqlFileAs, Some(KEY_CONTEXT)));
@@ -328,7 +328,7 @@ pub(super) fn bind_shortcuts(cx: &mut App) {
         ));
     }
     for digit in 1..=9 {
-        bindings.push(KeyBinding::new(
+        bindings.push(rugpui::key_binding(
             &format!("{modifier}-{digit}"),
             SelectTab(digit - 1),
             Some(KEY_CONTEXT),
@@ -339,7 +339,7 @@ pub(super) fn bind_shortcuts(cx: &mut App) {
     // "Reopen closed tab" where every browser and editor puts it, on every
     // platform: the unshifted chord is "New query", so the shifted one brings
     // back the last tab rather than opening an empty one.
-    bindings.push(KeyBinding::new(
+    bindings.push(rugpui::key_binding(
         &format!("{modifier}-shift-t"),
         ReopenClosedTab,
         Some(KEY_CONTEXT),
@@ -348,14 +348,14 @@ pub(super) fn bind_shortcuts(cx: &mut App) {
     // explains in the pane that has the keyboard; this one is for the rest
     // of the window, the explorer included, and the menu rows, and acts on
     // the query tab on screen.
-    bindings.push(KeyBinding::new(
+    bindings.push(rugpui::key_binding(
         &format!("{modifier}-shift-e"),
         ExplainQuery,
         Some(KEY_CONTEXT),
     ));
     // `H` for history, shifted for the reason the tab chords are: the SQL
     // editor's `Ctrl+H` is replace.
-    bindings.push(KeyBinding::new(
+    bindings.push(rugpui::key_binding(
         &format!("{modifier}-shift-h"),
         ShowQueryHistory,
         Some(KEY_CONTEXT),
@@ -494,57 +494,71 @@ pub(super) fn run() {
         })
         .detach();
 
-        let bounds = opening_bounds(&settings.window, cx);
-        // Read once, here: `appears_transparent` is what strips the platform
-        // caption, and both Windows and macOS decide that when the window is
-        // created. Changing the setting later cannot reach an open window,
-        // which is why the settings dialog has to say a restart is needed.
-        let titlebar = settings.window.titlebar;
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(bounds),
-                titlebar: Some(TitlebarOptions {
-                    title: Some(APP_NAME.into()),
-                    appears_transparent: titlebar == TitlebarStyle::Custom,
-                    // Ignored unless the caption is transparent; it moves the
-                    // traffic lights AppKit keeps drawing into the toolbar band
-                    // the app puts in the caption's place.
-                    traffic_light_position: (titlebar == TitlebarStyle::Custom)
-                        .then_some(TRAFFIC_LIGHT_ORIGIN),
-                }),
-                // Only the Linux backends read this. `appears_transparent`
-                // above means nothing to X11 and Wayland: the caption stays the
-                // compositor's until the window asks for client-side
-                // decorations outright. gpui falls back to server decorations
-                // on its own when no compositor is present, and
-                // [`draws_own_titlebar`] follows what the window actually got.
-                window_decorations: (titlebar == TitlebarStyle::Custom)
-                    .then_some(gpui::WindowDecorations::Client),
-                // The shadow band the frame will carry, announced before the
-                // window is mapped: X11 window managers disagree about extents
-                // that only arrive with the first frame, and xfwm4 shrank the
-                // window by the band on every launch.
-                client_inset: opening_client_inset(chrome_titlebar(titlebar)),
-                window_min_size: Some(min_window_size()),
-                app_id: Some(APP_ID.into()),
-                // A translucent or blurred window needs the platform surface to
-                // permit alpha; the body then tints its own background.
-                window_background: window_appearance(
-                    settings.window.background_blur,
-                    settings.window.background_opacity,
-                ),
-                ..Default::default()
-            },
-            |window, cx| {
-                let workspace = cx.new(|cx| Workspace::new(titlebar, window, cx));
-                let handle = workspace.read(cx).focus_handle.clone();
-                window.focus(&handle, cx);
-                apply_caption_theme(window, &theme(cx), cx);
-                workspace
-            },
-        )
-        .expect("failed to open the rudbman window");
-
-        cx.activate(true);
+        // The window opens in a turn of its own, and dropping the task before
+        // then would cancel it.
+        cx.spawn(async move |cx| {
+            // Asked for again while Windows has no desktop to show it on.
+            rugpui_shell::open_first_window(cx, move |cx| open_main_window(&settings, cx))
+                .await
+                .expect("failed to open the rudbman window");
+            cx.update(|cx| cx.activate(true));
+        })
+        .detach();
     });
+}
+
+/// Opens the window the launch shows, where and how `settings` left it.
+fn open_main_window(
+    settings: &AppSettings,
+    cx: &mut App,
+) -> Task<anyhow::Result<gpui::WindowHandle<Workspace>>> {
+    let bounds = opening_bounds(&settings.window, cx);
+    // Read once, here: `appears_transparent` is what strips the platform
+    // caption, and both Windows and macOS decide that when the window is
+    // created. Changing the setting later cannot reach an open window,
+    // which is why the settings dialog has to say a restart is needed.
+    let titlebar = settings.window.titlebar;
+    cx.open_window(
+        WindowOptions {
+            window_bounds: Some(bounds),
+            titlebar: Some(TitlebarOptions {
+                title: Some(APP_NAME.into()),
+                appears_transparent: titlebar == TitlebarStyle::Custom,
+                // Ignored unless the caption is transparent; it moves the
+                // traffic lights AppKit keeps drawing into the toolbar band
+                // the app puts in the caption's place.
+                traffic_light_position: (titlebar == TitlebarStyle::Custom)
+                    .then_some(TRAFFIC_LIGHT_ORIGIN),
+            }),
+            // Only the Linux backends read this. `appears_transparent`
+            // above means nothing to X11 and Wayland: the caption stays the
+            // compositor's until the window asks for client-side
+            // decorations outright. gpui falls back to server decorations
+            // on its own when no compositor is present, and
+            // [`draws_own_titlebar`] follows what the window actually got.
+            window_decorations: (titlebar == TitlebarStyle::Custom)
+                .then_some(gpui::WindowDecorations::Client),
+            // The shadow band the frame will carry, announced before the
+            // window is mapped: X11 window managers disagree about extents
+            // that only arrive with the first frame, and xfwm4 shrank the
+            // window by the band on every launch.
+            client_inset: opening_client_inset(chrome_titlebar(titlebar)),
+            window_min_size: Some(min_window_size()),
+            app_id: Some(APP_ID.into()),
+            // A translucent or blurred window needs the platform surface to
+            // permit alpha; the body then tints its own background.
+            window_background: window_appearance(
+                settings.window.background_blur,
+                settings.window.background_opacity,
+            ),
+            ..Default::default()
+        },
+        move |window, cx| {
+            let workspace = cx.new(|cx| Workspace::new(titlebar, window, cx));
+            let handle = workspace.read(cx).focus_handle.clone();
+            window.focus(&handle, cx);
+            apply_caption_theme(window, &theme(cx), cx);
+            workspace
+        },
+    )
 }

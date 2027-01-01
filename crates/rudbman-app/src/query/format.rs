@@ -3,7 +3,7 @@
 //! The layout itself is [`rudbman_sql::format_sql`]'s; what this module adds is
 //! the editor side of it — which text, one undo step, and where the caret and
 //! selection land afterwards.
-use gpui::{Global, KeyBinding, actions};
+use gpui::{Global, actions};
 
 use super::*;
 
@@ -22,7 +22,7 @@ pub(super) fn init(cx: &mut App) {
         } else {
             "ctrl"
         };
-        cx.bind_keys([KeyBinding::new(
+        cx.bind_keys([rugpui::key_binding(
             &format!("{modifier}-shift-f"),
             FormatSql,
             Some("QueryEditor"),

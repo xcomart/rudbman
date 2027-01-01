@@ -14,7 +14,7 @@ failed-connection card, keyboard navigation, and the rest listed below).
 
 | Milestone | State | What went in |
 |---|---|---|
-| M0 | done | Workspace shell, gpui from a pinned revision of Zed's monorepo (four crates vendored and patched, kept byte-identical with rulogman), 16 rudbman-ui widgets, theme/editor-theme/settings/i18n in eight languages, an icon of its own |
+| M0 | done | Workspace shell, gpui from crates.io (four crates vendored and patched, kept byte-identical with rulogman), 16 rudbman-ui widgets, theme/editor-theme/settings/i18n in eight languages, an icon of its own |
 | M1 | done | The bridge JAR (a single JNI entry point, `Bridge.call`, an error envelope, Gson merging), the JVM bootstrap (-Xrs, a dedicated thread, no DestroyJavaVM), the session worker, the driver manager (Maven download, class auto-detection), the connection dialog, SSH tunnels (russh, a bastion without a PTY, loopback binds), OS-keychain secret storage, URL/property masking |
 | M2 | done | The explorer tree (multiple roots, level-skipping rules), DESCRIBE for every kind, the four-tab table detail (columns, keys, references, DDL), DDL reconstruction (native and metadata, in that order) |
 | M3 | done | rudbman-sql (an incremental lexer, seven dialects, statement splitting), rudbman-editor (ropey, IME — with the composition-caret bug in the gpui example fixed), rudbman-grid (virtualized on both axes, a million rows), the query pipeline (run/cancel/generation guard/NearEnd paging/multiple results/write confirmation), the RDB1 codec on both ends |
@@ -179,8 +179,8 @@ active/inactive shadow intensity.
 - The four patched gpui crates are rugpui's now, not this repository's, and
   rugpui is their **single origin**: rulogman takes the same copy, so a fix
   is made once there. Do not edit them here — and do not drop rudbman's
-  `[patch."https://github.com/zed-industries/zed"]` table, which is what points
-  at them: without it two gpui crates end up in one binary and nothing draws.
+  `[patch.crates-io]` table, which is what points at them: without it rugpui
+  does not build.
 - Verification commands: `cargo test --workspace`, `cargo clippy --workspace
   --all-targets -- -D warnings`, `cargo fmt --check`, `cd bridge &&
   ./gradlew build`. The bridge JAR is regenerated with `cd bridge &&

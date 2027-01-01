@@ -1297,6 +1297,43 @@ mod tests {
         );
     }
 
+    /// A connection that comes back with more tabs than its strip has room for
+    /// shows the one on top, wherever in the strip that is.
+    #[gpui::test]
+    fn a_restored_strip_shows_its_active_tab(cx: &mut gpui::TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let (window, _) = workspace_over_h2("workspace-crowded-strip", cx);
+        window
+            .update(cx, |workspace, window, cx| {
+                workspace.sessions = storage(directory.path());
+                for number in 0..40 {
+                    workspace.open_query(&format!("select {number}"), window, cx);
+                }
+                workspace.flush_workspaces(cx);
+                workspace.connections[0].work = WorkArea::new();
+                workspace.restore_connection_workspace(0, window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        window
+            .update(cx, |workspace, _window, _cx| {
+                let area = workspace.work_area().unwrap();
+                let pane = area.panes.get(area.active()).unwrap();
+                let strip = pane.scroll_handle();
+                let tab = strip
+                    .bounds_for_item(pane.active_index())
+                    .expect("the strip was drawn");
+                assert_eq!(pane.active_index(), 39);
+                assert!(strip.max_offset().x > gpui::px(0.), "the strip has room");
+                assert!(
+                    tab.right() + strip.offset().x <= strip.bounds().right() + gpui::px(1.),
+                    "the active tab is out of sight"
+                );
+            })
+            .unwrap();
+    }
+
     #[gpui::test]
     fn background_restore_preserves_the_foreground_connection_and_focus(
         cx: &mut gpui::TestAppContext,

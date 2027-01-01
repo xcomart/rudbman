@@ -281,8 +281,8 @@ fn bind_keys(cx: &mut App) {
         "ctrl"
     };
     cx.bind_keys([
-        gpui::KeyBinding::new(&format!("{modifier}-n"), NewProfile, Some(KEY_CONTEXT)),
-        gpui::KeyBinding::new(&format!("{modifier}-s"), SaveProfile, Some(KEY_CONTEXT)),
+        rugpui::key_binding(&format!("{modifier}-n"), NewProfile, Some(KEY_CONTEXT)),
+        rugpui::key_binding(&format!("{modifier}-s"), SaveProfile, Some(KEY_CONTEXT)),
     ]);
     cx.set_global(Bindings);
 }

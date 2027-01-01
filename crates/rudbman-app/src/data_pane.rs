@@ -397,17 +397,17 @@ fn bind_keys(cx: &mut App) {
     };
     cx.bind_keys([
         gpui::KeyBinding::new("shift-delete", SetNullCell, Some(KEY_CONTEXT)),
-        gpui::KeyBinding::new(&format!("{modifier}-0"), SetNullCell, Some(KEY_CONTEXT)),
+        rugpui::key_binding(&format!("{modifier}-0"), SetNullCell, Some(KEY_CONTEXT)),
         gpui::KeyBinding::new("alt-insert", InsertRow, Some(KEY_CONTEXT)),
-        gpui::KeyBinding::new(&format!("{modifier}-s"), ApplyChanges, Some(KEY_CONTEXT)),
-        gpui::KeyBinding::new(
+        rugpui::key_binding(&format!("{modifier}-s"), ApplyChanges, Some(KEY_CONTEXT)),
+        rugpui::key_binding(
             &format!("{modifier}-enter"),
             ApplyChanges,
             Some(KEY_CONTEXT),
         ),
         gpui::KeyBinding::new("f5", RefreshRows, Some(KEY_CONTEXT)),
         // Free in the grid, which has no find of its own, and in the window.
-        gpui::KeyBinding::new(&format!("{modifier}-f"), FocusFilter, Some(KEY_CONTEXT)),
+        rugpui::key_binding(&format!("{modifier}-f"), FocusFilter, Some(KEY_CONTEXT)),
         gpui::KeyBinding::new("escape", ClearFilter, Some(FILTER_KEY_CONTEXT)),
     ]);
     cx.set_global(Bindings);

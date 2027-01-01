@@ -1422,10 +1422,10 @@ fn bind_keys(cx: &mut App) {
         "ctrl"
     };
     cx.bind_keys([
-        gpui::KeyBinding::new(&format!("{modifier}-f"), FocusFilter, Some(KEY_CONTEXT)),
+        rugpui::key_binding(&format!("{modifier}-f"), FocusFilter, Some(KEY_CONTEXT)),
         // Only reaches here from the tree: the filter box binds its own copy,
         // on a context inside this one.
-        gpui::KeyBinding::new(&format!("{modifier}-c"), CopyNames, Some(KEY_CONTEXT)),
+        rugpui::key_binding(&format!("{modifier}-c"), CopyNames, Some(KEY_CONTEXT)),
         gpui::KeyBinding::new("escape", ClearFilter, Some(FILTER_KEY_CONTEXT)),
         // `Alt+R`, as the find bars of most editors have it.
         gpui::KeyBinding::new("alt-r", ToggleRegex, Some(FILTER_KEY_CONTEXT)),

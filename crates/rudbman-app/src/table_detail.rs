@@ -47,8 +47,8 @@ use std::collections::BTreeSet;
 
 use gpui::{
     Action, App, ClickEvent, ClipboardItem, Context, DragMoveEvent, Entity, EventEmitter,
-    FocusHandle, Focusable, IntoElement, KeyBinding, MouseButton, MouseDownEvent, MouseUpEvent,
-    Pixels, Point, Render, ScrollHandle, SharedString, Subscription, Window, div, prelude::*, px,
+    FocusHandle, Focusable, IntoElement, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point,
+    Render, ScrollHandle, SharedString, Subscription, Window, div, prelude::*, px,
 };
 use rugpui::{
     Button, ButtonVariant, ContextMenu, DraggedThumb, Scrollbar, ScrollbarAxis, ScrollbarState,
@@ -102,8 +102,8 @@ fn bind_keys(cx: &mut App) {
         "ctrl"
     };
     cx.bind_keys([
-        KeyBinding::new(&format!("{modifier}-c"), CopyColumnNames, Some(KEY_CONTEXT)),
-        KeyBinding::new(
+        rugpui::key_binding(&format!("{modifier}-c"), CopyColumnNames, Some(KEY_CONTEXT)),
+        rugpui::key_binding(
             &format!("{modifier}-a"),
             SelectAllColumns,
             Some(KEY_CONTEXT),
@@ -291,11 +291,11 @@ pub enum CopyForm {
 }
 
 impl PickGesture {
-    fn of(event: &ClickEvent) -> Self {
+    fn of(event: &ClickEvent, cx: &App) -> Self {
         let modifiers = event.modifiers();
         if modifiers.shift {
             Self::Through
-        } else if modifiers.secondary() {
+        } else if modifiers.secondary(cx) {
             Self::Toggle
         } else {
             Self::Only
@@ -1660,7 +1660,7 @@ fn picking_table<const N: usize>(
                 })
                 .on_click(cx.listener(move |detail, event: &ClickEvent, window, cx| {
                     detail.focus_handle.focus(window, cx);
-                    detail.pick(index, PickGesture::of(event), cx);
+                    detail.pick(index, PickGesture::of(event, cx), cx);
                 }))
                 .on_mouse_down(
                     MouseButton::Right,
@@ -2249,8 +2249,9 @@ mod tests {
                 .expect("the row is drawn");
             cx.simulate_click(bounds.center(), modifiers);
         };
+        let secondary = cx.update(|_, cx| gpui::Modifiers::secondary_key(cx));
         click(&mut cx, 1, gpui::Modifiers::none());
-        click(&mut cx, 3, gpui::Modifiers::secondary_key());
+        click(&mut cx, 3, secondary);
         cx.update(|_, cx| {
             let panel = panel.read(cx);
             assert_eq!(panel.picked_columns(), vec![1, 3]);
@@ -2271,7 +2272,7 @@ mod tests {
         // A run from the last row picked, and Ctrl+C copies it.
         click(&mut cx, 0, gpui::Modifiers::shift());
         cx.update(|_, cx| assert_eq!(panel.read(cx).picked_columns(), vec![0, 1, 2, 3]));
-        click(&mut cx, 2, gpui::Modifiers::secondary_key());
+        click(&mut cx, 2, secondary);
         cx.simulate_keystrokes(if cfg!(target_os = "macos") {
             "cmd-c"
         } else {
