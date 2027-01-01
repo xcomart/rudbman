@@ -2516,7 +2516,7 @@ dependencies = [
 [[package]]
 name = "gpui"
 version = "0.3.0"
-source = "git+https://github.com/xcomart/rugpui?rev=7778decd83b971c6197e891b3044d7415a0c037c#7778decd83b971c6197e891b3044d7415a0c037c"
+source = "git+https://github.com/xcomart/rugpui?rev=b44a4b0dbe74cd269f82225218a6f9c626e22b1a#b44a4b0dbe74cd269f82225218a6f9c626e22b1a"
 dependencies = [
  "accesskit",
  "anyhow",
@@ -2718,7 +2718,7 @@ dependencies = [
 [[package]]
 name = "gpui_platform_linux"
 version = "0.3.0"
-source = "git+https://github.com/xcomart/rugpui?rev=7778decd83b971c6197e891b3044d7415a0c037c#7778decd83b971c6197e891b3044d7415a0c037c"
+source = "git+https://github.com/xcomart/rugpui?rev=b44a4b0dbe74cd269f82225218a6f9c626e22b1a#b44a4b0dbe74cd269f82225218a6f9c626e22b1a"
 dependencies = [
  "accesskit",
  "accesskit_unix",
@@ -2761,7 +2761,7 @@ dependencies = [
 [[package]]
 name = "gpui_platform_macos"
 version = "0.3.0"
-source = "git+https://github.com/xcomart/rugpui?rev=7778decd83b971c6197e891b3044d7415a0c037c#7778decd83b971c6197e891b3044d7415a0c037c"
+source = "git+https://github.com/xcomart/rugpui?rev=b44a4b0dbe74cd269f82225218a6f9c626e22b1a#b44a4b0dbe74cd269f82225218a6f9c626e22b1a"
 dependencies = [
  "accesskit",
  "accesskit_macos",
@@ -2831,7 +2831,7 @@ dependencies = [
 [[package]]
 name = "gpui_platform_windows"
 version = "0.3.0"
-source = "git+https://github.com/xcomart/rugpui?rev=7778decd83b971c6197e891b3044d7415a0c037c#7778decd83b971c6197e891b3044d7415a0c037c"
+source = "git+https://github.com/xcomart/rugpui?rev=b44a4b0dbe74cd269f82225218a6f9c626e22b1a#b44a4b0dbe74cd269f82225218a6f9c626e22b1a"
 dependencies = [
  "accesskit",
  "accesskit_windows",
@@ -5711,8 +5711,8 @@ dependencies = [
 
 [[package]]
 name = "rudbkit-core"
-version = "0.1.10"
-source = "git+https://github.com/xcomart/rudbkit?rev=5394dba1d3898c9c3aae6e53984e2dc672096525#5394dba1d3898c9c3aae6e53984e2dc672096525"
+version = "0.1.11"
+source = "git+https://github.com/xcomart/rudbkit?rev=4e39ae1b9a8ed976ff0488a227a391aa6bb7b078#4e39ae1b9a8ed976ff0488a227a391aa6bb7b078"
 dependencies = [
  "anyhow",
  "log",
@@ -5725,8 +5725,8 @@ dependencies = [
 
 [[package]]
 name = "rudbkit-jdbc"
-version = "0.1.10"
-source = "git+https://github.com/xcomart/rudbkit?rev=5394dba1d3898c9c3aae6e53984e2dc672096525#5394dba1d3898c9c3aae6e53984e2dc672096525"
+version = "0.1.11"
+source = "git+https://github.com/xcomart/rudbkit?rev=4e39ae1b9a8ed976ff0488a227a391aa6bb7b078#4e39ae1b9a8ed976ff0488a227a391aa6bb7b078"
 dependencies = [
  "jni",
  "log",
@@ -5736,8 +5736,8 @@ dependencies = [
 
 [[package]]
 name = "rudbkit-ssh"
-version = "0.1.10"
-source = "git+https://github.com/xcomart/rudbkit?rev=5394dba1d3898c9c3aae6e53984e2dc672096525#5394dba1d3898c9c3aae6e53984e2dc672096525"
+version = "0.1.11"
+source = "git+https://github.com/xcomart/rudbkit?rev=4e39ae1b9a8ed976ff0488a227a391aa6bb7b078#4e39ae1b9a8ed976ff0488a227a391aa6bb7b078"
 dependencies = [
  "async-trait",
  "futures",
@@ -5751,7 +5751,7 @@ dependencies = [
 
 [[package]]
 name = "rudbman-app"
-version = "0.3.14"
+version = "0.3.15"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5788,7 +5788,7 @@ dependencies = [
 
 [[package]]
 name = "rudbman-core"
-version = "0.3.14"
+version = "0.3.15"
 dependencies = [
  "anyhow",
  "directories",
@@ -5806,7 +5806,7 @@ dependencies = [
 
 [[package]]
 name = "rudbman-erd"
-version = "0.3.14"
+version = "0.3.15"
 dependencies = [
  "gpui",
  "rugpui",
@@ -5815,7 +5815,7 @@ dependencies = [
 
 [[package]]
 name = "rudbman-jdbc"
-version = "0.3.14"
+version = "0.3.15"
 dependencies = [
  "anyhow",
  "jni",
@@ -5832,12 +5832,12 @@ dependencies = [
 
 [[package]]
 name = "rudbman-sql"
-version = "0.3.14"
+version = "0.3.15"
 
 [[package]]
 name = "rugpui"
-version = "0.1.20"
-source = "git+https://github.com/xcomart/rugpui?rev=7778decd83b971c6197e891b3044d7415a0c037c#7778decd83b971c6197e891b3044d7415a0c037c"
+version = "0.1.21"
+source = "git+https://github.com/xcomart/rugpui?rev=b44a4b0dbe74cd269f82225218a6f9c626e22b1a#b44a4b0dbe74cd269f82225218a6f9c626e22b1a"
 dependencies = [
  "anyhow",
  "gpui",
@@ -5850,8 +5850,8 @@ dependencies = [
 
 [[package]]
 name = "rugpui-editor"
-version = "0.1.20"
-source = "git+https://github.com/xcomart/rugpui?rev=7778decd83b971c6197e891b3044d7415a0c037c#7778decd83b971c6197e891b3044d7415a0c037c"
+version = "0.1.21"
+source = "git+https://github.com/xcomart/rugpui?rev=b44a4b0dbe74cd269f82225218a6f9c626e22b1a#b44a4b0dbe74cd269f82225218a6f9c626e22b1a"
 dependencies = [
  "gpui",
  "log",
@@ -5863,8 +5863,8 @@ dependencies = [
 
 [[package]]
 name = "rugpui-grid"
-version = "0.1.20"
-source = "git+https://github.com/xcomart/rugpui?rev=7778decd83b971c6197e891b3044d7415a0c037c#7778decd83b971c6197e891b3044d7415a0c037c"
+version = "0.1.21"
+source = "git+https://github.com/xcomart/rugpui?rev=b44a4b0dbe74cd269f82225218a6f9c626e22b1a#b44a4b0dbe74cd269f82225218a6f9c626e22b1a"
 dependencies = [
  "gpui",
  "rugpui",
@@ -5873,8 +5873,8 @@ dependencies = [
 
 [[package]]
 name = "rugpui-shell"
-version = "0.1.20"
-source = "git+https://github.com/xcomart/rugpui?rev=7778decd83b971c6197e891b3044d7415a0c037c#7778decd83b971c6197e891b3044d7415a0c037c"
+version = "0.1.21"
+source = "git+https://github.com/xcomart/rugpui?rev=b44a4b0dbe74cd269f82225218a6f9c626e22b1a#b44a4b0dbe74cd269f82225218a6f9c626e22b1a"
 dependencies = [
  "anyhow",
  "futures",

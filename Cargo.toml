@@ -34,13 +34,13 @@ members = ["crates/*"]
 # `rugpui-shell` and `vendor/gpui*` siblings) to `.cargo/config.toml`, which is
 # not committed.
 [patch.crates-io]
-gpui = { git = "https://github.com/xcomart/rugpui", rev = "7778decd83b971c6197e891b3044d7415a0c037c" }
-gpui_platform_linux = { git = "https://github.com/xcomart/rugpui", rev = "7778decd83b971c6197e891b3044d7415a0c037c" }
-gpui_platform_macos = { git = "https://github.com/xcomart/rugpui", rev = "7778decd83b971c6197e891b3044d7415a0c037c" }
-gpui_platform_windows = { git = "https://github.com/xcomart/rugpui", rev = "7778decd83b971c6197e891b3044d7415a0c037c" }
+gpui = { git = "https://github.com/xcomart/rugpui", rev = "b44a4b0dbe74cd269f82225218a6f9c626e22b1a" }
+gpui_platform_linux = { git = "https://github.com/xcomart/rugpui", rev = "b44a4b0dbe74cd269f82225218a6f9c626e22b1a" }
+gpui_platform_macos = { git = "https://github.com/xcomart/rugpui", rev = "b44a4b0dbe74cd269f82225218a6f9c626e22b1a" }
+gpui_platform_windows = { git = "https://github.com/xcomart/rugpui", rev = "b44a4b0dbe74cd269f82225218a6f9c626e22b1a" }
 
 [workspace.package]
-version = "0.3.14"
+version = "0.3.15"
 edition = "2024"
 license = "MIT"
 authors = ["rudbman contributors"]
@@ -48,9 +48,9 @@ repository = "https://github.com/xcomart/rudbman"
 
 [workspace.dependencies]
 # Shared database infrastructure; keep all three crates on the same revision.
-rudbkit-core = { git = "https://github.com/xcomart/rudbkit", rev = "5394dba1d3898c9c3aae6e53984e2dc672096525" }
-rudbkit-ssh = { git = "https://github.com/xcomart/rudbkit", rev = "5394dba1d3898c9c3aae6e53984e2dc672096525" }
-rudbkit-jdbc = { git = "https://github.com/xcomart/rudbkit", rev = "5394dba1d3898c9c3aae6e53984e2dc672096525" }
+rudbkit-core = { git = "https://github.com/xcomart/rudbkit", rev = "4e39ae1b9a8ed976ff0488a227a391aa6bb7b078" }
+rudbkit-ssh = { git = "https://github.com/xcomart/rudbkit", rev = "4e39ae1b9a8ed976ff0488a227a391aa6bb7b078" }
+rudbkit-jdbc = { git = "https://github.com/xcomart/rudbkit", rev = "4e39ae1b9a8ed976ff0488a227a391aa6bb7b078" }
 
 # --- shared utilities ---
 anyhow = "1"
@@ -166,10 +166,10 @@ jni = { version = "0.22", features = ["invocation"] }
 #
 # The same `rev` of `https://github.com/xcomart/rugpui` as the patch table at
 # the top of this file.
-rugpui = { git = "https://github.com/xcomart/rugpui", rev = "7778decd83b971c6197e891b3044d7415a0c037c" }
-rugpui-grid = { git = "https://github.com/xcomart/rugpui", rev = "7778decd83b971c6197e891b3044d7415a0c037c" }
-rugpui-editor = { git = "https://github.com/xcomart/rugpui", rev = "7778decd83b971c6197e891b3044d7415a0c037c" }
-rugpui-shell = { git = "https://github.com/xcomart/rugpui", rev = "7778decd83b971c6197e891b3044d7415a0c037c" }
+rugpui = { git = "https://github.com/xcomart/rugpui", rev = "b44a4b0dbe74cd269f82225218a6f9c626e22b1a" }
+rugpui-grid = { git = "https://github.com/xcomart/rugpui", rev = "b44a4b0dbe74cd269f82225218a6f9c626e22b1a" }
+rugpui-editor = { git = "https://github.com/xcomart/rugpui", rev = "b44a4b0dbe74cd269f82225218a6f9c626e22b1a" }
+rugpui-shell = { git = "https://github.com/xcomart/rugpui", rev = "b44a4b0dbe74cd269f82225218a6f9c626e22b1a" }
 
 # --- internal crates ---
 rudbman-core = { path = "crates/rudbman-core" }
